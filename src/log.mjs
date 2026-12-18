@@ -8,11 +8,17 @@ export const ALLOWED_LOG_FIELDS = Object.freeze([
   "duration_ms"
 ]);
 
+const SENSITIVE_KEY_PATTERN = "token|secret|passwd|password|api[_-]?key";
+
 const REDACTION_PATTERNS = [
   [/Authorization\s*[:=]\s*(?:Bearer\s+)?[^\s,;]+/gi, "Authorization: [REDACTED]"],
   [/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]"],
+  [/([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+(?::[^/\s@]*)?@/gi, "$1[REDACTED]@"],
   [/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]"],
-  [/\b(token|secret|passwd|password|api[_-]?key)\b(\s*[:=]\s*)([^\s,;]+)/gi, "$1$2[REDACTED]"]
+  [new RegExp(`("(?:${SENSITIVE_KEY_PATTERN})"\\s*:\\s*)"(?:[^"\\\\]|\\\\.)*"`, "gi"), '$1"[REDACTED]"'],
+  [new RegExp(`('(?:${SENSITIVE_KEY_PATTERN})'\\s*:\\s*)'(?:[^'\\\\]|\\\\.)*'`, "gi"), "$1'[REDACTED]'"],
+  [/(\\"(?:token|secret|passwd|password|api[_-]?key)\\"\s*:\s*)\\"(?:[^"\\\\]|\\\\.)*?\\"/gi, '$1\\"[REDACTED]\\"'],
+  [new RegExp(`\\b(${SENSITIVE_KEY_PATTERN})\\b(\\s*[:=]\\s*)([^\\s,;]+)`, "gi"), "$1$2[REDACTED]"]
 ];
 
 export function redactText(value, secrets = []) {
@@ -31,7 +37,7 @@ export function redactText(value, secrets = []) {
 export function createLogger({ stream = process.stderr, now = () => new Date().toISOString(), secrets = [] } = {}) {
   function write(level, event, fields = {}) {
     if (typeof event !== "string" || event.length === 0) return;
-    const record = { ts: now(), level, event };
+    const record = { ts: now(), level, event: redactText(event, secrets) };
     for (const key of ALLOWED_LOG_FIELDS) {
       if (!Object.prototype.hasOwnProperty.call(fields, key)) continue;
       const value = fields[key];

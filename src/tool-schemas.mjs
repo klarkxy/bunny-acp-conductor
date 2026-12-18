@@ -7,7 +7,7 @@ const digitsPattern = "^[0-9]+$";
 const bunnyItemIdSchema = {
   type: "string",
   minLength: 1,
-  maxLength: 256,
+  maxLength: 128,
   pattern: nonEmptyStringPattern,
   description: "Source item identifier used for the task mapping and idempotency key."
 };
@@ -15,7 +15,7 @@ const bunnyItemIdSchema = {
 const bunnyTaskIdSchema = {
   type: "string",
   minLength: 1,
-  maxLength: 256,
+  maxLength: 128,
   pattern: nonEmptyStringPattern,
   description: "Source task identifier used for the task mapping and idempotency key."
 };

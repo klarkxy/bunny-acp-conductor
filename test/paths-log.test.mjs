@@ -95,3 +95,68 @@ test("redactText removes explicit secrets and common credential patterns", () =>
   assert.equal(redactText("plain text", ["", "text"]), "plain [REDACTED]");
   assert.equal(redactText("Authorization: Bearer some-token-value"), "Authorization: [REDACTED]");
 });
+
+test("redactText covers JSON quoted keys, URL userinfo and logger event names without breaking normal error text", () => {
+  const jsonPayload = '{"token":"json-secret","api_key":"api-secret","task_id":"task-1","message":"Invalid arguments."}';
+  assert.equal(
+    redactText(jsonPayload),
+    '{"token":"[REDACTED]","api_key":"[REDACTED]","task_id":"task-1","message":"Invalid arguments."}'
+  );
+
+  const escapedJson = JSON.stringify('{"token":"escaped-token-secret","passwd":"escaped-passwd-secret"}').slice(1, -1);
+  const escapedOut = redactText(escapedJson);
+  assert.equal(escapedOut.includes("escaped-token-secret"), false);
+  assert.equal(escapedOut.includes("escaped-passwd-secret"), false);
+
+  const urlInput = "https://" + "user:" + "url-userinfo-secret" + "@example.com/path?token=" + "query-secret";
+  const urlOut = redactText(urlInput);
+  assert.equal(urlOut.includes("user:"), false);
+  assert.equal(urlOut.includes("url-userinfo-secret"), false);
+  assert.equal(urlOut.includes("query-secret"), false);
+  assert.ok(urlOut.startsWith("https://[REDACTED]@example.com/path"));
+
+  const normalError = '{"error":{"code":"invalid_params","message":"Invalid arguments for acp_create_task.","retryable":false,"details":{"errors":[{"path":"$.task_id","message":"is required"}]}}}';
+  assert.equal(redactText(normalError), normalError);
+
+  const errorWithSecrets =
+    '{"error":{"code":"auth_required","message":"Authorization: Bearer ' + "abcdefgh12345678" +
+    '; token=' + "assignment-secret" +
+    '","retryable":false,"details":{"api_key":"detail-secret","url":"https://' +
+    "user:" + "url-secret" + '@example.com"}}}';
+  const errorOut = redactText(errorWithSecrets);
+  for (const secret of ["abcdefgh12345678", "assignment-secret", "detail-secret", "url-secret"]) {
+    assert.equal(errorOut.includes(secret), false, "leaked " + secret);
+  }
+  assert.ok(errorOut.includes('"code":"auth_required"'));
+  assert.ok(errorOut.includes('"retryable":false'));
+  assert.ok(errorOut.includes('"api_key":"[REDACTED]"'));
+  assert.ok(errorOut.includes("https://[REDACTED]@example.com"));
+
+  const lines = [];
+  const logger = createLogger({
+    stream: { write(chunk) { lines.push(chunk); } },
+    now: () => "2026-12-19T00:00:00.000Z",
+    secrets: ["event-exact-secret"]
+  });
+  logger.info("sync token=" + "event-secret-value" + " https://" + "user:" + "event-url-secret" + "@example.com", {
+    task_id: "task-1",
+    error_code: "none",
+    count: 1
+  });
+  logger.info('{"token":"event-json-secret"}', {});
+  logger.warn("event-exact-secret", { turn_id: "turn-1" });
+
+  const first = JSON.parse(lines[0]);
+  assert.equal(first.event.includes("event-secret-value"), false);
+  assert.equal(first.event.includes("event-url-secret"), false);
+  assert.ok(first.event.includes("[REDACTED]"));
+  assert.equal(first.task_id, "task-1");
+  assert.equal(first.error_code, "none");
+  assert.equal(first.count, 1);
+  const second = JSON.parse(lines[1]);
+  assert.equal(second.event.includes("event-json-secret"), false);
+  assert.equal(second.event, '{"token":"[REDACTED]"}');
+  const third = JSON.parse(lines[2]);
+  assert.equal(third.event, "[REDACTED]");
+  assert.equal(third.turn_id, "turn-1");
+});

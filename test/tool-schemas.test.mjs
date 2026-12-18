@@ -231,3 +231,28 @@ test("error helpers always produce code, message, retryable and details", () => 
   assert.throws(() => createError("invalid_params", "x", { retryable: "no" }), TypeError);
   assert.throws(() => createError("invalid_params", "x", { details: [] }), TypeError);
 });
+
+test("bunny identifiers enforce the 128-character ADR boundary", () => {
+  const createSchema = TOOL_BY_NAME.get("acp_create_task").inputSchema;
+  assert.equal(createSchema.properties.bunny_item_id.maxLength, 128);
+  assert.equal(createSchema.properties.bunny_task_id.maxLength, 128);
+
+  const base = VALID_INPUTS.acp_create_task[0];
+  for (const field of ["bunny_item_id", "bunny_task_id"]) {
+    const atLimit = validateToolInput("acp_create_task", { ...base, [field]: "x".repeat(128) });
+    assert.equal(atLimit.ok, true, field + " at 128 characters should pass");
+
+    const overLimit = validateToolInput("acp_create_task", { ...base, [field]: "x".repeat(129) });
+    assert.equal(overLimit.ok, false, field + " at 129 characters should fail");
+    assertUnifiedError(overLimit.error, ERROR_CODES.INVALID_PARAMS);
+    assert.ok(overLimit.error.details.errors.some((error) => error.path === "$." + field));
+  }
+
+  const followOverLimit = validateToolInput("acp_follow_up", {
+    ...VALID_INPUTS.acp_follow_up[0],
+    bunny_item_id: "i".repeat(129)
+  });
+  assert.equal(followOverLimit.ok, false);
+  assertUnifiedError(followOverLimit.error, ERROR_CODES.INVALID_PARAMS);
+  assert.ok(followOverLimit.error.details.errors.some((error) => error.path === "$.bunny_item_id"));
+});

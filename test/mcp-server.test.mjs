@@ -304,3 +304,66 @@ test("stdio MCP server negotiates its latest protocol version when the requested
   const stopped = await server.stop();
   assert.equal(stopped.code, 0);
 });
+
+test("stdio tools/call enforces 128-character bunny identifier limits before handler dispatch", async (t) => {
+  const server = createServerProcess();
+  t.after(async () => {
+    if (server.child.exitCode === null) {
+      server.child.kill();
+    }
+  });
+
+  server.send({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "test-client", version: "0.0.0" }
+    }
+  });
+  await server.waitForId(1);
+  server.send({ jsonrpc: "2.0", method: "notifications/initialized", params: {} });
+
+  const baseArgs = {
+    bunny_item_id: "i".repeat(128),
+    bunny_task_id: "t".repeat(128),
+    agent_profile_id: "example-agent",
+    cwd: "/absolute/path/to/workspace",
+    prompt: [{ type: "text", text: "Implement the change." }],
+    idempotency_key: "create-boundary-1"
+  };
+
+  server.send({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "acp_create_task", arguments: baseArgs }
+  });
+  const accepted = await server.waitForId(2);
+  assert.equal(accepted.result.structuredContent.error.code, "not_implemented");
+
+  const cases = [
+    [3, "bunny_item_id", "i".repeat(129)],
+    [4, "bunny_task_id", "t".repeat(129)]
+  ];
+  for (const [id, field, value] of cases) {
+    server.send({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name: "acp_create_task", arguments: { ...baseArgs, [field]: value } }
+    });
+    const response = await server.waitForId(id);
+    assert.equal(response.result.isError, true);
+    const payload = response.result.structuredContent;
+    assert.equal(payload.ok, false);
+    assert.equal(payload.error.code, "invalid_params");
+    assert.equal(payload.error.retryable, false);
+    assert.ok(payload.error.details.errors.some((error) => error.path === "$." + field));
+  }
+
+  const stopped = await server.stop();
+  assert.equal(stopped.code, 0);
+});
