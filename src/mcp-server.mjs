@@ -62,10 +62,23 @@ export function createMcpServer({
   input = process.stdin,
   output = process.stdout,
   handlers = createDefaultHandlers(),
-  logger = createLogger()
+  logger = createLogger(),
+  onClose = null
 } = {}) {
   let initialized = false;
   let closed = false;
+  let closeNotified = false;
+
+  const notifyClose = () => {
+    if (closeNotified) return;
+    closeNotified = true;
+    if (typeof onClose !== "function") return;
+    try {
+      Promise.resolve(onClose()).catch(() => {});
+    } catch {
+      // Shutdown cleanup must not break the protocol stream.
+    }
+  };
 
   const send = (message) => {
     if (closed || output.writableEnded) return;
@@ -208,12 +221,14 @@ export function createMcpServer({
   });
   rl.on("close", () => {
     closed = true;
+    notifyClose();
   });
 
   return {
     close() {
       closed = true;
       rl.close();
+      notifyClose();
     }
   };
 }
@@ -222,9 +237,10 @@ export function startStdioServer({
   input = process.stdin,
   output = process.stdout,
   handlers,
-  logger = createLogger()
+  logger = createLogger(),
+  onClose = null
 } = {}) {
-  const server = createMcpServer({ input, output, handlers, logger });
+  const server = createMcpServer({ input, output, handlers, logger, onClose });
   logger.info("server_started", {});
   return server;
 }

@@ -13,6 +13,7 @@ const tracePath = argValue("--trace");
 const delayMs = Number(argValue("--delay-ms") ?? "0");
 const stderrBytes = Number(argValue("--stderr-bytes") ?? "0");
 const stopReason = argValue("--stop-reason") ?? "end_turn";
+const uniqueSessions = args.includes("--unique-sessions");
 
 function trace(entry) {
   if (!tracePath) return;
@@ -186,7 +187,7 @@ async function handleMessage(message) {
       return;
     }
     sessionCounter += 1;
-    const sessionId = `fake-session-${sessionCounter}`;
+    const sessionId = uniqueSessions ? `fake-session-${process.pid}-${sessionCounter}` : `fake-session-${sessionCounter}`;
     knownSessions.add(sessionId);
     sendResult(id, { sessionId });
     if (scenario === "agent-request-after-new") {
@@ -269,6 +270,11 @@ async function handleMessage(message) {
     }
     if (scenario === "exit-on-prompt") {
       process.exit(7);
+    }
+    if (scenario === "exit-on-prompt-delayed") {
+      await delay(delayMs > 0 ? delayMs : 50);
+      process.exit(7);
+      return;
     }
     if (scenario === "slow-prompt") {
       await delay(delayMs);

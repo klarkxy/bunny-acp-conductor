@@ -72,6 +72,18 @@ function clone(value) {
   return value === undefined ? undefined : structuredClone(value);
 }
 
+function normalizeMaxConcurrentTurns(options) {
+  if (!isPlainObject(options)) return null;
+  if (options.maxConcurrentTurns === undefined || options.maxConcurrentTurns === null) return null;
+  if (!Number.isInteger(options.maxConcurrentTurns) || options.maxConcurrentTurns < 1) {
+    throw validationError(
+      [{ path: "$.options.maxConcurrentTurns", message: "must be a positive integer" }],
+      "Store options are invalid."
+    );
+  }
+  return options.maxConcurrentTurns;
+}
+
 function serializeState(state) {
   return `${JSON.stringify(state, null, 2)}\n`;
 }
@@ -510,6 +522,30 @@ export class ConductorStore {
     }
   }
 
+  #assertProfileSlotAvailable(state, profileId, maxConcurrentTurns) {
+    if (maxConcurrentTurns === null) return;
+    let inFlightTurns = 0;
+    for (const turn of Object.values(state.turns)) {
+      if (TURN_TERMINAL_PHASES.has(turn.phase)) continue;
+      const owner = state.tasks[turn.task_id];
+      if (owner && owner.agent_profile_id === profileId) inFlightTurns += 1;
+    }
+    if (inFlightTurns >= maxConcurrentTurns) {
+      throw new StoreError(
+        ERROR_CODES.PROFILE_CONCURRENCY_LIMIT,
+        `Agent profile ${profileId} has reached its max_concurrent_turns limit (${maxConcurrentTurns}).`,
+        {
+          retryable: true,
+          details: {
+            agent_profile_id: profileId,
+            max_concurrent_turns: maxConcurrentTurns,
+            in_flight_turns: inFlightTurns
+          }
+        }
+      );
+    }
+  }
+
   #buildTaskAndTurn(state, normalized, now) {
     let taskId = generateTaskId();
     while (state.tasks[taskId]) taskId = generateTaskId();
@@ -650,6 +686,47 @@ export class ConductorStore {
     return this.#readResultFile(turnId);
   }
 
+  readTurnRequest(turnId) {
+    this.#assertOpen();
+    let file;
+    try {
+      file = this.#paths.turnRequestFile(turnId);
+    } catch (error) {
+      throw validationError([{ path: "$.turn_id", message: error.message }], "Turn id is invalid.");
+    }
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch (error) {
+      if (error && error.code === "ENOENT") return null;
+      throw new StoreError(STORE_ERROR_CODES.IO, `Unable to read turn request ${turnId}: ${error.message}`, {
+        retryable: false,
+        details: { turn_id: turnId }
+      });
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new StoreError(STORE_ERROR_CODES.CORRUPT, `Request file for turn ${turnId} is not valid JSON.`, {
+        retryable: false,
+        details: { turn_id: turnId }
+      });
+    }
+    if (
+      !isPlainObject(parsed) ||
+      typeof parsed.task_id !== "string" ||
+      typeof parsed.turn_id !== "string" ||
+      parsed.turn_id !== turnId
+    ) {
+      throw new StoreError(STORE_ERROR_CODES.CORRUPT, `Request file for turn ${turnId} has an invalid structure.`, {
+        retryable: false,
+        details: { turn_id: turnId }
+      });
+    }
+    return clone(parsed);
+  }
+
   #readResultFile(turnId) {
     let file;
     try {
@@ -699,8 +776,9 @@ export class ConductorStore {
 
   // ---------- Create / follow-up / binding ----------
 
-  async createTask(input) {
+  async createTask(input, options = {}) {
     const normalized = validateCreateTaskInput(input);
+    const maxConcurrentTurns = normalizeMaxConcurrentTurns(options);
     const derivedFingerprint = computeRequestFingerprint({
       agent_profile_id: normalized.agent_profile_id,
       cwd: normalized.cwd,
@@ -787,6 +865,7 @@ export class ConductorStore {
             }
           );
         }
+        this.#assertProfileSlotAvailable(state, normalized.agent_profile_id, maxConcurrentTurns);
         const created = this.#buildTaskAndTurn(state, normalized, now);
         state.tasks[created.task.task_id] = created.task;
         state.turns[created.turn.turn_id] = created.turn;
@@ -809,6 +888,7 @@ export class ConductorStore {
         };
       }
 
+      this.#assertProfileSlotAvailable(state, normalized.agent_profile_id, maxConcurrentTurns);
       const created = this.#buildTaskAndTurn(state, normalized, now);
       state.tasks[created.task.task_id] = created.task;
       state.turns[created.turn.turn_id] = created.turn;
@@ -830,8 +910,9 @@ export class ConductorStore {
     });
   }
 
-  async followUp(input) {
+  async followUp(input, options = {}) {
     const normalized = validateFollowUpInput(input);
+    const maxConcurrentTurns = normalizeMaxConcurrentTurns(options);
     return this.#withTransaction((state) => {
       const now = this.#now();
       const task = this.#requireTask(state, normalized.task_id);
@@ -930,6 +1011,8 @@ export class ConductorStore {
           }
         );
       }
+
+      this.#assertProfileSlotAvailable(state, task.agent_profile_id, maxConcurrentTurns);
 
       const existingTurns = turnsForTask(state, task.task_id);
       const nextSeq = existingTurns.reduce((max, turn) => Math.max(max, turn.seq), 0) + 1;
@@ -1391,7 +1474,72 @@ export class ConductorStore {
     turn.finished_at = now;
   }
 
-  // ---------- Turn results ----------
+  // ---------- Turn request records & results ----------
+
+  async writeTurnRequest({ task_id, turn_id, request } = {}) {
+    this.#assertOpen();
+    if (typeof task_id !== "string" || task_id === "" || typeof turn_id !== "string" || turn_id === "") {
+      throw validationError([{ path: "$", message: "task_id and turn_id are required strings" }], "Turn request input is invalid.");
+    }
+    if (!isPlainObject(request)) {
+      throw validationError([{ path: "$.request", message: "must be an object" }], "Turn request input is invalid.");
+    }
+    if (request.task_id !== undefined && request.task_id !== task_id) {
+      throw validationError([{ path: "$.request.task_id", message: "must equal the requested task_id" }], "Turn request input is invalid.");
+    }
+    if (request.turn_id !== undefined && request.turn_id !== turn_id) {
+      throw validationError([{ path: "$.request.turn_id", message: "must equal the requested turn_id" }], "Turn request input is invalid.");
+    }
+    let serialized;
+    const record = { schemaVersion: 1, ...clone(request), task_id, turn_id };
+    try {
+      serialized = `${JSON.stringify(record, null, 2)}\n`;
+    } catch {
+      throw validationError([{ path: "$.request", message: "must be JSON-serializable" }], "Turn request input is invalid.");
+    }
+    return this.#enqueue(async () => {
+      const state = this.#currentState();
+      const turn = state.turns[turn_id];
+      if (!turn || turn.task_id !== task_id) {
+        throw new StoreError(ERROR_CODES.TASK_MAPPING_MISMATCH, "The turn does not belong to the supplied conductor task.", {
+          retryable: false,
+          details: { task_id, turn_id }
+        });
+      }
+      let file;
+      try {
+        file = this.#paths.turnRequestFile(turn_id);
+      } catch (error) {
+        throw validationError([{ path: "$.turn_id", message: error.message }], "Turn id is invalid.");
+      }
+      if (fs.existsSync(file)) {
+        let existing;
+        try {
+          existing = JSON.parse(fs.readFileSync(file, "utf8"));
+        } catch {
+          throw new StoreError(STORE_ERROR_CODES.CORRUPT, `Request file for turn ${turn_id} is not valid JSON.`, {
+            retryable: false,
+            details: { turn_id, file: "turns/" + turn_id + ".request.json" }
+          });
+        }
+        if (!isPlainObject(existing) || existing.task_id !== task_id || existing.turn_id !== turn_id) {
+          throw new StoreError(STORE_ERROR_CODES.CORRUPT, `Request file for turn ${turn_id} has an invalid identity.`, {
+            retryable: false,
+            details: { turn_id }
+          });
+        }
+        if (existing.prompt_sha256 !== record.prompt_sha256) {
+          throw new StoreError(STORE_ERROR_CODES.VALIDATION_FAILED, "The turn request record is already finalized with a different prompt.", {
+            retryable: false,
+            details: { task_id, turn_id, reason: "request_immutable" }
+          });
+        }
+        return clone(existing);
+      }
+      await atomicWriteFile(file, serialized);
+      return clone(record);
+    });
+  }
 
   async writeTurnResult({ task_id, turn_id, result } = {}) {
     this.#assertOpen();

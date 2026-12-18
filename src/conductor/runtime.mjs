@@ -1,0 +1,952 @@
+import { ERROR_CODES, createError, isPlainObject } from "../errors.mjs";
+import { createLogger } from "../log.mjs";
+import { openStore } from "../store.mjs";
+import { StoreError } from "../store/errors.mjs";
+import { VALID_STOP_REASONS, computeRequestFingerprint } from "../store/domain.mjs";
+import { formatConfigErrors, loadConfigFile, prepareLaunchPlan, validateConfig } from "../profiles.mjs";
+import { validateToolInput } from "../tools.mjs";
+import {
+  ACP_PROTOCOL_VERSION,
+  AcpConnection,
+  AcpError,
+  asAcpError,
+  createProtocolAdapter
+} from "../acp/index.mjs";
+import {
+  buildPromptSummary,
+  buildTurnRequestRecord,
+  computePromptDigest,
+  normalizePrompt,
+  validatePromptForCapabilities
+} from "./prompt.mjs";
+
+const STORE_FIELDS = ["dataDir", "env", "homedir", "now", "ownerLock", "recoverOnOpen", "lockTimeoutMs", "lockPollMs", "retention"];
+
+function readEnvValue(env, name, platform) {
+  if (!env || typeof env !== "object") return undefined;
+  if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
+  if (platform === "win32") {
+    const lower = name.toLowerCase();
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === lower) return env[key];
+    }
+  }
+  return undefined;
+}
+
+function collectProfileSecrets(profile, env, platform) {
+  const secrets = [];
+  const add = (value) => {
+    if (typeof value === "string" && value.length > 0) secrets.push(value);
+  };
+  if (isPlainObject(profile?.env)) {
+    for (const value of Object.values(profile.env)) add(value);
+  }
+  if (Array.isArray(profile?.env_passthrough)) {
+    for (const name of profile.env_passthrough) add(readEnvValue(env, name, platform));
+  }
+  return Array.from(new Set(secrets));
+}
+
+function mapToolError(error) {
+  if (error instanceof StoreError) {
+    if (Object.values(ERROR_CODES).includes(error.code)) {
+      return createError(error.code, error.message, {
+        retryable: error.retryable,
+        details: isPlainObject(error.details) ? error.details : {}
+      });
+    }
+    if (error.code === "store_validation_failed") {
+      return createError(ERROR_CODES.INVALID_PARAMS, error.message, {
+        retryable: false,
+        details: isPlainObject(error.details) ? error.details : {}
+      });
+    }
+    return createError(ERROR_CODES.INTERNAL_ERROR, error.message, {
+      retryable: false,
+      details: {
+        store_code: error.code,
+        ...(isPlainObject(error.details) ? error.details : {})
+      }
+    });
+  }
+  if (error instanceof AcpError) {
+    return createError(error.code, error.message, {
+      retryable: error.retryable,
+      details: isPlainObject(error.details) ? error.details : {}
+    });
+  }
+  if (isPlainObject(error) && typeof error.code === "string" && typeof error.message === "string") {
+    return createError(error.code, error.message, {
+      retryable: typeof error.retryable === "boolean" ? error.retryable : undefined,
+      details: isPlainObject(error.details) ? error.details : {}
+    });
+  }
+  return createError(ERROR_CODES.INTERNAL_ERROR, "Tool failed inside the conductor runtime.", {
+    retryable: false,
+    details: {}
+  });
+}
+
+function errorObjectForStore(structured) {
+  return {
+    code: structured.code,
+    message: structured.message,
+    retryable: Boolean(structured.retryable),
+    details: isPlainObject(structured.details) ? structured.details : {}
+  };
+}
+
+export class ConductorRuntime {
+  #options;
+  #logger;
+  #store = null;
+  #opening = null;
+  #connections = new Map();
+  #closing = null;
+
+  constructor(options = {}) {
+    this.#options = isPlainObject(options) ? options : {};
+    this.#logger = this.#options.logger ?? createLogger();
+  }
+
+  get store() {
+    return this.#store;
+  }
+
+  get handlers() {
+    return {
+      acp_create_task: (args) => this.handleCreateTask(args),
+      acp_follow_up: (args) => this.handleFollowUp(args)
+    };
+  }
+
+  async open() {
+    return this.#ensureStore();
+  }
+
+  async #ensureStore() {
+    if (this.#store) return this.#store;
+    if (!this.#opening) {
+      this.#opening = (async () => {
+        const openOptions = { logger: this.#logger };
+        for (const key of STORE_FIELDS) {
+          if (this.#options[key] !== undefined) openOptions[key] = this.#options[key];
+        }
+        const store = await openStore(openOptions);
+        this.#store = store;
+        return store;
+      })().catch((error) => {
+        this.#opening = null;
+        throw error;
+      });
+    }
+    return this.#opening;
+  }
+
+  async close() {
+    if (this.#closing) return this.#closing;
+    this.#closing = (async () => {
+      const entries = [...this.#connections.values()];
+      this.#connections.clear();
+      await Promise.all(entries.map(async (entry) => {
+        if (typeof entry.exitUnsubscribe === "function") {
+          try {
+            entry.exitUnsubscribe();
+          } catch {
+            // Listener cleanup is best effort.
+          }
+        }
+        try {
+          await entry.connection.close({ gracefulMs: 100, killTimeoutMs: 500 });
+        } catch {
+          // Closing an already dead connection is best effort.
+        }
+      }));
+      const store = this.#store;
+      this.#store = null;
+      this.#opening = null;
+      if (store) {
+        try {
+          await store.close();
+        } catch {
+          // Store lock release is best effort during shutdown.
+        }
+      }
+    })().finally(() => {
+      this.#closing = null;
+    });
+    return this.#closing;
+  }
+
+  async handleCreateTask(rawArgs) {
+    return this.#runTool("acp_create_task", rawArgs, (args) => this.createTask(args));
+  }
+
+  async handleFollowUp(rawArgs) {
+    return this.#runTool("acp_follow_up", rawArgs, (args) => this.followUp(args));
+  }
+
+  async #runTool(toolName, rawArgs, fn) {
+    const validation = validateToolInput(toolName, rawArgs);
+    if (!validation.ok) return { ok: false, error: validation.error };
+    try {
+      return await fn(validation.value);
+    } catch (error) {
+      return { ok: false, error: mapToolError(error) };
+    }
+  }
+
+  #env() {
+    return this.#options.env ?? process.env;
+  }
+
+  #platform() {
+    return this.#options.platform ?? process.platform;
+  }
+
+  #nowIso() {
+    return typeof this.#options.now === "function" ? this.#options.now() : new Date().toISOString();
+  }
+
+  #loadConfig(store) {
+    if (this.#options.config !== undefined) {
+      const validation = validateConfig(this.#options.config);
+      if (!validation.ok) {
+        throw new AcpError(createError(
+          ERROR_CODES.INVALID_PARAMS,
+          `Agent profile configuration is invalid: ${formatConfigErrors(validation.errors)}`,
+          { retryable: false, details: { reason: "config_invalid", errors: validation.errors } }
+        ));
+      }
+      return validation.config;
+    }
+    const configPath = this.#options.configPath ?? store.paths.config;
+    const loaded = loadConfigFile(configPath);
+    if (!loaded.ok) {
+      const missing = loaded.errors.some((entry) => /Cannot read config file/.test(entry.message));
+      throw new AcpError(createError(
+        ERROR_CODES.INVALID_PARAMS,
+        `Agent profile configuration cannot be loaded: ${formatConfigErrors(loaded.errors)}`,
+        { retryable: false, details: { reason: missing ? "config_missing" : "config_invalid", errors: loaded.errors } }
+      ));
+    }
+    return loaded.config;
+  }
+
+  #findProfile(config, profileId) {
+    const profile = config.profiles.find((entry) => entry.profile_id === profileId) ?? null;
+    if (!profile) {
+      throw new AcpError(createError(
+        ERROR_CODES.PROFILE_NOT_FOUND,
+        `Agent profile ${profileId} was not found in the configuration.`,
+        { retryable: false, details: { agent_profile_id: profileId } }
+      ));
+    }
+    return profile;
+  }
+
+  #prepareProfileLaunch(profile, cwd) {
+    const launch = prepareLaunchPlan(profile, {
+      cwd,
+      env: this.#env(),
+      platform: this.#platform()
+    });
+    if (!launch.ok) throw new AcpError(launch.error);
+    return launch.plan;
+  }
+
+  async createTask(args) {
+    const prompt = normalizePrompt(args.prompt);
+    const store = await this.#ensureStore();
+    const config = this.#loadConfig(store);
+    const profile = this.#findProfile(config, args.agent_profile_id);
+    const plan = this.#prepareProfileLaunch(profile, args.cwd);
+    const secrets = collectProfileSecrets(profile, this.#env(), this.#platform());
+    const digest = computePromptDigest(prompt);
+    const promptSummary = buildPromptSummary(prompt, { secrets });
+    const requestFingerprint = computeRequestFingerprint({
+      agent_profile_id: profile.profile_id,
+      cwd: plan.cwd,
+      prompt_sha256: digest.prompt_sha256
+    });
+    const created = await store.createTask({
+      bunny_item_id: args.bunny_item_id,
+      bunny_task_id: args.bunny_task_id,
+      agent_profile_id: profile.profile_id,
+      cwd: plan.cwd,
+      idempotency_key: args.idempotency_key,
+      request_fingerprint: requestFingerprint,
+      prompt_sha256: digest.prompt_sha256,
+      prompt_bytes: digest.prompt_bytes,
+      prompt_summary: promptSummary
+    }, { maxConcurrentTurns: profile.max_concurrent_turns });
+    if (created.reused) return this.#createReusedPayload(store, created);
+    const { task, turn } = created;
+    await store.transitionTask({ task_id: task.task_id, to: "starting" });
+    const dispatched = await this.#prepareAndDispatch({
+      store,
+      task,
+      turn,
+      profile,
+      plan,
+      prompt,
+      digest,
+      secrets,
+      action: "create",
+      binding: null
+    });
+    const payload = {
+      ok: true,
+      task_id: task.task_id,
+      external_session_id: dispatched.external_session_id,
+      turn_id: turn.turn_id,
+      status: dispatched.task.status,
+      prompt_delivered: dispatched.task.prompt_delivered,
+      reused: false,
+      reattempt: created.reattempt === true
+    };
+    if (created.previous_task_id) payload.previous_task_id = created.previous_task_id;
+    return payload;
+  }
+
+  #createReusedPayload(store, created) {
+    const { task, turn } = created;
+    const binding = store.getBinding(task.task_id);
+    return {
+      ok: true,
+      task_id: task.task_id,
+      external_session_id: binding?.external_session_id ?? turn?.external_session_id ?? null,
+      turn_id: turn?.turn_id ?? task.current_turn_id ?? null,
+      status: task.status,
+      prompt_delivered: task.prompt_delivered,
+      reused: true,
+      reattempt: false,
+      previous_task_id: null
+    };
+  }
+
+  async followUp(args) {
+    const prompt = normalizePrompt(args.prompt);
+    const store = await this.#ensureStore();
+    const taskSnapshot = store.getTask(args.task_id);
+    if (!taskSnapshot) {
+      throw new AcpError(createError(
+        ERROR_CODES.TASK_NOT_FOUND,
+        `Conductor task ${args.task_id} was not found.`,
+        { retryable: false, details: { task_id: args.task_id } }
+      ));
+    }
+    const config = this.#loadConfig(store);
+    const profile = this.#findProfile(config, taskSnapshot.agent_profile_id);
+    const secrets = collectProfileSecrets(profile, this.#env(), this.#platform());
+    const digest = computePromptDigest(prompt);
+    const promptSummary = buildPromptSummary(prompt, { secrets });
+    const followed = await store.followUp({
+      task_id: args.task_id,
+      idempotency_key: args.idempotency_key,
+      prompt_sha256: digest.prompt_sha256,
+      prompt_bytes: digest.prompt_bytes,
+      prompt_summary: promptSummary,
+      bunny_item_id: args.bunny_item_id,
+      bunny_task_id: args.bunny_task_id
+    }, { maxConcurrentTurns: profile.max_concurrent_turns });
+    if (followed.reused) return this.#followUpReusedPayload(store, followed);
+    const { task, turn } = followed;
+    const binding = store.getBinding(task.task_id);
+    let plan;
+    try {
+      plan = this.#prepareProfileLaunch(profile, binding?.cwd ?? task.cwd);
+    } catch (error) {
+      const structured = toAcpError(error);
+      await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured);
+      throw this.#withTurnDetails(structured, {
+        task_id: task.task_id,
+        turn_id: turn.turn_id,
+        status: "failed",
+        prompt_delivered: false
+      });
+    }
+    const dispatched = await this.#prepareAndDispatch({
+      store,
+      task,
+      turn,
+      profile,
+      plan,
+      prompt,
+      digest,
+      secrets,
+      action: "follow_up",
+      binding
+    });
+    return {
+      ok: true,
+      task_id: task.task_id,
+      external_session_id: dispatched.external_session_id,
+      turn_id: turn.turn_id,
+      status: dispatched.task.status,
+      prompt_delivered: dispatched.task.prompt_delivered,
+      reused: false
+    };
+  }
+
+  #followUpReusedPayload(store, followed) {
+    const { task, turn } = followed;
+    const binding = store.getBinding(task.task_id);
+    return {
+      ok: true,
+      task_id: task.task_id,
+      external_session_id: binding?.external_session_id ?? turn?.external_session_id ?? null,
+      turn_id: turn.turn_id,
+      status: task.status,
+      prompt_delivered: task.prompt_delivered,
+      reused: true
+    };
+  }
+
+  #liveEntry(taskId, sessionId) {
+    const entry = this.#connections.get(taskId) ?? null;
+    if (!entry) return null;
+    if (!entry.connection.alive || !entry.adapter.getSession(sessionId)) {
+      this.#connections.delete(taskId);
+      void this.#closeConnectionQuietly(entry.connection);
+      if (typeof entry.exitUnsubscribe === "function") {
+        try {
+          entry.exitUnsubscribe();
+        } catch {
+          // Listener cleanup is best effort.
+        }
+      }
+      return null;
+    }
+    return entry;
+  }
+
+  async #launchEntry(taskId, profile, plan, setupTimeoutMs, deadline) {
+    let connection;
+    try {
+      connection = new AcpConnection({
+        profile,
+        cwd: plan.cwd,
+        env: this.#env(),
+        platform: this.#platform(),
+        logger: this.#logger,
+        requestTimeoutMs: setupTimeoutMs,
+        ...(this.#options.spawnImpl !== undefined ? { spawnImpl: this.#options.spawnImpl } : {}),
+        ...(this.#options.stderrLimitBytes !== undefined ? { stderrLimitBytes: this.#options.stderrLimitBytes } : {})
+      });
+    } catch (error) {
+      throw toAcpError(error);
+    }
+    let adapter;
+    try {
+      adapter = createProtocolAdapter(ACP_PROTOCOL_VERSION, connection, {
+        initializeTimeoutMs: setupTimeoutMs,
+        sessionSetupTimeoutMs: setupTimeoutMs
+      });
+      await this.#withinDeadline(() => adapter.initialize(), deadline, "initialize", setupTimeoutMs);
+    } catch (error) {
+      await this.#closeConnectionQuietly(connection);
+      throw this.#mapPreparationError(error, "initialize");
+    }
+    const entry = {
+      taskId,
+      profileId: profile.profile_id,
+      connection,
+      adapter,
+      sessionId: null,
+      exitUnsubscribe: null
+    };
+    entry.exitUnsubscribe = connection.onExit(() => {
+      if (this.#connections.get(taskId) === entry) this.#connections.delete(taskId);
+    });
+    return entry;
+  }
+
+  #mapPreparationError(error, phase) {
+    const acp = toAcpError(error);
+    const details = isPlainObject(acp.details) ? acp.details : {};
+    if (phase === "session_new") {
+      if (
+        acp.code === ERROR_CODES.AUTH_REQUIRED ||
+        acp.code === ERROR_CODES.REQUEST_TIMEOUT ||
+        acp.code === ERROR_CODES.CWD_NOT_ALLOWED ||
+        acp.code === ERROR_CODES.INVALID_PARAMS ||
+        acp.code === ERROR_CODES.PROTOCOL_VERSION_UNSUPPORTED
+      ) {
+        return acp;
+      }
+      if (
+        acp.code === ERROR_CODES.AGENT_ERROR ||
+        acp.code === ERROR_CODES.PROTOCOL_ERROR ||
+        acp.code === ERROR_CODES.PROCESS_EXITED ||
+        acp.code === ERROR_CODES.SESSION_SETUP_FAILED
+      ) {
+        return new AcpError(createError(
+          ERROR_CODES.SESSION_SETUP_FAILED,
+          "Failed to establish the external ACP session.",
+          {
+            retryable: false,
+            details: {
+              phase: "session_new",
+              cause_code: acp.code,
+              jsonrpc_code: Number.isInteger(details.jsonrpc_code) ? details.jsonrpc_code : null,
+              agent_message: typeof details.agent_message === "string" ? details.agent_message : null,
+              reason: typeof details.reason === "string" ? details.reason : null
+            }
+          }
+        ));
+      }
+      return acp;
+    }
+    if (phase === "session_resume" || phase === "session_load") {
+      if (
+        acp.code === ERROR_CODES.AUTH_REQUIRED ||
+        acp.code === ERROR_CODES.REQUEST_TIMEOUT ||
+        acp.code === ERROR_CODES.CWD_NOT_ALLOWED ||
+        acp.code === ERROR_CODES.INVALID_PARAMS ||
+        acp.code === ERROR_CODES.PROTOCOL_VERSION_UNSUPPORTED ||
+        acp.code === ERROR_CODES.SESSION_UNRESUMABLE
+      ) {
+        return acp;
+      }
+      return new AcpError(createError(
+        ERROR_CODES.SESSION_UNRESUMABLE,
+        "Failed to restore the external session.",
+        {
+          retryable: false,
+          details: {
+            phase: typeof details.phase === "string" ? details.phase : phase,
+            reason: "restore_failed",
+            capability: typeof details.capability === "string" ? details.capability : null,
+            cause_code: acp.code,
+            jsonrpc_code: Number.isInteger(details.jsonrpc_code) ? details.jsonrpc_code : null,
+            agent_message: typeof details.agent_message === "string" ? details.agent_message : null,
+            session_id: typeof details.session_id === "string" ? details.session_id : null
+          }
+        }
+      ));
+    }
+    return acp;
+  }
+
+  async #restoreSession(entry, sessionId, cwd, deadline, setupTimeoutMs) {
+    const capabilities = entry.adapter.capabilities ?? {};
+    const probed = {
+      load_session: capabilities.loadSession === true,
+      session_resume: capabilities.sessionCapabilities?.resume === true
+    };
+    try {
+      return await this.#withinDeadline(
+        () => entry.adapter.resumeSession(sessionId, cwd),
+        deadline,
+        "session_resume",
+        setupTimeoutMs
+      );
+    } catch (error) {
+      const phase = isPlainObject(error?.details) && (error.details.phase === "session_load" || error.details.phase === "session_resume")
+        ? error.details.phase
+        : "session_resume";
+      const mapped = this.#mapPreparationError(error, phase);
+      const mappedDetails = isPlainObject(mapped.details) ? mapped.details : {};
+      throw new AcpError(createError(mapped.code, mapped.message, {
+        retryable: mapped.retryable,
+        details: {
+          ...mappedDetails,
+          phase: typeof mappedDetails.phase === "string" ? mappedDetails.phase : phase,
+          capabilities: probed,
+          session_id: typeof mappedDetails.session_id === "string" ? mappedDetails.session_id : sessionId
+        }
+      }));
+    }
+  }
+
+  async #prepareAndDispatch({ store, task, turn, profile, plan, prompt, digest, secrets, action, binding }) {
+    const setupTimeoutMs = profile.setup_timeout_ms;
+    const deadline = Date.now() + setupTimeoutMs;
+    let entry = null;
+    let sessionId = null;
+    let phase = "initialize";
+    try {
+      if (action === "follow_up") {
+        sessionId = binding.external_session_id;
+        entry = this.#liveEntry(task.task_id, sessionId);
+        if (!entry) {
+          phase = "initialize";
+          entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline);
+          phase = "session_resume";
+          await this.#restoreSession(entry, sessionId, plan.cwd, deadline, setupTimeoutMs);
+        }
+        phase = "prompt_validate";
+        validatePromptForCapabilities(prompt, entry.adapter.capabilities?.promptCapabilities);
+        this.#connections.set(task.task_id, entry);
+      } else {
+        phase = "initialize";
+        entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline);
+        phase = "prompt_validate";
+        validatePromptForCapabilities(prompt, entry.adapter.capabilities?.promptCapabilities);
+        phase = "session_new";
+        const session = await this.#withinDeadline(
+          () => entry.adapter.newSession(plan.cwd),
+          deadline,
+          "session_new",
+          setupTimeoutMs
+        );
+        sessionId = session.sessionId;
+        const capabilities = entry.adapter.capabilities ?? {};
+        await store.bindSession({
+          task_id: task.task_id,
+          external_session_id: sessionId,
+          agent_profile_id: profile.profile_id,
+          cwd: plan.cwd,
+          protocol_version: 1,
+          agent_info: entry.adapter.agentInfo ?? null,
+          capabilities_snapshot: {
+            load_session: capabilities.loadSession === true,
+            session_resume: capabilities.sessionCapabilities?.resume === true,
+            prompt_capabilities: capabilities.promptCapabilities ?? null
+          }
+        });
+        entry.sessionId = sessionId;
+        this.#connections.set(task.task_id, entry);
+      }
+    } catch (error) {
+      const structured = this.#mapPreparationError(error, phase);
+      if (entry) await this.#dropConnection(task.task_id, entry);
+      await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured);
+      throw this.#withTurnDetails(structured, {
+        task_id: task.task_id,
+        turn_id: turn.turn_id,
+        status: "failed",
+        prompt_delivered: false
+      });
+    }
+    return this.#dispatchPrepared({
+      store,
+      task,
+      turn,
+      prompt,
+      digest,
+      secrets,
+      entry,
+      sessionId,
+      deadline,
+      setupTimeoutMs
+    });
+  }
+
+  async #dispatchPrepared({ store, task, turn, prompt, digest, secrets, entry, sessionId, deadline, setupTimeoutMs }) {
+    try {
+      if (Date.now() >= deadline) throw this.#timeoutError("prompt_dispatch", setupTimeoutMs);
+      const requestRecord = buildTurnRequestRecord({
+        task,
+        turn,
+        prompt,
+        digest,
+        secrets,
+        external_session_id: sessionId,
+        created_at: this.#nowIso()
+      });
+      await store.writeTurnRequest({
+        task_id: task.task_id,
+        turn_id: turn.turn_id,
+        request: requestRecord
+      });
+    } catch (error) {
+      const structured = error instanceof AcpError ? error : toAcpError(error);
+      await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured);
+      await this.#dropConnection(task.task_id, entry);
+      throw this.#withTurnDetails(structured, {
+        task_id: task.task_id,
+        turn_id: turn.turn_id,
+        status: "failed",
+        prompt_delivered: false
+      });
+    }
+    let started;
+    try {
+      started = await this.#withinDeadline(
+        () => entry.adapter.dispatchPrompt(sessionId, prompt, {
+          beforeWrite: async ({ requestId }) => {
+            await store.transitionTurn({
+              task_id: task.task_id,
+              turn_id: turn.turn_id,
+              to: "dispatching",
+              patch: { jsonrpc_request_id: requestId }
+            });
+          }
+        }),
+        deadline,
+        "prompt_dispatch",
+        setupTimeoutMs
+      );
+    } catch (error) {
+      const structured = error instanceof StoreError ? toAcpError(mapToolError(error)) : toAcpError(error);
+      const finalized = await this.#resolveDispatchFailure(store, task.task_id, turn.turn_id, structured);
+      await this.#dropConnection(task.task_id, entry);
+      throw this.#withTurnDetails(structured, {
+        task_id: task.task_id,
+        turn_id: turn.turn_id,
+        status: finalized.status,
+        prompt_delivered: finalized.prompt_delivered
+      });
+    }
+    if (Date.now() >= deadline) {
+      const structured = this.#timeoutError("prompt_dispatch", setupTimeoutMs);
+      await this.#finalizeDispatchUnknown(store, task.task_id, turn.turn_id, structured);
+      await this.#dropConnection(task.task_id, entry);
+      throw this.#withTurnDetails(structured, {
+        task_id: task.task_id,
+        turn_id: turn.turn_id,
+        status: "unknown",
+        prompt_delivered: "unknown"
+      });
+    }
+    let dispatched;
+    try {
+      dispatched = await store.transitionTurn({
+        task_id: task.task_id,
+        turn_id: turn.turn_id,
+        to: "dispatched",
+        patch: { jsonrpc_request_id: started.requestId }
+      });
+    } catch (error) {
+      const structured = toAcpError(mapToolError(error));
+      await this.#finalizeDispatchUnknown(store, task.task_id, turn.turn_id, structured);
+      await this.#dropConnection(task.task_id, entry);
+      throw this.#withTurnDetails(structured, {
+        task_id: task.task_id,
+        turn_id: turn.turn_id,
+        status: "unknown",
+        prompt_delivered: "unknown"
+      });
+    }
+    this.#watchResponse(store, entry, task.task_id, turn.turn_id, started.requestId, started.response, entry.profileId);
+    return {
+      task: dispatched.task,
+      turn: dispatched.turn,
+      external_session_id: sessionId
+    };
+  }
+
+  async #resolveDispatchFailure(store, taskId, turnId, structured) {
+    let turn = null;
+    try {
+      turn = store.getTurn(turnId);
+    } catch {
+      turn = null;
+    }
+    const errorObject = errorObjectForStore(structured);
+    if (turn && turn.phase === "prepared") {
+      try {
+        await store.transitionTurn({
+          task_id: taskId,
+          turn_id: turnId,
+          to: "failed",
+          patch: { error: errorObject, prompt_delivered: false }
+        });
+      } catch (error) {
+        this.#logFinalizeFailure(taskId, turnId, error);
+      }
+      return { status: "failed", prompt_delivered: false };
+    }
+    try {
+      await store.transitionTurn({
+        task_id: taskId,
+        turn_id: turnId,
+        to: "unknown",
+        patch: { error: errorObject, prompt_delivered: "unknown", reason: "prompt_dispatch_unknown" }
+      });
+    } catch (error) {
+      this.#logFinalizeFailure(taskId, turnId, error);
+    }
+    return { status: "unknown", prompt_delivered: "unknown" };
+  }
+
+  async #finalizeDispatchUnknown(store, taskId, turnId, structured) {
+    try {
+      await store.transitionTurn({
+        task_id: taskId,
+        turn_id: turnId,
+        to: "unknown",
+        patch: {
+          error: errorObjectForStore(structured),
+          prompt_delivered: "unknown",
+          reason: "prompt_dispatch_unknown"
+        }
+      });
+    } catch (error) {
+      this.#logFinalizeFailure(taskId, turnId, error);
+    }
+  }
+
+  async #failPreparedTurn(store, taskId, turnId, structured) {
+    try {
+      await store.transitionTurn({
+        task_id: taskId,
+        turn_id: turnId,
+        to: "failed",
+        patch: { error: errorObjectForStore(structured), prompt_delivered: false }
+      });
+    } catch (error) {
+      this.#logFinalizeFailure(taskId, turnId, error);
+    }
+  }
+
+  #watchResponse(store, entry, taskId, turnId, requestId, response, profileId) {
+    Promise.resolve(response).then(
+      async (result) => {
+        try {
+          const stopReason = result.stop_reason;
+          if (VALID_STOP_REASONS.includes(stopReason)) {
+            await store.transitionTurn({
+              task_id: taskId,
+              turn_id: turnId,
+              to: "completed",
+              patch: { stop_reason: stopReason }
+            });
+            return;
+          }
+          if (stopReason === "cancelled") {
+            await store.transitionTurn({
+              task_id: taskId,
+              turn_id: turnId,
+              to: "cancelled",
+              patch: { forced_cancel: false, stop_reason: "cancelled", prompt_delivered: true }
+            });
+            return;
+          }
+          const error = createError(
+            ERROR_CODES.PROTOCOL_ERROR,
+            "External agent returned an unsupported session/prompt stopReason.",
+            {
+              retryable: false,
+              details: {
+                phase: "turn_running",
+                request_id: requestId,
+                stop_reason: typeof stopReason === "string" ? stopReason.slice(0, 128) : null
+              }
+            }
+          );
+          await store.transitionTurn({
+            task_id: taskId,
+            turn_id: turnId,
+            to: "failed",
+            patch: { error, prompt_delivered: true, reason: "turn_running" }
+          });
+          await this.#dropConnection(taskId, entry);
+        } catch (error) {
+          this.#logFinalizeFailure(taskId, turnId, error);
+        }
+      },
+      async (error) => {
+        const acp = toAcpError(error);
+        const details = isPlainObject(acp.details) ? acp.details : {};
+        try {
+          if (Number.isInteger(details.jsonrpc_code)) {
+            await store.transitionTurn({
+              task_id: taskId,
+              turn_id: turnId,
+              to: "failed",
+              patch: {
+                error: acp.toJSON(),
+                prompt_delivered: true,
+                reason: typeof details.phase === "string" ? details.phase : "turn_running"
+              }
+            });
+          } else {
+            await store.transitionTurn({
+              task_id: taskId,
+              turn_id: turnId,
+              to: "unknown",
+              patch: {
+                error: acp.toJSON(),
+                prompt_delivered: "unknown",
+                reason: "prompt_response_unknown"
+              }
+            });
+          }
+          await this.#dropConnection(taskId, entry);
+        } catch (finalizeError) {
+          this.#logFinalizeFailure(taskId, turnId, finalizeError);
+        }
+      }
+    );
+    if (typeof this.#logger?.info === "function") {
+      this.#logger.info("turn_dispatched", { task_id: taskId, turn_id: turnId, profile_id: profileId, count: 1 });
+    }
+  }
+
+  #timeoutError(phase, timeoutMs) {
+    return new AcpError(createError(
+      ERROR_CODES.REQUEST_TIMEOUT,
+      `Preparation exceeded setup_timeout_ms (${timeoutMs} ms) during ${phase}.`,
+      { retryable: false, details: { phase, timeout_ms: timeoutMs } }
+    ));
+  }
+
+  async #withinDeadline(factory, deadline, phase, timeoutMs) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw this.#timeoutError(phase, timeoutMs);
+    const work = Promise.resolve().then(factory);
+    work.catch(() => {});
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(this.#timeoutError(phase, timeoutMs)), remaining);
+    });
+    try {
+      return await Promise.race([work, timeoutPromise]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
+  #withTurnDetails(structured, extra) {
+    const acp = toAcpError(structured);
+    return new AcpError(createError(acp.code, acp.message, {
+      retryable: acp.retryable,
+      details: {
+        ...(isPlainObject(acp.details) ? acp.details : {}),
+        ...extra
+      }
+    }));
+  }
+
+  async #closeConnectionQuietly(connection) {
+    try {
+      await connection.close({ gracefulMs: 0, killTimeoutMs: 500 });
+    } catch {
+      // Connection cleanup is best effort.
+    }
+  }
+
+  async #dropConnection(taskId, entry) {
+    if (this.#connections.get(taskId) === entry) this.#connections.delete(taskId);
+    if (typeof entry.exitUnsubscribe === "function") {
+      try {
+        entry.exitUnsubscribe();
+      } catch {
+        // Listener cleanup is best effort.
+      }
+    }
+    await this.#closeConnectionQuietly(entry.connection);
+  }
+
+  #logFinalizeFailure(taskId, turnId, error) {
+    if (typeof this.#logger?.warn !== "function") return;
+    const code = isPlainObject(error) && typeof error.code === "string"
+      ? error.code
+      : (error instanceof Error && typeof error.code === "string" ? error.code : ERROR_CODES.INTERNAL_ERROR);
+    this.#logger.warn("turn_finalize_failed", { task_id: taskId, turn_id: turnId, error_code: code, count: 1 });
+  }
+}
+
+function toAcpError(value) {
+  if (value instanceof AcpError) return value;
+  if (value instanceof StoreError) return new AcpError(mapToolError(value));
+  return asAcpError(value);
+}
+
+export function createConductorRuntime(options = {}) {
+  return new ConductorRuntime(options);
+}

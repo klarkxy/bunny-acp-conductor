@@ -14,6 +14,7 @@ Bunny ACP Conductor 是 Bunny 的 ACP client 插件。它通过 Agent Client Pro
 - [ADR 索引](./docs/adr/README.md)
 - [任务映射与持久化存储](./docs/storage.md)
 - [ACP 连接层（ACP v1）](./docs/acp-connection.md)
+- [创建任务与续派](./docs/conductor.md)
 
 ## 许可证
 

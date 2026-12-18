@@ -13,7 +13,7 @@
     .state.lock                 # 状态事务文件锁（短暂持有）
     .state.lock.reclaim         # 陈旧状态锁回收互斥锁（短暂持有）
     events/<task_id>.jsonl      # 归一化事件，每行含 seq
-    turns/<turn_id>.request.json # 派发前固化的请求记录（由后续 Issue 写入）
+    turns/<turn_id>.request.json # 派发前固化的请求记录（由 Issue #5 在派发前写入）
     results/<turn_id>.json      # 终态固化结果，写入后不可变
   logs/conductor.log            # 结构化日志
   .owner.lock                   # 单活实例锁：pid、pid_started_at、token、created_at、started_at、instance_id
@@ -63,12 +63,14 @@
 | - | - |
 | 生命周期 | `open()`、`close()`、`dataDir`、`paths`、`schemaVersion`、`getStats()` |
 | 读取 | `getTask(task_id)`、`listTasksByBunny(bunny_item_id, bunny_task_id)`、`lookupCreateIdempotency({ bunny_item_id, bunny_task_id, idempotency_key })`、`getBinding(task_id)`、`getBindingBySessionId(external_session_id)`、`getTurn(turn_id)`、`getCurrentTurn(task_id)`、`getTurnByIdempotencyKey(task_id, idempotency_key)`、`listTurns(task_id)`、`findInFlightTurnBySession(external_session_id)`、`hasInFlightTurn(task_id)` |
-| 创建与续派 | `createTask(input)`、`followUp(input)`、`bindSession(input)` |
-| 更新 | `updateTask(task_id, patch)`、`transitionTask(input)`、`transitionTurn(input)`、`writeTurnResult({ task_id, turn_id, result })`、`readTurnResult(turn_id)` |
+| 创建与续派 | `createTask(input, { maxConcurrentTurns })`、`followUp(input, { maxConcurrentTurns })`、`bindSession(input)` |
+| 请求记录与更新 | `writeTurnRequest({ task_id, turn_id, request })`、`readTurnRequest(turn_id)`、`updateTask(task_id, patch)`、`transitionTask(input)`、`transitionTurn(input)`、`writeTurnResult({ task_id, turn_id, result })`、`readTurnResult(turn_id)` |
 | 恢复与维护 | `recoverOnStartup({ now })`、`repairCreateIdempotencyIndex()` |
 | 保留策略 | `getRetentionPolicy()`、`setRetentionPolicy(patch)`、`applyEventRetention(task_id)`、`purgeSupersededTasks({ older_than_ms, now })`、`purgeExpiredResults({ older_than_ms, now })`、`runRetention({ now })` |
 
 读取方法同步返回深拷贝；写入方法异步执行并在返回前完成原子落盘。
+
+`createTask` 与 `followUp` 的可选第二参数 `{ maxConcurrentTurns }` 在同一事务内统计该 profile 下非终态 turn 数量；达到上限时抛出 `profile_concurrency_limit`（`retryable: true`，`details` 含 `agent_profile_id`、`max_concurrent_turns`、`in_flight_turns`）。省略该参数时保持原有行为；已命中幂等复用或同键既有 turn 的调用不占用新槽位。
 
 ## 幂等与并发约束
 
@@ -128,6 +130,8 @@
 不兼容的写入返回 `store_validation_failed` 且不落盘。`result.error` 与 `transitionTurn` 的 `patch.error` 使用同一合法形态：`{ code, message }` 加可选的布尔 `retryable`（默认 `false`）与对象 `details`（默认 `{}`）；`writeTurnResult` 落盘前用 `normalizeErrorObject` 补齐并覆盖原始 `error` 字段，恢复路径对绕过 API 手工写入的紧凑 error 也做同一归一化。`result.outcome` 接受 ≤256 字符且无控制字符的字符串或 `null`，`result.reason` 接受 ≤512 字符且无控制字符的字符串或 `null`，与 `transitionTurn` 的边界一致。
 
 兼容结果自动补齐 `schemaVersion`、`task_id`、`turn_id`、`finalized_at` 与 `error`，并按上表规范化 `status`、`prompt_delivered`、`forced_cancel`、`stop_reason`；保留 `outcome`、`reason` 及结果载荷字段（`output_text`、`tool_calls`、`usage`、`duration_ms`、`diagnostics` 等）。同一 turn 的结果文件只写一次，重复写入返回 `result_immutable`；`readTurnResult()` 读取并校验。恢复时的兼容性校验复用 `evaluateTurnResult(task, turn, result)`；即使结果文件被绕过 API 直接写入磁盘，冲突结果也会被忽略而不会破坏提交点不变量或取消已接受状态。
+
+**Turn 请求记录**：`writeTurnRequest({ task_id, turn_id, request })` 在派发前原子写入 `store/turns/<turn_id>.request.json`（含 `schemaVersion: 1`、`task_id`、`turn_id` 与传入的脱敏限长请求字段）；要求 turn 存在且属于该 task。同一文件已存在且 `prompt_sha256` 相同时幂等返回既有记录，`prompt_sha256` 不同时返回 `store_validation_failed`（`details.reason="request_immutable"`）。`readTurnRequest(turn_id)` 读取并校验记录，文件不存在返回 `null`，结构或 JSON 损坏返回 `store_corrupt`。
 
 ## 保留与清理
 
