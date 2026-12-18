@@ -1,0 +1,537 @@
+import { spawn } from "node:child_process";
+import { Buffer } from "node:buffer";
+import { ERROR_CODES, createError, isPlainObject } from "../errors.mjs";
+import { createLogger, redactText } from "../log.mjs";
+import { prepareLaunchPlan } from "../profiles.mjs";
+import { AcpError, asAcpError } from "./errors.mjs";
+import {
+  DEFAULT_MAX_LINE_BYTES,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  JsonRpcTransport,
+  validateTransportOptions
+} from "./jsonrpc.mjs";
+import { ByteTailBuffer, truncateTextBytes } from "./text.mjs";
+
+const DEFAULT_STDERR_LIMIT_BYTES = 16384;
+const DEFAULT_GRACEFUL_SHUTDOWN_MS = 2000;
+const DEFAULT_KILL_TIMEOUT_MS = 1000;
+const DEFAULT_EXIT_STREAM_DRAIN_MS = 1000;
+
+const ownedChildren = new Set();
+let exitHookInstalled = false;
+
+function installExitHook() {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  process.once("exit", () => {
+    for (const child of ownedChildren) {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill();
+        } catch {
+          // Best effort during process shutdown.
+        }
+      }
+    }
+  });
+}
+
+export function getTrackedProcessCount() {
+  return ownedChildren.size;
+}
+
+function readEnvValue(env, name, platform) {
+  if (!isPlainObject(env)) return undefined;
+  if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
+  if (platform === "win32") {
+    const lower = name.toLowerCase();
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === lower) return env[key];
+    }
+  }
+  return undefined;
+}
+
+function collectSecrets(profile, env, platform, extraSecrets) {
+  const collected = [];
+  const add = (value) => {
+    if (typeof value === "string" && value.length > 0) collected.push(value);
+  };
+  if (Array.isArray(extraSecrets)) {
+    for (const value of extraSecrets) add(value);
+  }
+  if (isPlainObject(profile?.env)) {
+    for (const value of Object.values(profile.env)) add(value);
+  }
+  if (Array.isArray(profile?.env_passthrough)) {
+    for (const name of profile.env_passthrough) {
+      add(readEnvValue(env, name, platform));
+    }
+  }
+  return Array.from(new Set(collected));
+}
+
+export class AcpConnection {
+  constructor({
+    profile,
+    cwd,
+    env = process.env,
+    platform = process.platform,
+    logger = createLogger(),
+    secrets = [],
+    requestTimeoutMs,
+    maxLineBytes,
+    stderrLimitBytes = DEFAULT_STDERR_LIMIT_BYTES,
+    gracefulShutdownMs = DEFAULT_GRACEFUL_SHUTDOWN_MS,
+    killTimeoutMs = DEFAULT_KILL_TIMEOUT_MS,
+    exitStreamDrainMs = DEFAULT_EXIT_STREAM_DRAIN_MS,
+    spawnImpl = spawn,
+    onDiagnostic = null
+  } = {}) {
+    const normalizedRequestTimeoutMs = requestTimeoutMs === undefined ? DEFAULT_REQUEST_TIMEOUT_MS : requestTimeoutMs;
+    const normalizedMaxLineBytes = maxLineBytes === undefined ? DEFAULT_MAX_LINE_BYTES : maxLineBytes;
+    validateTransportOptions({ requestTimeoutMs: normalizedRequestTimeoutMs, maxLineBytes: normalizedMaxLineBytes });
+    if (!Number.isFinite(exitStreamDrainMs) || exitStreamDrainMs < 0) {
+      throw new TypeError("exitStreamDrainMs must be a non-negative number");
+    }
+
+    const planResult = prepareLaunchPlan(profile, { cwd, env, platform });
+    if (!planResult.ok) throw asAcpError(planResult.error);
+    const plan = planResult.plan;
+    this.profileId = plan.profile_id;
+    this._logger = logger;
+    this._launchProfile = isPlainObject(profile)
+      ? {
+        ...profile,
+        allowed_cwd_roots: Array.isArray(profile.allowed_cwd_roots)
+          ? [...profile.allowed_cwd_roots]
+          : profile.allowed_cwd_roots
+      }
+      : profile;
+    this._launchEnv = env;
+    this._launchPlatform = platform;
+    this._secrets = collectSecrets(profile, env, platform, secrets);
+    this._stderrTail = new ByteTailBuffer(stderrLimitBytes);
+    this._gracefulShutdownMs = gracefulShutdownMs;
+    this._killTimeoutMs = killTimeoutMs;
+    this._exitStreamDrainMs = exitStreamDrainMs;
+    this._state = "spawning";
+    this._spawned = false;
+    this._exitInfo = null;
+    this._pendingExit = null;
+    this._exitConvergePromise = null;
+    this._exitListeners = new Set();
+    this._diagnosticListeners = new Set();
+    this._closePromise = null;
+    if (typeof onDiagnostic === "function") this._diagnosticListeners.add(onDiagnostic);
+
+    let child;
+    try {
+      child = spawnImpl(plan.command, plan.args, {
+        cwd: plan.cwd,
+        env: plan.env,
+        shell: false,
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true
+      });
+    } catch (error) {
+      throw new AcpError(createError(
+        ERROR_CODES.SPAWN_FAILED,
+        "Failed to start the external ACP agent process.",
+        {
+          retryable: false,
+          details: {
+            phase: "spawn",
+            reason: "spawn_threw",
+            profile_id: plan.profile_id,
+            os_error: typeof error?.code === "string" ? error.code : null
+          }
+        }
+      ));
+    }
+    if (!child || !child.stdin || !child.stdout || !child.stderr) {
+      try {
+        if (child && typeof child.kill === "function") child.kill();
+      } catch {
+        // Ignore cleanup failure for an invalid child handle.
+      }
+      throw new AcpError(createError(
+        ERROR_CODES.SPAWN_FAILED,
+        "Failed to start the external ACP agent process.",
+        {
+          retryable: false,
+          details: { phase: "spawn", reason: "invalid_child_handles", profile_id: plan.profile_id }
+        }
+      ));
+    }
+
+    this._child = child;
+    this.pid = Number.isInteger(child.pid) ? child.pid : null;
+    ownedChildren.add(child);
+    installExitHook();
+
+    try {
+      this._transport = new JsonRpcTransport({
+        input: child.stdout,
+        output: child.stdin,
+        requestTimeoutMs: normalizedRequestTimeoutMs,
+        maxLineBytes: normalizedMaxLineBytes,
+        secrets: this._secrets,
+        profileId: plan.profile_id,
+        logger,
+        onProtocolIssue: (issue) => this._emitDiagnostic(issue),
+        onClose: (error) => this._handleStreamClosed(error)
+      });
+
+      child.stderr.on("data", (chunk) => {
+        this._stderrTail.push(chunk);
+      });
+      child.stderr.on("error", () => {});
+      child.stdout.on("error", () => {});
+      child.stdin.on("error", () => {});
+
+      child.once("spawn", () => {
+        this._spawned = true;
+        if (this._state === "spawning") this._state = "open";
+      });
+      child.once("error", (error) => {
+        this._handleChildError(error);
+      });
+      child.once("exit", (code, signal) => {
+        this._handleChildExit(code, signal);
+      });
+    } catch (error) {
+      ownedChildren.delete(child);
+      try {
+        if (typeof child.kill === "function") child.kill();
+      } catch {
+        // Best effort cleanup when transport construction fails after spawn.
+      }
+      for (const stream of [child.stdin, child.stdout, child.stderr]) {
+        try {
+          if (stream && typeof stream.destroy === "function") stream.destroy();
+        } catch {
+          // Stream cleanup is best effort.
+        }
+      }
+      throw error;
+    }
+  }
+
+  get state() {
+    return this._state;
+  }
+
+  get exitInfo() {
+    return this._exitInfo;
+  }
+
+  get alive() {
+    return this._state === "open" || this._state === "spawning";
+  }
+
+  get transport() {
+    return this._transport;
+  }
+
+  get stderrSummary() {
+    const effectiveLimit = this._stderrTail.maxBytes;
+    const redacted = redactText(this._stderrTail.toString(), this._secrets);
+    const text = truncateTextBytes(redacted, effectiveLimit);
+    return {
+      text,
+      bytes: Buffer.byteLength(text, "utf8"),
+      max_bytes: effectiveLimit,
+      retained_bytes: this._stderrTail.retainedBytes,
+      total_bytes: this._stderrTail.totalBytes,
+      truncated: this._stderrTail.truncated
+    };
+  }
+
+  onDiagnostic(listener) {
+    if (typeof listener !== "function") throw new TypeError("diagnostic listener must be a function");
+    this._diagnosticListeners.add(listener);
+    return () => this._diagnosticListeners.delete(listener);
+  }
+
+  _emitDiagnostic(issue) {
+    for (const listener of [...this._diagnosticListeners]) {
+      try {
+        listener(issue);
+      } catch {
+        // Diagnostics must never break the ACP connection.
+      }
+    }
+  }
+
+  reportProtocolIssue(type, detail, options) {
+    return this._transport.reportProtocolIssue(type, detail, options);
+  }
+
+  resolveSessionCwd(cwd) {
+    const result = prepareLaunchPlan(this._launchProfile, {
+      cwd,
+      env: this._launchEnv,
+      platform: this._launchPlatform
+    });
+    if (!result.ok) throw asAcpError(result.error);
+    return result.plan.cwd;
+  }
+
+  setNotificationHandler(handler) {
+    this._transport.setNotificationHandler(handler);
+  }
+
+  setRequestHandler(handler) {
+    this._transport.setRequestHandler(handler);
+  }
+
+  request(method, params, options) {
+    return this._transport.request(method, params, options);
+  }
+
+  notify(method, params) {
+    this._transport.notify(method, params);
+  }
+
+  respondResult(id, result) {
+    this._transport.respondResult(id, result);
+  }
+
+  respondError(id, code, message, data) {
+    this._transport.respondError(id, code, message, data);
+  }
+
+  onExit(listener) {
+    if (typeof listener !== "function") throw new TypeError("exit listener must be a function");
+    if (this._exitInfo) {
+      listener(this._exitInfo);
+      return () => {};
+    }
+    this._exitListeners.add(listener);
+    return () => this._exitListeners.delete(listener);
+  }
+
+  _handleStreamClosed() {
+    // stdout ended or an oversized line was read: tear down the owned process tree.
+    if (this._state === "closed" || this._state === "exiting" || this._pendingExit || this._closePromise) return;
+    try {
+      if (this._child.exitCode === null && this._child.signalCode === null) this._child.kill();
+    } catch {
+      // Best effort; the exit event finalizes state.
+    }
+  }
+
+  _handleChildError(error) {
+    if (this._exitInfo) return;
+    const osError = typeof error?.code === "string" ? error.code : null;
+    if (!this._spawned) {
+      this._finalizeExit({
+        kind: "spawn_failed",
+        code: null,
+        signal: null,
+        errorCode: ERROR_CODES.SPAWN_FAILED,
+        message: "Failed to start the external ACP agent process.",
+        reason: "spawn_error",
+        os_error: osError
+      });
+      return;
+    }
+    this._finalizeExit({
+      kind: "process_error",
+      code: null,
+      signal: null,
+      errorCode: ERROR_CODES.PROCESS_EXITED,
+      message: "External ACP agent process emitted an error event.",
+      reason: "process_error",
+      os_error: osError
+    });
+  }
+
+  _handleChildExit(code, signal) {
+    if (this._exitInfo || this._pendingExit) return;
+    const descriptor = {
+      kind: "exit",
+      code: Number.isInteger(code) ? code : null,
+      signal: typeof signal === "string" ? signal : null,
+      errorCode: ERROR_CODES.PROCESS_EXITED,
+      message: `External ACP agent process exited (code ${code ?? "null"}, signal ${signal ?? "null"}).`,
+      reason: "process_exited"
+    };
+    this._pendingExit = descriptor;
+    if (this._state !== "closed") this._state = "exiting";
+    this._exitConvergePromise = this._waitForStreamsToSettle().then(() => {
+      if (!this._exitInfo) this._finalizeExit(descriptor);
+    });
+  }
+
+  _waitForStreamsToSettle() {
+    const streams = [this._child.stdout, this._child.stderr].filter(Boolean);
+    const isSettled = (stream) => stream.destroyed || stream.readableEnded === true || stream.closed === true;
+    return new Promise((resolve) => {
+      let remaining = 0;
+      let finished = false;
+      let timer = null;
+      const cleanups = [];
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (timer !== null) clearTimeout(timer);
+        for (const cleanup of cleanups) cleanup();
+        resolve();
+      };
+      for (const stream of streams) {
+        if (isSettled(stream)) continue;
+        remaining += 1;
+        let done = false;
+        const onSettled = () => {
+          if (done) return;
+          done = true;
+          remaining -= 1;
+          if (remaining <= 0) finish();
+        };
+        stream.once("end", onSettled);
+        stream.once("close", onSettled);
+        stream.once("error", onSettled);
+        cleanups.push(() => {
+          stream.off("end", onSettled);
+          stream.off("close", onSettled);
+          stream.off("error", onSettled);
+        });
+      }
+      if (remaining <= 0) {
+        finish();
+        return;
+      }
+      timer = setTimeout(finish, this._exitStreamDrainMs);
+    });
+  }
+
+  _finalizeExit({ kind, code, signal, errorCode, message, reason, os_error = null }) {
+    if (this._exitInfo) return;
+    this._pendingExit = null;
+    const info = Object.freeze({
+      kind,
+      code: code ?? null,
+      signal: signal ?? null,
+      spawned: this._spawned,
+      reason
+    });
+    this._exitInfo = info;
+    this._state = "closed";
+    ownedChildren.delete(this._child);
+    const error = new AcpError(createError(errorCode, message, {
+      retryable: false,
+      details: {
+        phase: kind === "spawn_failed" ? "spawn" : "process",
+        reason,
+        profile_id: this.profileId,
+        exit_code: info.code,
+        signal: info.signal,
+        os_error
+      }
+    }));
+    this._transport.close(error);
+    for (const stream of [this._child.stdin, this._child.stdout, this._child.stderr]) {
+      try {
+        if (stream && !stream.destroyed) stream.destroy();
+      } catch {
+        // Stream cleanup is best effort after process exit.
+      }
+    }
+    if (this._logger && typeof this._logger.info === "function") {
+      this._logger.info("acp_process_exited", {
+        profile_id: this.profileId,
+        count: 1,
+        error_code: errorCode
+      });
+    }
+    const listeners = [...this._exitListeners];
+    this._exitListeners.clear();
+    for (const listener of listeners) {
+      try {
+        listener(info);
+      } catch {
+        // Listener failures stay isolated from process lifecycle handling.
+      }
+    }
+  }
+
+  _waitForExit(timeoutMs) {
+    if (this._exitInfo) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      let settled = false;
+      let unsubscribe = () => {};
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        unsubscribe();
+        resolve(Boolean(this._exitInfo));
+      }, Math.max(0, timeoutMs));
+      unsubscribe = this.onExit(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+  }
+
+  close({ gracefulMs = this._gracefulShutdownMs, killTimeoutMs = this._killTimeoutMs } = {}) {
+    if (this._closePromise) return this._closePromise;
+    this._closePromise = this._performClose(gracefulMs, killTimeoutMs);
+    return this._closePromise;
+  }
+
+  async _performClose(gracefulMs, killTimeoutMs) {
+    if (this._state !== "closed") this._state = "closing";
+    if (!this._transport.closed) {
+      this._transport.close(new AcpError(createError(
+        ERROR_CODES.PROCESS_EXITED,
+        "ACP connection was closed by the client.",
+        {
+          retryable: false,
+          details: { phase: "shutdown", reason: "connection_closed", profile_id: this.profileId }
+        }
+      )));
+    }
+    if (this._exitInfo) return;
+    const child = this._child;
+    try {
+      if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+    } catch {
+      // Ignore stdin end errors; escalate to kill below.
+    }
+    if (gracefulMs > 0 && await this._waitForExit(gracefulMs)) return;
+    if (this._exitInfo) return;
+    try {
+      child.kill();
+    } catch {
+      // Escalate to forced termination / local finalization below.
+    }
+    if (killTimeoutMs > 0 && await this._waitForExit(killTimeoutMs)) return;
+    if (this._exitInfo) return;
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // SIGKILL is not supported on Windows; child.kill() already requested termination.
+    }
+    if (await this._waitForExit(250)) return;
+    if (this._pendingExit && this._exitConvergePromise) {
+      await this._exitConvergePromise;
+    }
+    if (this._exitInfo) return;
+    this._finalizeExit({
+      kind: "forced_close",
+      code: null,
+      signal: null,
+      errorCode: ERROR_CODES.PROCESS_EXITED,
+      message: "ACP connection closed before process exit could be confirmed.",
+      reason: "forced_close"
+    });
+  }
+}
+
+export function launchAcpConnection(options = {}) {
+  return new AcpConnection(options);
+}
