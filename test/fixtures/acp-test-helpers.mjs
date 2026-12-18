@@ -19,12 +19,13 @@ export function removeTempDir(directory) {
   }
 }
 
-export function buildFakeAgentArgs({ scenario = "normal", trace = null, delayMs = null, stderrBytes = null, stopReason = null } = {}) {
+export function buildFakeAgentArgs({ scenario = "normal", trace = null, delayMs = null, stderrBytes = null, stopReason = null, uniqueSessions = false } = {}) {
   const args = [fakeAgentPath, "--scenario", scenario];
   if (trace !== null) args.push("--trace", trace);
   if (delayMs !== null) args.push("--delay-ms", String(delayMs));
   if (stderrBytes !== null) args.push("--stderr-bytes", String(stderrBytes));
   if (stopReason !== null) args.push("--stop-reason", stopReason);
+  if (uniqueSessions) args.push("--unique-sessions");
   return args;
 }
 
@@ -59,12 +60,13 @@ export function makeFakeProfile(tempDir, {
   delayMs = null,
   stderrBytes = null,
   stopReason = null,
+  uniqueSessions = false,
   envPassthrough = [],
   env = {},
   ...overrides
 } = {}) {
   return makeProfile(tempDir, {
-    args: buildFakeAgentArgs({ scenario, trace, delayMs, stderrBytes, stopReason }),
+    args: buildFakeAgentArgs({ scenario, trace, delayMs, stderrBytes, stopReason, uniqueSessions }),
     envPassthrough,
     env,
     ...overrides

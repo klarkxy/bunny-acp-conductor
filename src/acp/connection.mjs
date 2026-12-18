@@ -290,6 +290,10 @@ export class AcpConnection {
     return this._transport.request(method, params, options);
   }
 
+  startRequest(method, params, options) {
+    return this._transport.startRequest(method, params, options);
+  }
+
   notify(method, params) {
     this._transport.notify(method, params);
   }

@@ -1,15 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 
-function createServerProcess() {
+function createServerProcess(envOverrides = {}) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "bac-mcp-"));
   const child = spawn(process.execPath, ["server.mjs"], {
     cwd: ROOT,
+    env: { ...process.env, BUNNY_ACP_DATA_DIR: dataDir, ...envOverrides },
     stdio: ["pipe", "pipe", "pipe"]
+  });
+  child.once("exit", () => {
+    try {
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    } catch {
+      // Temporary test directory cleanup is best effort.
+    }
   });
   let buffer = "";
   let stderr = "";
@@ -92,7 +103,7 @@ function createServerProcess() {
     return { code, stderr, lines };
   }
 
-  return { child, send, waitFor, waitForId, stop, getStderr: () => stderr, getLines: () => lines };
+  return { child, dataDir, send, waitFor, waitForId, stop, getStderr: () => stderr, getLines: () => lines };
 }
 
 test("stdio MCP server performs initialize, tools/list and structured tools/call results", async (t) => {
@@ -312,6 +323,11 @@ test("stdio tools/call enforces 128-character bunny identifier limits before han
       server.child.kill();
     }
   });
+  fs.writeFileSync(
+    path.join(server.dataDir, "config.json"),
+    JSON.stringify({ schemaVersion: 1, settings: {}, profiles: [] }),
+    "utf8"
+  );
 
   server.send({
     jsonrpc: "2.0",
@@ -342,7 +358,8 @@ test("stdio tools/call enforces 128-character bunny identifier limits before han
     params: { name: "acp_create_task", arguments: baseArgs }
   });
   const accepted = await server.waitForId(2);
-  assert.equal(accepted.result.structuredContent.error.code, "not_implemented");
+  assert.equal(accepted.result.isError, true);
+  assert.equal(accepted.result.structuredContent.error.code, "profile_not_found");
 
   const cases = [
     [3, "bunny_item_id", "i".repeat(129)],

@@ -178,6 +178,133 @@ export class JsonRpcTransport {
     }
   }
 
+  _writeFrameAsync(message) {
+    return new Promise((resolve, reject) => {
+      if (this._closed || this._output.destroyed || this._output.writableEnded) {
+        reject(new AcpError(createError(
+          ERROR_CODES.PROCESS_EXITED,
+          "Cannot write to the external agent because the connection is closed.",
+          { retryable: false, details: { reason: "connection_closed" } }
+        )));
+        return;
+      }
+      let frame;
+      try {
+        frame = `${JSON.stringify(message)}\n`;
+      } catch {
+        reject(new AcpError(createError(
+          ERROR_CODES.PROTOCOL_ERROR,
+          "Failed to serialize an ACP protocol message.",
+          { retryable: false, details: { reason: "serialize_failed" } }
+        )));
+        return;
+      }
+      let settled = false;
+      const finish = (error) => {
+        if (settled) return;
+        settled = true;
+        if (error) {
+          reject(new AcpError(createError(
+            ERROR_CODES.PROCESS_EXITED,
+            "Failed to write to the external agent process stdin.",
+            {
+              retryable: false,
+              details: {
+                reason: "write_failed",
+                cause: typeof error?.code === "string" ? error.code : null
+              }
+            }
+          )));
+          return;
+        }
+        resolve();
+      };
+      try {
+        this._output.write(frame, (error) => finish(error ?? null));
+      } catch (error) {
+        finish(error);
+      }
+    });
+  }
+
+  async startRequest(method, params, { timeoutMs = this._requestTimeoutMs, phase = null, beforeWrite = null, deadlineAt = null } = {}) {
+    if (this._closed) throw this._closedError(phase, method);
+    if (typeof method !== "string" || method.length === 0) {
+      throw new AcpError(createError(
+        ERROR_CODES.INTERNAL_ERROR,
+        "ACP request method must be a non-empty string.",
+        { retryable: false, details: { phase } }
+      ));
+    }
+    const noTimeout = timeoutMs === null || timeoutMs === 0 || timeoutMs === Infinity;
+    const timeout = noTimeout ? null : (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : this._requestTimeoutMs);
+    const id = this._nextId;
+    this._nextId += 1;
+    let resolveResponse;
+    let rejectResponse;
+    const response = new Promise((resolve, reject) => {
+      resolveResponse = resolve;
+      rejectResponse = reject;
+    });
+    // The caller attaches its handlers after startRequest resolves; keep an early rejection handled.
+    response.catch(() => {});
+    const pending = {
+      method,
+      phase,
+      resolve: resolveResponse,
+      reject: rejectResponse,
+      timer: null
+    };
+    if (timeout !== null) {
+      pending.timer = setTimeout(() => {
+        if (!this._pending.has(id)) return;
+        this._pending.delete(id);
+        rejectResponse(new AcpError(createError(
+          ERROR_CODES.REQUEST_TIMEOUT,
+          `ACP request ${method} timed out after ${timeout} ms.`,
+          {
+            retryable: false,
+            details: { phase, method, timeout_ms: timeout, request_id: id }
+          }
+        )));
+      }, timeout);
+    }
+    this._pending.set(id, pending);
+    const message = { jsonrpc: "2.0", id, method };
+    if (params !== undefined) message.params = params;
+    const deadlineBeforeWriteError = () => new AcpError(createError(
+      ERROR_CODES.REQUEST_TIMEOUT,
+      `ACP request ${method} exceeded its dispatch deadline before writing the request frame.`,
+      {
+        retryable: false,
+        details: {
+          phase,
+          method,
+          reason: "deadline_before_write",
+          timeout_ms: timeout,
+          request_id: id
+        }
+      }
+    ));
+    try {
+      if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+        throw deadlineBeforeWriteError();
+      }
+      if (typeof beforeWrite === "function") {
+        await beforeWrite({ requestId: id, method });
+      }
+      if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+        throw deadlineBeforeWriteError();
+      }
+      await this._writeFrameAsync(message);
+    } catch (error) {
+      if (pending.timer !== null) clearTimeout(pending.timer);
+      this._pending.delete(id);
+      throw asAcpError(error);
+    }
+    return { requestId: id, response };
+  }
+
   _writeResult(id, result) {
     try {
       this._writeFrame({ jsonrpc: "2.0", id, result });
