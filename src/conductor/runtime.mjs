@@ -104,6 +104,9 @@ export class ConductorRuntime {
   #opening = null;
   #connections = new Map();
   #closing = null;
+  #closeRequested = false;
+  #inFlight = new Set();
+  #background = new Set();
 
   constructor(options = {}) {
     this.#options = isPlainObject(options) ? options : {};
@@ -122,10 +125,24 @@ export class ConductorRuntime {
   }
 
   async open() {
+    this.#assertAcceptingWork();
     return this.#ensureStore();
   }
 
+  #runtimeClosingError() {
+    return new AcpError(createError(
+      ERROR_CODES.INTERNAL_ERROR,
+      "Conductor runtime is closing and does not accept new work.",
+      { retryable: false, details: { reason: "runtime_closing" } }
+    ));
+  }
+
+  #assertAcceptingWork() {
+    if (this.#closeRequested) throw this.#runtimeClosingError();
+  }
+
   async #ensureStore() {
+    this.#assertAcceptingWork();
     if (this.#store) return this.#store;
     if (!this.#opening) {
       this.#opening = (async () => {
@@ -146,23 +163,17 @@ export class ConductorRuntime {
 
   async close() {
     if (this.#closing) return this.#closing;
+    this.#closeRequested = true;
     this.#closing = (async () => {
-      const entries = [...this.#connections.values()];
-      this.#connections.clear();
-      await Promise.all(entries.map(async (entry) => {
-        if (typeof entry.exitUnsubscribe === "function") {
-          try {
-            entry.exitUnsubscribe();
-          } catch {
-            // Listener cleanup is best effort.
-          }
-        }
-        try {
-          await entry.connection.close({ gracefulMs: 100, killTimeoutMs: 500 });
-        } catch {
-          // Closing an already dead connection is best effort.
-        }
-      }));
+      const closeTrackedConnections = async () => {
+        const entries = [...this.#connections.values()];
+        await Promise.all(entries.map((entry) => this.#dropConnection(entry.taskId, entry)));
+      };
+      await closeTrackedConnections();
+      await Promise.allSettled([...this.#inFlight]);
+      await closeTrackedConnections();
+      await Promise.allSettled([...this.#background]);
+      await closeTrackedConnections();
       const store = this.#store;
       this.#store = null;
       this.#opening = null;
@@ -188,12 +199,19 @@ export class ConductorRuntime {
   }
 
   async #runTool(toolName, rawArgs, fn) {
+    if (this.#closeRequested) {
+      return { ok: false, error: mapToolError(this.#runtimeClosingError()) };
+    }
     const validation = validateToolInput(toolName, rawArgs);
     if (!validation.ok) return { ok: false, error: validation.error };
+    const work = Promise.resolve().then(() => fn(validation.value));
+    this.#inFlight.add(work);
     try {
-      return await fn(validation.value);
+      return await work;
     } catch (error) {
       return { ok: false, error: mapToolError(error) };
+    } finally {
+      this.#inFlight.delete(work);
     }
   }
 
@@ -258,7 +276,9 @@ export class ConductorRuntime {
 
   async createTask(args) {
     const prompt = normalizePrompt(args.prompt);
+    this.#assertAcceptingWork();
     const store = await this.#ensureStore();
+    this.#assertAcceptingWork();
     const config = this.#loadConfig(store);
     const profile = this.#findProfile(config, args.agent_profile_id);
     const plan = this.#prepareProfileLaunch(profile, args.cwd);
@@ -270,6 +290,7 @@ export class ConductorRuntime {
       cwd: plan.cwd,
       prompt_sha256: digest.prompt_sha256
     });
+    this.#assertAcceptingWork();
     const created = await store.createTask({
       bunny_item_id: args.bunny_item_id,
       bunny_task_id: args.bunny_task_id,
@@ -283,7 +304,21 @@ export class ConductorRuntime {
     }, { maxConcurrentTurns: profile.max_concurrent_turns });
     if (created.reused) return this.#createReusedPayload(store, created);
     const { task, turn } = created;
-    await store.transitionTask({ task_id: task.task_id, to: "starting" });
+    try {
+      this.#assertAcceptingWork();
+      await store.transitionTask({ task_id: task.task_id, to: "starting" });
+    } catch (error) {
+      const structured = error instanceof StoreError ? toAcpError(mapToolError(error)) : toAcpError(error);
+      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured);
+      const latestTask = store.getTask(task.task_id);
+      const latestTurn = store.getTurn(turn.turn_id);
+      throw this.#withTurnDetails(structured, {
+        task_id: task.task_id,
+        turn_id: turn.turn_id,
+        status: converged ? "failed" : (latestTask?.status ?? "created"),
+        prompt_delivered: converged ? false : (latestTurn?.prompt_delivered ?? latestTask?.prompt_delivered ?? false)
+      });
+    }
     const dispatched = await this.#prepareAndDispatch({
       store,
       task,
@@ -328,7 +363,9 @@ export class ConductorRuntime {
 
   async followUp(args) {
     const prompt = normalizePrompt(args.prompt);
+    this.#assertAcceptingWork();
     const store = await this.#ensureStore();
+    this.#assertAcceptingWork();
     const taskSnapshot = store.getTask(args.task_id);
     if (!taskSnapshot) {
       throw new AcpError(createError(
@@ -342,6 +379,7 @@ export class ConductorRuntime {
     const secrets = collectProfileSecrets(profile, this.#env(), this.#platform());
     const digest = computePromptDigest(prompt);
     const promptSummary = buildPromptSummary(prompt, { secrets });
+    this.#assertAcceptingWork();
     const followed = await store.followUp({
       task_id: args.task_id,
       idempotency_key: args.idempotency_key,
@@ -356,9 +394,12 @@ export class ConductorRuntime {
     const binding = store.getBinding(task.task_id);
     let plan;
     try {
+      this.#assertAcceptingWork();
       plan = this.#prepareProfileLaunch(profile, binding?.cwd ?? task.cwd);
     } catch (error) {
       const structured = toAcpError(error);
+      const existingEntry = this.#connections.get(task.task_id);
+      if (existingEntry) await this.#dropConnection(task.task_id, existingEntry);
       await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured);
       throw this.#withTurnDetails(structured, {
         task_id: task.task_id,
@@ -407,7 +448,7 @@ export class ConductorRuntime {
   #liveEntry(taskId, sessionId) {
     const entry = this.#connections.get(taskId) ?? null;
     if (!entry) return null;
-    if (!entry.connection.alive || !entry.adapter.getSession(sessionId)) {
+    if (!entry.connection.alive || !entry.adapter || !entry.adapter.getSession(sessionId)) {
       this.#connections.delete(taskId);
       void this.#closeConnectionQuietly(entry.connection);
       if (typeof entry.exitUnsubscribe === "function") {
@@ -423,6 +464,7 @@ export class ConductorRuntime {
   }
 
   async #launchEntry(taskId, profile, plan, setupTimeoutMs, deadline) {
+    this.#assertAcceptingWork();
     let connection;
     try {
       connection = new AcpConnection({
@@ -438,28 +480,28 @@ export class ConductorRuntime {
     } catch (error) {
       throw toAcpError(error);
     }
-    let adapter;
-    try {
-      adapter = createProtocolAdapter(ACP_PROTOCOL_VERSION, connection, {
-        initializeTimeoutMs: setupTimeoutMs,
-        sessionSetupTimeoutMs: setupTimeoutMs
-      });
-      await this.#withinDeadline(() => adapter.initialize(), deadline, "initialize", setupTimeoutMs);
-    } catch (error) {
-      await this.#closeConnectionQuietly(connection);
-      throw this.#mapPreparationError(error, "initialize");
-    }
     const entry = {
       taskId,
       profileId: profile.profile_id,
       connection,
-      adapter,
+      adapter: null,
       sessionId: null,
       exitUnsubscribe: null
     };
+    this.#connections.set(taskId, entry);
     entry.exitUnsubscribe = connection.onExit(() => {
       if (this.#connections.get(taskId) === entry) this.#connections.delete(taskId);
     });
+    try {
+      entry.adapter = createProtocolAdapter(ACP_PROTOCOL_VERSION, connection, {
+        initializeTimeoutMs: setupTimeoutMs,
+        sessionSetupTimeoutMs: setupTimeoutMs
+      });
+      await this.#withinDeadline(() => entry.adapter.initialize(), deadline, "initialize", setupTimeoutMs);
+    } catch (error) {
+      await this.#dropConnection(taskId, entry);
+      throw this.#mapPreparationError(error, "initialize");
+    }
     return entry;
   }
 
@@ -568,6 +610,7 @@ export class ConductorRuntime {
     let sessionId = null;
     let phase = "initialize";
     try {
+      this.#assertAcceptingWork();
       if (action === "follow_up") {
         sessionId = binding.external_session_id;
         entry = this.#liveEntry(task.task_id, sessionId);
@@ -579,7 +622,6 @@ export class ConductorRuntime {
         }
         phase = "prompt_validate";
         validatePromptForCapabilities(prompt, entry.adapter.capabilities?.promptCapabilities);
-        this.#connections.set(task.task_id, entry);
       } else {
         phase = "initialize";
         entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline);
@@ -608,11 +650,11 @@ export class ConductorRuntime {
           }
         });
         entry.sessionId = sessionId;
-        this.#connections.set(task.task_id, entry);
       }
     } catch (error) {
       const structured = this.#mapPreparationError(error, phase);
-      if (entry) await this.#dropConnection(task.task_id, entry);
+      const trackedEntry = entry ?? this.#connections.get(task.task_id) ?? null;
+      if (trackedEntry) await this.#dropConnection(task.task_id, trackedEntry);
       await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured);
       throw this.#withTurnDetails(structured, {
         task_id: task.task_id,
@@ -637,6 +679,7 @@ export class ConductorRuntime {
 
   async #dispatchPrepared({ store, task, turn, prompt, digest, secrets, entry, sessionId, deadline, setupTimeoutMs }) {
     try {
+      this.#assertAcceptingWork();
       if (Date.now() >= deadline) throw this.#timeoutError("prompt_dispatch", setupTimeoutMs);
       const requestRecord = buildTurnRequestRecord({
         task,
@@ -663,25 +706,37 @@ export class ConductorRuntime {
         prompt_delivered: false
       });
     }
+    let beforeWriteStarted = false;
+    let beforeWriteSettled = null;
+    const beforeWrite = ({ requestId }) => {
+      beforeWriteStarted = true;
+      beforeWriteSettled = (async () => {
+        await store.transitionTurn({
+          task_id: task.task_id,
+          turn_id: turn.turn_id,
+          to: "dispatching",
+          patch: { jsonrpc_request_id: requestId }
+        });
+      })();
+      return beforeWriteSettled;
+    };
     let started;
     try {
       started = await this.#withinDeadline(
-        () => entry.adapter.dispatchPrompt(sessionId, prompt, {
-          beforeWrite: async ({ requestId }) => {
-            await store.transitionTurn({
-              task_id: task.task_id,
-              turn_id: turn.turn_id,
-              to: "dispatching",
-              patch: { jsonrpc_request_id: requestId }
-            });
-          }
-        }),
+        () => entry.adapter.dispatchPrompt(sessionId, prompt, { beforeWrite, deadlineAt: deadline }),
         deadline,
         "prompt_dispatch",
         setupTimeoutMs
       );
     } catch (error) {
       const structured = error instanceof StoreError ? toAcpError(mapToolError(error)) : toAcpError(error);
+      if (beforeWriteStarted && beforeWriteSettled) {
+        try {
+          await beforeWriteSettled;
+        } catch {
+          // The persisted turn phase below is the source of truth after a failed transition.
+        }
+      }
       const finalized = await this.#resolveDispatchFailure(store, task.task_id, turn.turn_id, structured);
       await this.#dropConnection(task.task_id, entry);
       throw this.#withTurnDetails(structured, {
@@ -788,13 +843,15 @@ export class ConductorRuntime {
         to: "failed",
         patch: { error: errorObjectForStore(structured), prompt_delivered: false }
       });
+      return true;
     } catch (error) {
       this.#logFinalizeFailure(taskId, turnId, error);
+      return false;
     }
   }
 
   #watchResponse(store, entry, taskId, turnId, requestId, response, profileId) {
-    Promise.resolve(response).then(
+    const watchPromise = Promise.resolve(response).then(
       async (result) => {
         try {
           const stopReason = result.stop_reason;
@@ -871,7 +928,12 @@ export class ConductorRuntime {
           this.#logFinalizeFailure(taskId, turnId, finalizeError);
         }
       }
-    );
+    ).catch((error) => {
+      this.#logFinalizeFailure(taskId, turnId, error);
+    }).finally(() => {
+      this.#background.delete(watchPromise);
+    });
+    this.#background.add(watchPromise);
     if (typeof this.#logger?.info === "function") {
       this.#logger.info("turn_dispatched", { task_id: taskId, turn_id: turnId, profile_id: profileId, count: 1 });
     }

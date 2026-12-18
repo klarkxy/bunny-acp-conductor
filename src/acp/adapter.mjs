@@ -388,14 +388,14 @@ export class AcpV1Adapter {
     return { stop_reason: result.stopReason };
   }
 
-  async dispatchPrompt(sessionId, blocks, { beforeWrite = null } = {}) {
+  async dispatchPrompt(sessionId, blocks, { beforeWrite = null, deadlineAt = null } = {}) {
     this._requireInitialized();
     this._requireSession(sessionId);
     const prompt = this._validatePromptBlocks(blocks);
     const started = await this._connection.startRequest(
       "session/prompt",
       { sessionId, prompt },
-      { phase: "turn_running", timeoutMs: null, beforeWrite }
+      { phase: "turn_running", timeoutMs: null, beforeWrite, deadlineAt }
     );
     const response = started.response.then((result) => {
       if (!isPlainObject(result) || typeof result.stopReason !== "string" || result.stopReason.length === 0) {

@@ -6,7 +6,9 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createConductorRuntime } from "../src/conductor/runtime.mjs";
 import { createLogger } from "../src/log.mjs";
-import { ACP_PROTOCOL_VERSION, AcpConnection, createProtocolAdapter } from "../src/acp/index.mjs";
+import { ACP_PROTOCOL_VERSION, AcpConnection, createProtocolAdapter, getTrackedProcessCount } from "../src/acp/index.mjs";
+import { STORE_ERROR_CODES, StoreError } from "../src/store/errors.mjs";
+import { ownProcessStartTime } from "../src/store/process-info.mjs";
 import {
   createTempDir,
   removeTempDir,
@@ -809,4 +811,245 @@ test("input validation rejects missing profile, cwd escape, unsupported blocks a
   }));
   assert.equal(mismatch.ok, false);
   assert.equal(mismatch.error.code, "task_mapping_mismatch");
+});
+
+test("dispatch timeout during slow dispatching persistence converges unknown, sends no prompt and keeps persisted phase consistent", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    trace,
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 1000
+  })]);
+  const runtime = makeRuntime(dataDir);
+  const store = await runtime.open();
+  const lockPath = path.join(dataDir, "store", ".state.lock");
+  let lockTimer = null;
+  t.after(async () => {
+    if (lockTimer) clearTimeout(lockTimer);
+    try { fs.unlinkSync(lockPath); } catch { /* already released */ }
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const originalWrite = store.writeTurnRequest.bind(store);
+  let installed = false;
+  store.writeTurnRequest = async (input) => {
+    const result = await originalWrite(input);
+    if (!installed) {
+      installed = true;
+      const payload = {
+        pid: process.pid,
+        pid_started_at: ownProcessStartTime(),
+        token: "slow-dispatching-lock",
+        created_at: new Date().toISOString()
+      };
+      fs.writeFileSync(lockPath, JSON.stringify(payload), "utf8");
+      lockTimer = setTimeout(() => {
+        try { fs.unlinkSync(lockPath); } catch { /* already released */ }
+      }, 1500);
+    }
+    return result;
+  };
+
+  const startedAt = Date.now();
+  const result = await runtime.handlers.acp_create_task(createArgs(workspace, { idempotency_key: "slow-dispatch" }));
+  const elapsed = Date.now() - startedAt;
+  assert.equal(installed, true);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, "request_timeout");
+  assert.equal(result.error.details.status, "unknown");
+  assert.equal(result.error.details.prompt_delivered, "unknown");
+  assert.match(result.error.details.task_id, /^ct_/);
+  assert.match(result.error.details.turn_id, /^trn_/);
+  assert.ok(elapsed >= 1400 && elapsed < 5000, "unexpected elapsed " + elapsed);
+
+  const task = store.getTask(result.error.details.task_id);
+  const turn = store.getTurn(result.error.details.turn_id);
+  assert.equal(task.status, "unknown");
+  assert.equal(task.prompt_delivered, "unknown");
+  assert.equal(turn.phase, "unknown");
+  assert.equal(turn.prompt_delivered, "unknown");
+  assert.notEqual(turn.dispatching_at, null);
+  assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 0);
+
+  const retry = await runtime.handlers.acp_create_task(createArgs(workspace, { idempotency_key: "slow-dispatch" }));
+  assert.equal(retry.ok, true);
+  assert.equal(retry.reused, true);
+  assert.equal(retry.status, "unknown");
+  assert.equal(retry.task_id, result.error.details.task_id);
+  assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 0);
+});
+
+test("createTask converges to failed when created-to-starting transition fails", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    trace,
+    uniqueSessions: true,
+    allowedCwdRoots: [workspace],
+    max_concurrent_turns: 1
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const store = await runtime.open();
+  const originalTransition = store.transitionTask.bind(store);
+  let failedOnce = false;
+  store.transitionTask = async (input) => {
+    if (!failedOnce && input.to === "starting") {
+      failedOnce = true;
+      throw new StoreError(STORE_ERROR_CODES.IO, "simulated starting transition failure", {
+        retryable: false,
+        details: { reason: "simulated_io" }
+      });
+    }
+    return originalTransition(input);
+  };
+
+  const first = await runtime.handlers.acp_create_task(createArgs(workspace, { idempotency_key: "start-fail" }));
+  assert.equal(first.ok, false);
+  assert.equal(first.error.code, "internal_error");
+  assert.match(first.error.details.task_id, /^ct_/);
+  assert.match(first.error.details.turn_id, /^trn_/);
+  assert.equal(first.error.details.status, "failed");
+  assert.equal(first.error.details.prompt_delivered, false);
+  const oldTaskId = first.error.details.task_id;
+  assert.equal(store.getTask(oldTaskId).status, "failed");
+  assert.equal(store.getTask(oldTaskId).prompt_delivered, false);
+  assert.equal(store.getTurn(first.error.details.turn_id).phase, "failed");
+  assert.equal(store.getTurn(first.error.details.turn_id).prompt_delivered, false);
+  assert.equal(readTrace(trace).length, 0);
+
+  const retried = await runtime.handlers.acp_create_task(createArgs(workspace, { idempotency_key: "start-fail" }));
+  assert.equal(retried.ok, true);
+  assert.equal(retried.reused, false);
+  assert.equal(retried.reattempt, true);
+  assert.equal(retried.previous_task_id, oldTaskId);
+  assert.notEqual(retried.task_id, oldTaskId);
+  await waitTurnPhase(store, retried.turn_id, "completed");
+  assert.equal(store.getTask(oldTaskId).superseded_by_task_id, retried.task_id);
+
+  const other = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_item_id: "item-other",
+    bunny_task_id: "task-other",
+    idempotency_key: "other-create"
+  }));
+  assert.equal(other.ok, true);
+  await waitTurnPhase(store, other.turn_id, "completed");
+  const messages = readTrace(trace);
+  assert.equal(messages.filter((message) => message.method === "session/new").length, 2);
+  assert.equal(messages.filter((message) => message.method === "session/prompt").length, 2);
+});
+
+test("follow-up launch validation failure drops the task's live connection", async (t) => {
+  const baseline = getTrackedProcessCount();
+  const { root, workspace, dataDir } = setupRoot();
+  const other = path.join(root, "other");
+  fs.mkdirSync(other, { recursive: true });
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    trace,
+    allowedCwdRoots: [workspace]
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace));
+  assert.equal(created.ok, true);
+  await waitTurnPhase(runtime.store, created.turn_id, "completed");
+  assert.equal(getTrackedProcessCount(), baseline + 1);
+
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    trace,
+    allowedCwdRoots: [other]
+  })]);
+  const failed = await runtime.handlers.acp_follow_up(followArgs(created.task_id, {
+    idempotency_key: "cwd-changed"
+  }));
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.code, "cwd_not_allowed");
+  assert.equal(failed.error.details.task_id, created.task_id);
+  assert.match(failed.error.details.turn_id, /^trn_/);
+  assert.equal(failed.error.details.status, "failed");
+  assert.equal(failed.error.details.prompt_delivered, false);
+  assert.equal(runtime.store.getTask(created.task_id).status, "failed");
+  assert.equal(getTrackedProcessCount(), baseline);
+  const messages = readTrace(trace);
+  assert.equal(messages.filter((message) => message.method === "session/new").length, 1);
+  assert.equal(messages.filter((message) => message.method === "session/prompt").length, 1);
+});
+
+test("runtime close aborts and reaps in-flight preparation connections and rejects new work", async (t) => {
+  const baseline = getTrackedProcessCount();
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "normal",
+    trace,
+    allowedCwdRoots: [workspace]
+  })]);
+  let runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace));
+  assert.equal(created.ok, true);
+  await waitTurnPhase(runtime.store, created.turn_id, "completed");
+  await runtime.close();
+
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "resume-no-response",
+    trace,
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 5000
+  })]);
+  runtime = makeRuntime(dataDir);
+  assert.equal(getTrackedProcessCount(), baseline);
+  const pending = runtime.handlers.acp_follow_up(followArgs(created.task_id, {
+    idempotency_key: "close-during-resume"
+  }));
+  await waitFor(
+    () => readTrace(trace).some((message) => message.method === "session/resume"),
+    { timeoutMs: 3000, description: "restore request in flight" }
+  );
+  assert.equal(getTrackedProcessCount(), baseline + 1);
+  const closeStarted = Date.now();
+  await runtime.close();
+  const closeElapsed = Date.now() - closeStarted;
+  assert.ok(closeElapsed < 2000, "runtime.close took " + closeElapsed);
+  assert.equal(getTrackedProcessCount(), baseline);
+  const result = await Promise.race([
+    pending,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("pending follow-up did not settle after close")), 2000))
+  ]);
+  assert.equal(result.ok, false);
+  assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 1);
+
+  const checkRuntime = makeRuntime(dataDir);
+  try {
+    const store = await checkRuntime.open();
+    const task = store.getTask(created.task_id);
+    assert.equal(task.status, "failed");
+    const turns = store.listTurns(created.task_id);
+    assert.equal(turns.length, 2);
+    assert.equal(turns[1].phase, "failed");
+    assert.equal(turns[1].prompt_delivered, false);
+    assert.equal(store.getBinding(created.task_id).external_session_id, created.external_session_id);
+  } finally {
+    await checkRuntime.close();
+  }
+  const rejected = await runtime.handlers.acp_create_task(createArgs(workspace, { idempotency_key: "after-close" }));
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.details.reason, "runtime_closing");
 });

@@ -22,7 +22,7 @@
    - 同指纹、可严格复用：返回既有 task 与当前状态（`reused: true`），不新建会话、不重发 prompt。
    - 预派发失败（终态 `failed`/`cancelled`、`prompt_delivered=false`、无绑定且所有 turn 未进入派发）：安全替代创建新 task，返回 `reused: false`、`reattempt: true`、`previous_task_id`，旧 task 写 `superseded_by_task_id`。
    - 同键不同指纹返回 `idempotency_conflict`；其余不可重试状态返回 `create_retry_not_allowed`。
-5. 新 task 进入 `starting`，按 `setup_timeout_ms` 总预算启动 `AcpConnection` 并完成 `initialize`（v1 严格协商）；随后校验 prompt 能力、调用 `session/new`，并用 `store.bindSession()` 原子持久化 `external_session_id`、`agent_info` 与能力快照。
+5. 新 task 进入 `starting`（若 `created → starting` 存储转换失败，立即把 `prepared` turn 与 task 收敛为 `failed`、`prompt_delivered=false`，错误 `details` 带 `task_id`、`turn_id`、`status` 与 `prompt_delivered`），按 `setup_timeout_ms` 总预算启动 `AcpConnection` 并完成 `initialize`（v1 严格协商）；随后校验 prompt 能力、调用 `session/new`，并用 `store.bindSession()` 原子持久化 `external_session_id`、`agent_info` 与能力快照。
 6. 派发首个 turn 前写入脱敏限长的 `turns/<turn_id>.request.json`，随后按固定提交边界发送 `session/prompt`：
    - 写 stdin 前：持久化 turn `prepared → dispatching`（含 `jsonrpc_request_id`，`prompt_delivered=unknown`）；
    - 写帧并等待 flush；
@@ -38,12 +38,13 @@
    - 声明 `sessionCapabilities.resume`：优先 `session/resume`；
    - 返回 `-32601` 且声明 `loadSession`，或仅声明 `loadSession`：调用 `session/load`；
    - 两者都未声明或恢复失败：返回 `session_unresumable`（`details` 含 `task_id`、`turn_id`、`status: "failed"`、`prompt_delivered: false`、`capabilities` 与原因/错误码），本次 turn 与 task 落库 `failed`，保留原绑定并关闭自有连接，绝不静默 `session/new`。
-4. 会话就绪后写入本次 turn 请求记录，并走与创建相同的 `dispatching → 写 stdin + flush → dispatched` 提交边界；成功后返回同一 `external_session_id`、新 `turn_id` 与 `status: "running"`。
+4. 会话就绪后写入本次 turn 请求记录，并走与创建相同的 `dispatching → 写 stdin + flush → dispatched` 提交边界；成功后返回同一 `external_session_id`、新 `turn_id` 与 `status: "running"`。若 `prepareProfileLaunch`（配置/profile/cwd 校验）失败，本次 turn 与 task 落 `failed`，同时关闭该 task 已保留的存活连接。
 
 ## 超时、恢复与并发边界
 
-- **准备超时**：`setup_timeout_ms` 是 spawn + `initialize` + `session/new`/恢复 + prompt 校验 + 请求记录 + 写 stdin/flush + 持久化 `dispatched` 的总墙钟预算。turn 仍为 `prepared` 时超时 → turn/task `failed`（`request_timeout`、`prompt_delivered=false`）；已进入 `dispatching` 时超时 → `unknown`（`request_timeout`、`prompt_delivered=unknown`），并关闭自有连接。
-- **派发失败**：`dispatching` 持久化之后写 stdin 失败或持久化 `dispatched` 失败一律落库 `unknown`；`prepared` 阶段失败落库 `failed`。所有失败路径关闭本 task 自有连接。
+- **准备超时与提交点**：`setup_timeout_ms` 是 spawn + `initialize` + `session/new`/恢复 + prompt 校验 + 请求记录 + 写 stdin/flush + 持久化 `dispatched` 的总墙钟预算。超时收敛与在途 `beforeWrite`（`prepared → dispatching` 持久化）串行：超时后先等待该挂起转换落定，再按持久化后的真实阶段收敛——仍为 `prepared` → turn/task `failed`（`request_timeout`、`prompt_delivered=false`）；已落盘 `dispatching` → `unknown`（`request_timeout`、`prompt_delivered=unknown`）并回收自有连接。`beforeWrite` 返回后、写 stdin 前重新检查截止时间，截止后不再写请求帧。
+- **派发失败**：`dispatching` 持久化之后写 stdin 失败或持久化 `dispatched` 失败一律落库 `unknown`；`prepared` 阶段失败落库 `failed`。所有失败路径（含创建 `starting` 转换失败与续派 `prepareProfileLaunch` 校验失败）关闭本 task 自有连接。
+- **连接受管与关闭**：连接在子进程创建后立即登记到受管集合，覆盖 `initialize`、`session/resume`/`session/load`、`session/new` 等准备阶段。`runtime.close()` 设置关闭标记并拒绝新派发，关闭全部自有连接（含在途准备连接），等待在途 handler 与后台响应收尾完成后再关闭 store 并释放数据目录锁；`server.mjs` 的 stdio 关闭与 SIGINT/SIGTERM 等待 `runtime.close()` 完成。
 - **同 task 保护**：由存储事务保证同一 task 同时最多一个 in-flight turn；并发的续派返回 `turn_in_progress`，并发的同键创建由创建幂等索引收敛为同一 task。
 - **跨 task 并行**：不同 task 各自拥有独立子进程与外部会话；同一 profile 的非终态 turn 数量在 `createTask`/`followUp` 事务内按 `max_concurrent_turns` 原子校验，超过返回 `profile_concurrency_limit`，不排队、不自动重试。
 - **崩溃与不重放**：进程崩溃后由存储启动恢复把 `dispatching`/`dispatched` 且无终态结果的 turn 置为 `interrupted`（`prompt_delivered=unknown`）；`prepared` 且未接受取消的 turn 置为 `failed`（`prompt_delivered=false`）。重试同创建幂等键返回已恢复状态；新续派键返回 `task_not_followable`；任何路径都不自动重放 prompt。
@@ -58,6 +59,6 @@ node --test --test-concurrency=1 test/store-core.test.mjs test/store-recovery.te
 node scripts/validate-package.mjs
 ```
 
-`test/conductor.test.mjs` 使用内置 fake ACP Agent 真实子进程与临时数据目录覆盖：创建与续派同会话复用、幂等重试与冲突、创建预派发失败安全替代、并发同键创建、同 task 冲突拒绝、不同 task 并行与 profile 并发上限/槽位释放、`session/resume` 恢复、`session/load` 恢复、resume 方法不存在回退 load、`session_unresumable`（能力缺失与恢复失败）、派发后真实进程崩溃恢复 `interrupted` 且不重放、prompt 期间子进程退出落库 `unknown`、JSON-RPC prompt 错误落库 `failed` 且脱敏、恢复超时、输入校验与映射不符。`test/conductor-mcp.test.mjs` 通过 `server.mjs` 实际 stdio MCP 调用验证创建与续派链路。
+`test/conductor.test.mjs` 使用内置 fake ACP Agent 真实子进程与临时数据目录覆盖：创建与续派同会话复用、幂等重试与冲突、创建预派发失败安全替代、并发同键创建、同 task 冲突拒绝、不同 task 并行与 profile 并发上限/槽位释放、`session/resume` 恢复、`session/load` 恢复、resume 方法不存在回退 load、`session_unresumable`（能力缺失与恢复失败）、派发后真实进程崩溃恢复 `interrupted` 且不重放、prompt 期间子进程退出落库 `unknown`、JSON-RPC prompt 错误落库 `failed` 且脱敏、恢复超时、输入校验与映射不符、慢 dispatching 持久化叠加 `setup_timeout` 时按真实阶段收敛 `unknown` 且不写 prompt 帧、`created → starting` 转换失败收敛 `failed` 并可安全重试、续派 `prepareProfileLaunch` 失败回收该 task 已有连接、runtime 关闭中止在途准备连接并拒绝新派发。`test/conductor-mcp.test.mjs` 通过 `server.mjs` 实际 stdio MCP 调用验证创建与续派链路，以及 stdio 关闭时等待在途恢复 handler 收尾并快速退出。
 
 真实外部 ACP Agent 的创建 + 续派联调演示在后续联调 Issue #10 中补全；本机存在 `opencode`、`gemini`、`claude`、`codex`、`cursor-agent` 等 CLI，本 Issue 的自动化与真实交互验证使用临时目录和 fake ACP Agent，不改动外部 Agent 登录态与 MiniMax Code 配置。

@@ -227,7 +227,7 @@ export class JsonRpcTransport {
     });
   }
 
-  async startRequest(method, params, { timeoutMs = this._requestTimeoutMs, phase = null, beforeWrite = null } = {}) {
+  async startRequest(method, params, { timeoutMs = this._requestTimeoutMs, phase = null, beforeWrite = null, deadlineAt = null } = {}) {
     if (this._closed) throw this._closedError(phase, method);
     if (typeof method !== "string" || method.length === 0) {
       throw new AcpError(createError(
@@ -272,9 +272,29 @@ export class JsonRpcTransport {
     this._pending.set(id, pending);
     const message = { jsonrpc: "2.0", id, method };
     if (params !== undefined) message.params = params;
+    const deadlineBeforeWriteError = () => new AcpError(createError(
+      ERROR_CODES.REQUEST_TIMEOUT,
+      `ACP request ${method} exceeded its dispatch deadline before writing the request frame.`,
+      {
+        retryable: false,
+        details: {
+          phase,
+          method,
+          reason: "deadline_before_write",
+          timeout_ms: timeout,
+          request_id: id
+        }
+      }
+    ));
     try {
+      if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+        throw deadlineBeforeWriteError();
+      }
       if (typeof beforeWrite === "function") {
         await beforeWrite({ requestId: id, method });
+      }
+      if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
+        throw deadlineBeforeWriteError();
       }
       await this._writeFrameAsync(message);
     } catch (error) {

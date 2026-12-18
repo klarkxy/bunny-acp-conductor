@@ -216,3 +216,99 @@ test("stdio MCP server exposes acp_create_task and acp_follow_up through the con
   assert.equal(Object.keys(state.tasks).length, 1);
   assert.equal(Object.keys(state.turns).length, 2);
 });
+
+test("stdio close during an in-flight follow-up restore waits for the handler, reaps the child and exits promptly", async (t) => {
+  const root = createTempDir("bac-conductor-mcp-close-");
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const trace = path.join(root, "trace.jsonl");
+  const writeProfile = (overrides) => {
+    fs.writeFileSync(
+      path.join(dataDir, "config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        profiles: [makeFakeProfile(workspace, {
+          profileId: "fake-acp",
+          trace,
+          allowedCwdRoots: [workspace],
+          ...overrides
+        })]
+      }, null, 2),
+      "utf8"
+    );
+  };
+  writeProfile({ scenario: "exit-after-prompt-response" });
+  const server = startServer({ dataDir });
+  t.after(async () => {
+    if (server.child.exitCode === null) server.child.kill();
+    removeTempDir(root);
+  });
+
+  server.send({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "0" } }
+  });
+  await server.waitForId(1);
+  server.send({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "acp_create_task",
+      arguments: {
+        bunny_item_id: "item-mcp-close",
+        bunny_task_id: "task-mcp-close",
+        agent_profile_id: "fake-acp",
+        cwd: workspace,
+        prompt: [{ type: "text", text: "first turn" }],
+        idempotency_key: "mcp-close-create"
+      }
+    }
+  });
+  const createdResponse = await server.waitForId(2);
+  assert.equal(createdResponse.result.isError, false, JSON.stringify(createdResponse));
+  const created = createdResponse.result.structuredContent;
+  assert.equal(created.ok, true);
+  await waitFor(() => readStateTask(dataDir, created.task_id)?.status === "completed", {
+    timeoutMs: 5000,
+    description: "MCP-created task to complete"
+  });
+
+  writeProfile({ scenario: "resume-no-response", setup_timeout_ms: 5000 });
+  server.send({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "acp_follow_up",
+      arguments: {
+        task_id: created.task_id,
+        prompt: [{ type: "text", text: "pending restore" }],
+        idempotency_key: "mcp-close-follow"
+      }
+    }
+  });
+  await waitFor(
+    () => readTrace(trace).some((message) => message.method === "session/resume"),
+    { timeoutMs: 3000, description: "resume request in flight" }
+  );
+  const closeStarted = Date.now();
+  const exitCode = await server.stop();
+  const elapsed = Date.now() - closeStarted;
+  assert.equal(exitCode, 0, server.getStderr());
+  assert.ok(elapsed < 2500, "server took " + elapsed + " ms to exit");
+
+  const state = JSON.parse(fs.readFileSync(path.join(dataDir, "store", "state.json"), "utf8"));
+  assert.equal(state.tasks[created.task_id].status, "failed");
+  const turns = Object.values(state.turns)
+    .filter((turn) => turn.task_id === created.task_id)
+    .sort((a, b) => a.seq - b.seq);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[1].phase, "failed");
+  assert.equal(turns[1].prompt_delivered, false);
+  assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 1);
+});
