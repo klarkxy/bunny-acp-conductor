@@ -462,6 +462,8 @@ function setEnvValue(target, name, value, platform) {
   target[name] = value;
 }
 
+const WINDOWS_NATIVE_EXECUTABLE_EXTENSIONS = new Set([".exe", ".com"]);
+
 export function resolveExecutable(command, { env = process.env, platform = process.platform } = {}) {
   if (typeof command !== "string" || command.length === 0) return null;
   const isFile = (candidate) => {
@@ -473,7 +475,9 @@ export function resolveExecutable(command, { env = process.env, platform = proce
   };
   const isExecutable = (candidate) => {
     if (!isFile(candidate)) return false;
-    if (platform === "win32") return true;
+    if (platform === "win32") {
+      return WINDOWS_NATIVE_EXECUTABLE_EXTENSIONS.has(path.extname(candidate).toLowerCase());
+    }
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       return true;

@@ -299,3 +299,48 @@ test("prepareLaunchPlan validates cwd, command and builds a whitelisted child en
   assert.equal(invalidProfile.error.retryable, false);
   assert.ok(invalidProfile.error.details.errors.some((error) => error.path === "$.profile.permission.default"));
 });
+
+test("win32 executable validation rejects plain text and script shims while keeping node PATH resolution", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "bac-win32-command-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const profile = {
+    profile_id: "win32-command-test",
+    display_name: "Win32 Command Test",
+    command: process.execPath,
+    args: ["--version"],
+    env_passthrough: [],
+    allowed_cwd_roots: [root],
+    permission: { default: "deny", allow: [] }
+  };
+  const env = {
+    PATH: process.env.PATH,
+    PATHEXT: process.env.PATHEXT
+  };
+
+  const nodeByPath = prepareLaunchPlan({ ...profile, command: "node" }, { cwd: root, env });
+  assert.equal(nodeByPath.ok, true, JSON.stringify(nodeByPath));
+  assert.equal(path.isAbsolute(nodeByPath.plan.command), true);
+  assert.equal(nodeByPath.plan.shell, false);
+
+  const readmePath = path.join(ROOT, "README.md");
+  const readmeCommand = prepareLaunchPlan({ ...profile, command: readmePath }, { cwd: root, env, platform: "win32" });
+  assert.equal(readmeCommand.ok, false);
+  assert.equal(readmeCommand.error.code, "agent_unavailable");
+  assert.equal(readmeCommand.error.retryable, false);
+  assert.equal(readmeCommand.error.details.command, readmePath);
+
+  const textPath = path.join(root, "notes.txt");
+  fs.writeFileSync(textPath, "plain text");
+  const textCommand = prepareLaunchPlan({ ...profile, command: textPath }, { cwd: root, env, platform: "win32" });
+  assert.equal(textCommand.ok, false);
+  assert.equal(textCommand.error.code, "agent_unavailable");
+  assert.equal(textCommand.error.details.command, textPath);
+
+  const cmdPath = path.join(root, "agent-shim.cmd");
+  fs.writeFileSync(cmdPath, "@echo off\r\n");
+  const cmdCommand = prepareLaunchPlan({ ...profile, command: cmdPath }, { cwd: root, env, platform: "win32" });
+  assert.equal(cmdCommand.ok, false);
+  assert.equal(cmdCommand.error.code, "agent_unavailable");
+  assert.equal(cmdCommand.error.details.command, cmdPath);
+});
