@@ -7,7 +7,7 @@
 | 文件 | 职责 |
 | - | - |
 | `src/conductor/prompt.mjs` | prompt 文本块规范化、大小上限校验、能力校验、`prompt_sha256` / 字节数/摘要计算，以及脱敏限长的 turn 请求记录构造。 |
-| `src/conductor/runtime.mjs` | `ConductorRuntime`：配置/profile/cwd 校验、创建与续派流程、连接与进程复用、会话恢复、派发提交点、并发与幂等处理、后台 turn 终态收敛。 |
+| `src/conductor/runtime.mjs` | `ConductorRuntime`：配置/profile/cwd 校验、创建与续派流程、连接与进程复用、会话恢复、派发提交点、并发与幂等处理、后台 turn 终态收敛；为每个连接接入 `PermissionController`（权限策略、未支持方法、审计事件，见 [permissions.md](./permissions.md)）。 |
 | `src/conductor/index.mjs` | conductor 模块统一导出。 |
 | `src/acp/jsonrpc.mjs` / `src/acp/adapter.mjs` | 新增 `startRequest()` / `dispatchPrompt()`：在写 stdin 前等待 `beforeWrite` 钩子，写帧后等待流写入完成（flush），返回 `requestId` 与响应 Promise，供派发提交点使用。 |
 | `src/store.mjs` | `createTask` / `followUp` 支持可选的 `maxConcurrentTurns` 原子并发上限检查；新增 `writeTurnRequest()` / `readTurnRequest()` 固化 `store/turns/<turn_id>.request.json`。 |
@@ -23,7 +23,7 @@
    - 预派发失败（终态 `failed`/`cancelled`、`prompt_delivered=false`、无绑定且所有 turn 未进入派发）：安全替代创建新 task，返回 `reused: false`、`reattempt: true`、`previous_task_id`，旧 task 写 `superseded_by_task_id`。
    - 同键不同指纹返回 `idempotency_conflict`；其余不可重试状态返回 `create_retry_not_allowed`。
 5. 新 task 进入 `starting`（若 `created → starting` 存储转换失败，立即把 `prepared` turn 与 task 收敛为 `failed`、`prompt_delivered=false`，错误 `details` 带 `task_id`、`turn_id`、`status` 与 `prompt_delivered`），按 `setup_timeout_ms` 总预算启动 `AcpConnection` 并完成 `initialize`（v1 严格协商）；随后校验 prompt 能力、调用 `session/new`，并用 `store.bindSession()` 原子持久化 `external_session_id`、`agent_info` 与能力快照。
-6. 派发首个 turn 前写入脱敏限长的 `turns/<turn_id>.request.json`，随后按固定提交边界发送 `session/prompt`：
+6. 派发首个 turn 前写入脱敏限长的 `turns/<turn_id>.request.json`（并调用 `PermissionController.beginTurn(sessionId)` 清除该会话的取消标记），随后按固定提交边界发送 `session/prompt`：
    - 写 stdin 前：持久化 turn `prepared → dispatching`（含 `jsonrpc_request_id`，`prompt_delivered=unknown`）；
    - 写帧并等待 flush；
    - 持久化 `dispatching → dispatched`（task 转 `running`）；

@@ -5,6 +5,7 @@ import { StoreError } from "../store/errors.mjs";
 import { VALID_STOP_REASONS, computeRequestFingerprint } from "../store/domain.mjs";
 import { formatConfigErrors, loadConfigFile, prepareLaunchPlan, validateConfig } from "../profiles.mjs";
 import { validateToolInput } from "../tools.mjs";
+import { PermissionController } from "../permissions.mjs";
 import {
   ACP_PROTOCOL_VERSION,
   AcpConnection,
@@ -450,6 +451,13 @@ export class ConductorRuntime {
     if (!entry) return null;
     if (!entry.connection.alive || !entry.adapter || !entry.adapter.getSession(sessionId)) {
       this.#connections.delete(taskId);
+      if (entry.permissions) {
+        try {
+          entry.permissions.dispose();
+        } catch {
+          // Permission cleanup is best effort when the connection is already dead.
+        }
+      }
       void this.#closeConnectionQuietly(entry.connection);
       if (typeof entry.exitUnsubscribe === "function") {
         try {
@@ -463,9 +471,40 @@ export class ConductorRuntime {
     return entry;
   }
 
-  async #launchEntry(taskId, profile, plan, setupTimeoutMs, deadline) {
+  async #launchEntry(taskId, profile, plan, setupTimeoutMs, deadline, store, secrets) {
     this.#assertAcceptingWork();
-    let connection;
+    let connection = null;
+    let permissions;
+    try {
+      permissions = new PermissionController({
+        profile,
+        taskId,
+        platform: this.#platform(),
+        secrets,
+        now: () => this.#nowIso(),
+        logger: this.#logger,
+        resolveTurnId: () => {
+          try {
+            return store.getTask(taskId)?.current_turn_id ?? null;
+          } catch {
+            return null;
+          }
+        },
+        auditSink: async (record) => {
+          await store.appendEvent({
+            task_id: record.task_id ?? taskId,
+            turn_id: record.turn_id ?? null,
+            type: record.type,
+            payload: record.payload ?? {}
+          });
+        },
+        reportIssue: (type, detail, options) => {
+          if (connection) connection.reportProtocolIssue(type, detail, options);
+        }
+      });
+    } catch (error) {
+      throw toAcpError(error);
+    }
     try {
       connection = new AcpConnection({
         profile,
@@ -485,6 +524,7 @@ export class ConductorRuntime {
       profileId: profile.profile_id,
       connection,
       adapter: null,
+      permissions,
       sessionId: null,
       exitUnsubscribe: null
     };
@@ -495,7 +535,13 @@ export class ConductorRuntime {
     try {
       entry.adapter = createProtocolAdapter(ACP_PROTOCOL_VERSION, connection, {
         initializeTimeoutMs: setupTimeoutMs,
-        sessionSetupTimeoutMs: setupTimeoutMs
+        sessionSetupTimeoutMs: setupTimeoutMs,
+        onAgentRequest: (method, params, context) => permissions.handleAgentRequest(method, params, context),
+        onSessionUpdate: (sessionId, update, meta) => permissions.observeSessionUpdate(sessionId, update, meta),
+        onSessionCancel: (sessionId) => {
+          permissions.cancelSessionPermissions(sessionId, "session_cancel");
+        },
+        onCancelRequest: (params) => permissions.cancelPendingByRequestId(params?.requestId, "cancel_request")
       });
       await this.#withinDeadline(() => entry.adapter.initialize(), deadline, "initialize", setupTimeoutMs);
     } catch (error) {
@@ -616,7 +662,7 @@ export class ConductorRuntime {
         entry = this.#liveEntry(task.task_id, sessionId);
         if (!entry) {
           phase = "initialize";
-          entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline);
+          entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline, store, secrets);
           phase = "session_resume";
           await this.#restoreSession(entry, sessionId, plan.cwd, deadline, setupTimeoutMs);
         }
@@ -624,7 +670,7 @@ export class ConductorRuntime {
         validatePromptForCapabilities(prompt, entry.adapter.capabilities?.promptCapabilities);
       } else {
         phase = "initialize";
-        entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline);
+        entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline, store, secrets);
         phase = "prompt_validate";
         validatePromptForCapabilities(prompt, entry.adapter.capabilities?.promptCapabilities);
         phase = "session_new";
@@ -678,6 +724,7 @@ export class ConductorRuntime {
   }
 
   async #dispatchPrepared({ store, task, turn, prompt, digest, secrets, entry, sessionId, deadline, setupTimeoutMs }) {
+    if (entry.permissions) entry.permissions.beginTurn(sessionId);
     try {
       this.#assertAcceptingWork();
       if (Date.now() >= deadline) throw this.#timeoutError("prompt_dispatch", setupTimeoutMs);
@@ -984,6 +1031,13 @@ export class ConductorRuntime {
 
   async #dropConnection(taskId, entry) {
     if (this.#connections.get(taskId) === entry) this.#connections.delete(taskId);
+    if (entry.permissions) {
+      try {
+        entry.permissions.dispose();
+      } catch {
+        // Permission cleanup is best effort during connection teardown.
+      }
+    }
     if (typeof entry.exitUnsubscribe === "function") {
       try {
         entry.exitUnsubscribe();

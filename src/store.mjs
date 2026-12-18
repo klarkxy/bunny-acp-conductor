@@ -681,6 +681,116 @@ export class ConductorStore {
     };
   }
 
+  async appendEvent({ task_id, turn_id = null, type, payload = {}, replay = false, late = false, unknown = false } = {}) {
+    this.#assertOpen();
+    const errors = [];
+    if (typeof task_id !== "string" || task_id === "") {
+      errors.push({ path: "$.task_id", message: "must be a non-empty string" });
+    }
+    if (turn_id !== null && turn_id !== undefined && (typeof turn_id !== "string" || turn_id === "")) {
+      errors.push({ path: "$.turn_id", message: "must be a non-empty string or null" });
+    }
+    if (typeof type !== "string" || type.length === 0 || type.length > 128 || CONTROL_CHARS.test(type)) {
+      errors.push({ path: "$.type", message: "must be a non-empty string of at most 128 characters without control characters" });
+    }
+    if (!isPlainObject(payload)) {
+      errors.push({ path: "$.payload", message: "must be an object" });
+    }
+    for (const [field, value] of [["replay", replay], ["late", late], ["unknown", unknown]]) {
+      if (typeof value !== "boolean") errors.push({ path: `$.${field}`, message: "must be a boolean" });
+    }
+    if (errors.length > 0) throw validationError(errors, "Event input is invalid.");
+
+    return this.#enqueue(async () => {
+      const release = await this.#acquireStateLock();
+      let eventFile = null;
+      let previousSize = null;
+      try {
+        const draft = await this.#readStateFile();
+        const task = this.#requireTask(draft, task_id);
+        const normalizedTurnId = turn_id ?? null;
+        if (normalizedTurnId !== null) {
+          const turn = draft.turns[normalizedTurnId];
+          if (!turn || turn.task_id !== task_id) {
+            throw validationError(
+              [{ path: "$.turn_id", message: "must reference a turn that belongs to the task" }],
+              "Event input is invalid."
+            );
+          }
+        }
+        const seq = task.last_event_seq + 1;
+        const ts = this.#now();
+        const maxEventBytes = Number.isInteger(draft.retention?.max_event_bytes)
+          ? draft.retention.max_event_bytes
+          : DEFAULT_RETENTION_POLICY.max_event_bytes;
+        const event = {
+          seq,
+          ts,
+          turn_id: normalizedTurnId,
+          type,
+          payload: clone(payload),
+          replay,
+          late,
+          truncated: false,
+          unknown
+        };
+        const buildLine = () => `${JSON.stringify(event)}\n`;
+        let line;
+        try {
+          line = buildLine();
+        } catch {
+          throw validationError([{ path: "$.payload", message: "must be JSON-serializable" }], "Event input is invalid.");
+        }
+        if (Buffer.byteLength(line, "utf8") > maxEventBytes) {
+          event.payload = { truncated: true };
+          event.truncated = true;
+          line = buildLine();
+        }
+        try {
+          eventFile = this.#paths.eventsFile(task_id);
+        } catch (error) {
+          throw validationError([{ path: "$.task_id", message: error.message }], "Task id is invalid.");
+        }
+        try {
+          previousSize = (await fsp.stat(eventFile)).size;
+        } catch (error) {
+          if (error && error.code === "ENOENT") previousSize = 0;
+          else {
+            throw new StoreError(STORE_ERROR_CODES.IO, `Unable to inspect event log for task ${task_id}: ${error.message}`, {
+              retryable: false,
+              details: { task_id }
+            });
+          }
+        }
+        try {
+          await fsp.appendFile(eventFile, line, "utf8");
+        } catch (error) {
+          throw new StoreError(STORE_ERROR_CODES.IO, `Unable to append event log for task ${task_id}: ${error.message}`, {
+            retryable: false,
+            details: { task_id }
+          });
+        }
+        task.last_event_seq = seq;
+        task.last_event_at = ts;
+        draft.updated_at = this.#now();
+        try {
+          await atomicWriteFile(this.#paths.state, serializeState(draft));
+        } catch (error) {
+          try {
+            await fsp.truncate(eventFile, previousSize);
+          } catch {
+            // Restoring the event file is best effort; the state file keeps the old sequence.
+          }
+          throw error;
+        }
+        this.#state = draft;
+        return clone(event);
+      } finally {
+        await release();
+      }
+    });
+  }
+
   readTurnResult(turnId) {
     this.#assertOpen();
     return this.#readResultFile(turnId);
