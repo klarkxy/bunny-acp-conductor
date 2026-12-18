@@ -8,6 +8,11 @@ Bunny ACP Conductor 是 Bunny 的 ACP client 插件。它通过 Agent Client Pro
 
 仓库处于计划阶段：首版工作全部拆分在 Issues 中，代码、文档与发布准备随各 Issue 的 PR 合入。
 
+## 文档
+
+- [ADR 0001：首版架构边界（ACP v1）](./docs/adr/0001-v1-architecture.md)
+- [ADR 索引](./docs/adr/README.md)
+
 ## 许可证
 
 本项目采用 [The Star And Thank Author License (SATA) Version 2.1](./LICENSE)（基于 MIT，附加可选的 star 与致谢邀请）。SATA 2.1 是自定义许可证，SPDX 官方许可证列表暂无对应标识；需要 SPDX 表达式时写作 `LicenseRef-SATA-2.1`。
