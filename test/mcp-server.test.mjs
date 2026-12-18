@@ -199,8 +199,9 @@ test("stdio MCP server performs initialize, tools/list and structured tools/call
   });
   const validCall = await server.waitForId(6);
   assert.equal(validCall.result.isError, true);
-  assert.equal(validCall.result.structuredContent.error.code, "not_implemented");
-  assert.deepEqual(validCall.result.structuredContent.error.details, { tool: "acp_list_events" });
+  assert.equal(validCall.result.structuredContent.error.code, "task_not_found");
+  assert.equal(validCall.result.structuredContent.error.retryable, false);
+  assert.equal(validCall.result.structuredContent.error.details.task_id, "task-1");
 
   server.send({
     jsonrpc: "2.0",

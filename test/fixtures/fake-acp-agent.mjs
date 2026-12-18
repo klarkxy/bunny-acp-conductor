@@ -12,6 +12,7 @@ const scenario = argValue("--scenario") ?? "normal";
 const tracePath = argValue("--trace");
 const delayMs = Number(argValue("--delay-ms") ?? "0");
 const stderrBytes = Number(argValue("--stderr-bytes") ?? "0");
+const eventBytes = Number(argValue("--event-bytes") ?? "0");
 const stopReason = argValue("--stop-reason") ?? "end_turn";
 const uniqueSessions = args.includes("--unique-sessions");
 
@@ -252,6 +253,109 @@ async function handleMessage(message) {
   }
 
   if (method === "session/prompt") {
+    const activeSessionId = params?.sessionId;
+    if (scenario === "no-updates") {
+      sendResult(id, { stopReason });
+      return;
+    }
+    if (scenario === "streaming-slow") {
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working" } }
+      });
+      await delay(delayMs > 0 ? delayMs : 200);
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } }
+      });
+      sendResult(id, { stopReason });
+      return;
+    }
+    if (scenario === "late-update-same-tick") {
+      sendResult(id, { stopReason });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "same tick late" } }
+      });
+      return;
+    }
+    if (scenario === "late-update-after-response") {
+      sendResult(id, { stopReason });
+      setTimeout(() => {
+        notify("session/update", {
+          sessionId: activeSessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "late after response" } }
+        });
+      }, delayMs > 0 ? delayMs : 60);
+      return;
+    }
+    if (scenario === "large-event") {
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "x".repeat(eventBytes > 0 ? eventBytes : 4096) }
+        }
+      });
+      sendResult(id, { stopReason });
+      return;
+    }
+    if (scenario === "events-rich") {
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "alpha " } }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "beta" } }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "echo" } }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call-rich-1",
+          kind: "read",
+          status: "pending",
+          title: "Read file",
+          locations: [{ path: "/tmp/workspace/a.txt", line: 1 }]
+        }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call-rich-1",
+          status: "failed",
+          rawOutput: "tool output token=" + "fakeTokenValue"
+        }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "plan", entries: [{ content: "step", status: "pending", priority: "medium" }] }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "current_mode_update", currentModeId: "code" }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "help" }] }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "future_unknown_update", value: 42, token: "unknownSecretValue" }
+      });
+      sendResult(id, { stopReason });
+      return;
+    }
     if (scenario === "prompt-auth-error") {
       sendError(id, -32000, "Authentication required");
       return;

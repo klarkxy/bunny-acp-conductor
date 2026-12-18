@@ -388,7 +388,7 @@ export class AcpV1Adapter {
     return { stop_reason: result.stopReason };
   }
 
-  async dispatchPrompt(sessionId, blocks, { beforeWrite = null, deadlineAt = null } = {}) {
+  async dispatchPrompt(sessionId, blocks, { beforeWrite = null, deadlineAt = null, onResponseSettled = null } = {}) {
     this._requireInitialized();
     this._requireSession(sessionId);
     const prompt = this._validatePromptBlocks(blocks);
@@ -397,7 +397,20 @@ export class AcpV1Adapter {
       { sessionId, prompt },
       { phase: "turn_running", timeoutMs: null, beforeWrite, deadlineAt }
     );
+    let settledNotified = false;
+    const notifySettled = () => {
+      if (settledNotified) return;
+      settledNotified = true;
+      if (typeof onResponseSettled === "function") {
+        try {
+          onResponseSettled();
+        } catch {
+          // Settlement notification is advisory to the caller.
+        }
+      }
+    };
     const response = started.response.then((result) => {
+      notifySettled();
       if (!isPlainObject(result) || typeof result.stopReason !== "string" || result.stopReason.length === 0) {
         throw protocolError("External agent returned an invalid session/prompt result: stopReason must be a non-empty string.", {
           phase: "turn_running",
@@ -405,6 +418,9 @@ export class AcpV1Adapter {
         });
       }
       return { stop_reason: result.stopReason };
+    }, (error) => {
+      notifySettled();
+      throw error;
     });
     response.catch(() => {});
     return { requestId: started.requestId, response };
