@@ -1,0 +1,15 @@
+{
+  "name": "bunny-acp-conductor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local MiniMax Code plugin package for Bunny ACP Conductor.",
+  "license": "LicenseRef-SATA-2.1",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1",
+    "validate:package": "node scripts/validate-package.mjs"
+  }
+}

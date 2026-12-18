@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "name": "bunny-acp-conductor",
+  "displayName": "Bunny ACP Conductor",
+  "version": "0.1.0",
+  "description": "Connect Bunny to external ACP agents while maintaining task and session mappings.",
+  "author": "klarkxy",
+  "icon": "icon.png",
+  "category": "Code",
+  "exampleQueries": [
+    "List the configured ACP agent profiles",
+    "Create an ACP task for this implementation request",
+    "Check the status and result of the ACP task"
+  ],
+  "apps": [],
+  "mcpServers": [
+    "bunny-acp-conductor.mcp.json"
+  ],
+  "skills": [
+    "skills/acp-conductor/SKILL.md"
+  ]
+}
