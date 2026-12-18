@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import path from "node:path";
 import { PermissionPolicy, PermissionController, cancelledDecision } from "../src/permissions.mjs";
 import { createTempDir, removeTempDir } from "./fixtures/acp-test-helpers.mjs";
@@ -21,6 +22,41 @@ function cached(kind, locations = []) {
     kind,
     locations: [...locations],
     locationsValid: true
+  };
+}
+
+function makePosixVirtualFs({ dirs = [], files = [], links = {} } = {}) {
+  const dirSet = new Set(["/"]);
+  const addParents = (target) => {
+    let current = path.posix.dirname(target);
+    for (;;) {
+      dirSet.add(current);
+      if (current === "/") break;
+      current = path.posix.dirname(current);
+    }
+  };
+  for (const directory of dirs) {
+    dirSet.add(directory);
+    addParents(directory);
+  }
+  for (const file of files) addParents(file);
+  for (const link of Object.keys(links)) addParents(link);
+  const fileSet = new Set(files);
+  const linkMap = new Map(Object.entries(links));
+  const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  return {
+    lstatSync(candidate) {
+      const normalized = path.posix.normalize(candidate);
+      if (linkMap.has(normalized)) return { isSymbolicLink: () => true, isDirectory: () => false };
+      if (fileSet.has(normalized)) return { isSymbolicLink: () => false, isDirectory: () => false };
+      if (dirSet.has(normalized)) return { isSymbolicLink: () => false, isDirectory: () => true };
+      throw enoent();
+    },
+    readlinkSync(candidate) {
+      const normalized = path.posix.normalize(candidate);
+      if (linkMap.has(normalized)) return linkMap.get(normalized);
+      throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+    }
   };
 }
 
@@ -72,7 +108,7 @@ test("allowlist matches tool kinds and canonical path prefixes with AND semantic
   const policy = new PermissionPolicy({
     default: "deny",
     allow: [{ id: "read-workspace", tool_kinds: ["read", "search"], path_prefixes: [workspace] }]
-  }, { platform: process.platform, realpathSync: (value) => value });
+  }, { platform: process.platform });
   const options = [allowAlways("always-1"), allowOnce("once-1"), allowOnce("once-2"), rejectOnce("reject-1")];
 
   const allowed = policy.evaluate({
@@ -141,7 +177,7 @@ test("permission requests without a cached toolCall are fail-closed and never au
   const policy = new PermissionPolicy({
     default: "deny",
     allow: [{ tool_kinds: ["read"], path_prefixes: [workspace] }]
-  }, { platform: process.platform, realpathSync: (value) => value });
+  }, { platform: process.platform });
 
   const cacheMiss = policy.evaluate({
     cachedToolCall: null,
@@ -185,7 +221,7 @@ test("single-dimension rules, first-match wins, and title/name are not matching 
       { tool_kinds: ["search"] },
       { id: "read-rule", tool_kinds: ["read"], path_prefixes: [workspace] }
     ]
-  }, { platform: process.platform, realpathSync: (value) => value });
+  }, { platform: process.platform });
   const search = firstMatch.evaluate({
     cachedToolCall: cached("search", []),
     requestToolCall: { kind: "search", locations: [] },
@@ -211,7 +247,7 @@ test("single-dimension rules, first-match wins, and title/name are not matching 
   const pathOnly = new PermissionPolicy({
     default: "deny",
     allow: [{ id: "workspace-only", path_prefixes: [workspace] }]
-  }, { platform: process.platform, realpathSync: (value) => value }).evaluate({
+  }, { platform: process.platform }).evaluate({
     cachedToolCall: cached("execute", [inside]),
     requestToolCall: { kind: "execute", locations: [] },
     options: [allowOnce("once-p")]
@@ -220,65 +256,127 @@ test("single-dimension rules, first-match wins, and title/name are not matching 
   assert.equal(pathOnly.matched_rule, "workspace-only");
 });
 
-test("symlink resolution and platform case sensitivity decide path containment", (t) => {
-  const root = createTempDir("bac-perm-policy-");
-  t.after(() => removeTempDir(root));
-  const realWorkspace = path.join(root, "real-workspace");
-  const linkWorkspace = path.join(root, "link-workspace");
-  const realpathSync = (target) => {
-    const resolved = path.resolve(target);
-    if (resolved === linkWorkspace || resolved === realWorkspace) return realWorkspace;
-    if (resolved.startsWith(linkWorkspace + path.sep)) {
-      return path.join(realWorkspace, resolved.slice(linkWorkspace.length + 1));
+test("component-wise path resolution denies symlink plus .. escapes and dangling symlinks", () => {
+  const vfs = makePosixVirtualFs({
+    dirs: ["/workspace", "/workspace/subdir", "/outside", "/outside/dir"],
+    files: ["/outside/secret.txt", "/outside/dir/secret.txt"],
+    links: {
+      "/workspace/link": "../outside/dir",
+      "/workspace/dangling": "../outside/created.txt",
+      "/workspace/inside-link": "./subdir",
+      "/workspace/dangling-inside": "./missing.txt"
     }
-    if (resolved.startsWith(realWorkspace + path.sep)) return resolved;
-    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
-  };
+  });
   const policy = new PermissionPolicy({
     default: "deny",
-    allow: [{ id: "link-rule", tool_kinds: ["read"], path_prefixes: [linkWorkspace] }]
-  }, { platform: process.platform, realpathSync });
-  const viaReal = path.join(realWorkspace, "nested", "file.txt");
-  const viaLink = path.join(linkWorkspace, "nested", "file.txt");
-  const allowedViaReal = policy.evaluate({
-    cachedToolCall: cached("read", [viaReal]),
-    requestToolCall: toolCall("read", [viaReal]),
-    options: [allowOnce()]
-  });
-  assert.equal(allowedViaReal.decision, "allowed");
-  const allowedViaLink = policy.evaluate({
-    cachedToolCall: cached("read", [viaLink]),
-    requestToolCall: toolCall("read", [viaLink]),
-    options: [allowOnce()]
-  });
-  assert.equal(allowedViaLink.decision, "allowed");
-  const outside = path.join(root, "outside", "file.txt");
-  const deniedOutside = policy.evaluate({
-    cachedToolCall: cached("read", [outside]),
-    requestToolCall: toolCall("read", [outside]),
-    options: [allowOnce()]
-  });
-  assert.equal(deniedOutside.decision, "denied");
-
-  const identity = (value) => value;
-  const mixedCasePrefix = path.join(root, "Workspace").toUpperCase();
-  const mixedCaseLocation = path.join(root, "Workspace", "file.txt").toLowerCase();
-  const insensitivePlatform = process.platform === "win32" ? "win32" : "darwin";
-  const sensitivePlatform = process.platform === "win32" ? "linux" : "linux";
-  const makePolicy = (platform) => new PermissionPolicy({
-    default: "deny",
-    allow: [{ id: "case-rule", tool_kinds: ["read"], path_prefixes: [mixedCasePrefix] }]
-  }, { platform, realpathSync: identity });
-  assert.equal(makePolicy(insensitivePlatform).evaluate({
-    cachedToolCall: cached("read", [mixedCaseLocation]),
+    allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: ["/workspace"] }]
+  }, { platform: "linux", lstatSync: vfs.lstatSync, readlinkSync: vfs.readlinkSync });
+  const evaluateLocation = (location) => policy.evaluate({
+    cachedToolCall: { kind: "read", locations: [location], locationsValid: true },
     requestToolCall: { kind: "read", locations: [] },
     options: [allowOnce()]
-  }).decision, "allowed");
-  assert.equal(makePolicy(sensitivePlatform).evaluate({
-    cachedToolCall: cached("read", [mixedCaseLocation]),
+  });
+
+  // Real POSIX resolution of workspace/link/../secret.txt lands in /outside/secret.txt, not /workspace/secret.txt.
+  const escapeViaDotDot = evaluateLocation("/workspace/link/../secret.txt");
+  assert.equal(escapeViaDotDot.decision, "denied");
+  assert.equal(escapeViaDotDot.reason, "default_deny");
+
+  const escapeViaLink = evaluateLocation("/workspace/link/secret.txt");
+  assert.equal(escapeViaLink.decision, "denied");
+
+  const danglingOutside = evaluateLocation("/workspace/dangling");
+  assert.equal(danglingOutside.decision, "denied");
+  assert.equal(danglingOutside.reason, "default_deny");
+
+  const danglingInside = evaluateLocation("/workspace/dangling-inside");
+  assert.equal(danglingInside.decision, "denied");
+
+  const missingAfterDotDot = evaluateLocation("/workspace/newdir/../inside.txt");
+  assert.equal(missingAfterDotDot.decision, "denied");
+
+  const insideThroughSymlink = evaluateLocation("/workspace/inside-link/newfile.txt");
+  assert.equal(insideThroughSymlink.decision, "allowed");
+  assert.equal(insideThroughSymlink.matched_rule, "read-ws");
+
+  const prefixThroughSymlink = new PermissionPolicy({
+    default: "deny",
+    allow: [{ id: "link-prefix", tool_kinds: ["read"], path_prefixes: ["/workspace/link"] }]
+  }, { platform: "linux", lstatSync: vfs.lstatSync, readlinkSync: vfs.readlinkSync });
+  const evaluatePrefixLocation = (location) => prefixThroughSymlink.evaluate({
+    cachedToolCall: { kind: "read", locations: [location], locationsValid: true },
+    requestToolCall: { kind: "read", locations: [] },
+    options: [allowOnce()]
+  });
+  assert.equal(evaluatePrefixLocation("/outside/dir/secret.txt").decision, "allowed");
+  assert.equal(evaluatePrefixLocation("/workspace/link/../secret.txt").decision, "denied");
+
+  const danglingPrefix = new PermissionPolicy({
+    default: "deny",
+    allow: [{ id: "dangling-prefix", tool_kinds: ["read"], path_prefixes: ["/workspace/dangling"] }]
+  }, { platform: "linux", lstatSync: vfs.lstatSync, readlinkSync: vfs.readlinkSync });
+  assert.equal(danglingPrefix.rules[0].usable, false);
+  assert.equal(danglingPrefix.evaluate({
+    cachedToolCall: { kind: "read", locations: ["/outside/created.txt"], locationsValid: true },
     requestToolCall: { kind: "read", locations: [] },
     options: [allowOnce()]
   }).decision, "denied");
+});
+
+test("platform case sensitivity decides path containment", () => {
+  const directoryStats = { isSymbolicLink: () => false, isDirectory: () => true };
+  const fsOps = {
+    lstatSync: () => directoryStats,
+    readlinkSync: () => {
+      throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+    }
+  };
+  const makePolicy = (platform) => new PermissionPolicy({
+    default: "deny",
+    allow: [{ id: "case-rule", tool_kinds: ["read"], path_prefixes: ["/Users/Work"] }]
+  }, { platform, ...fsOps });
+  const evaluateLocation = (policy, location) => policy.evaluate({
+    cachedToolCall: { kind: "read", locations: [location], locationsValid: true },
+    requestToolCall: { kind: "read", locations: [] },
+    options: [allowOnce()]
+  });
+  assert.equal(evaluateLocation(makePolicy("darwin"), "/users/work/a.txt").decision, "allowed");
+  assert.equal(evaluateLocation(makePolicy("linux"), "/users/work/a.txt").decision, "denied");
+  assert.equal(evaluateLocation(makePolicy("win32"), "/users/work/a.txt").decision, "allowed");
+});
+
+test("POSIX real filesystem: symlink plus .. and dangling symlink cannot escape path_prefixes", {
+  skip: process.platform === "win32"
+}, (t) => {
+  const root = createTempDir("bac-perm-posix-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  const outside = path.join(root, "outside");
+  const outsideDir = path.join(outside, "dir");
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(outside, "secret.txt"), "OUTSIDE", "utf8");
+  fs.writeFileSync(path.join(outsideDir, "secret.txt"), "OUTSIDE", "utf8");
+  fs.writeFileSync(path.join(workspace, "inside.txt"), "INSIDE", "utf8");
+  fs.symlinkSync("../outside/dir", path.join(workspace, "link"));
+  fs.symlinkSync("../outside/created.txt", path.join(workspace, "dangling"));
+
+  const policy = new PermissionPolicy({
+    default: "deny",
+    allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }]
+  }, { platform: process.platform });
+  const evaluateLocation = (location) => policy.evaluate({
+    cachedToolCall: { kind: "read", locations: [location], locationsValid: true },
+    requestToolCall: { kind: "read", locations: [] },
+    options: [allowOnce()]
+  });
+
+  const dotDotLocation = workspace + "/link/../secret.txt";
+  assert.equal(fs.readFileSync(dotDotLocation, "utf8"), "OUTSIDE");
+  assert.equal(evaluateLocation(dotDotLocation).decision, "denied");
+  assert.equal(evaluateLocation(path.join(workspace, "link", "secret.txt")).decision, "denied");
+  assert.equal(evaluateLocation(path.join(workspace, "dangling")).decision, "denied");
+  assert.equal(evaluateLocation(path.join(workspace, "inside.txt")).decision, "allowed");
 });
 
 test("PermissionController rejects invalid permission configuration before use", () => {
@@ -338,7 +436,6 @@ test("PermissionController audits decisions with redacted summaries and task/tur
     resolveTurnId: () => "trn_turn-1",
     auditSink: async (event) => { events.push(event); },
     reportIssue: (...args) => reportIssue.push(args),
-    realpathSync: (value) => value,
     beforeRespond: () => Promise.resolve()
   });
   controller.observeSessionUpdate("sess-1", {
@@ -412,6 +509,65 @@ test("PermissionController audits decisions with redacted summaries and task/tur
   assert.equal(reportIssue.length, 0);
 });
 
+test("audit events redact and bound optionId, outcome, string request_id and unsupported method", async () => {
+  const root = createTempDir("bac-perm-audit-");
+  const workspace = path.join(root, "workspace");
+  try {
+    const inside = path.join(workspace, "a.txt");
+    const events = [];
+    const controller = new PermissionController({
+      profile: { permission: { default: "deny", allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }] } },
+      taskId: "ct_task-audit",
+      secrets: ["exact-secret-value"],
+      resolveTurnId: () => "trn_turn-audit",
+      auditSink: async (event) => { events.push(event); },
+      beforeRespond: () => Promise.resolve()
+    });
+    controller.observeSessionUpdate("sess-a", { sessionUpdate: "tool_call", toolCallId: "call-secret", kind: "read", locations: [{ path: inside }] });
+    const rawOptionId = "token=promptTokenValue123 exact-secret-value-" + "z".repeat(200);
+    const rawRequestId = "req-token=promptTokenValue123 exact-secret-value-" + "q".repeat(200);
+    const ctx = makeContext(rawRequestId);
+    await controller.handleAgentRequest("session/request_permission", {
+      sessionId: "sess-a",
+      toolCall: { toolCallId: "call-secret", kind: "read", title: "Read token=promptTokenValue123 exact-secret-value" },
+      options: [{ optionId: rawOptionId, name: "Allow once", kind: "allow_once" }]
+    }, ctx.context);
+    assert.equal(ctx.outcomes.length, 1);
+    assert.equal(ctx.outcomes[0].outcome.outcome, "selected");
+    assert.equal(ctx.outcomes[0].outcome.optionId, rawOptionId, "protocol response keeps the original optionId");
+    assert.equal(events.length, 1);
+    const payload = events[0].payload;
+    assert.equal(payload.decision, "allowed");
+    assert.equal(payload.outcome.outcome, "selected");
+    assert.equal(payload.outcome.optionId, payload.option.option_id);
+    assert.ok(Array.from(payload.outcome.optionId).length <= 129);
+    assert.ok(payload.outcome.optionId.includes("[REDACTED]"));
+    assert.ok(Array.from(payload.request_id).length <= 129);
+    assert.ok(payload.request_id.includes("[REDACTED]"));
+
+    const rawMethod = "fs/read_text_file?token=promptTokenValue123&exact-secret-value=" + "m".repeat(200);
+    const methodCtx = makeContext(rawRequestId);
+    const response = await controller.handleAgentRequest(rawMethod, {}, methodCtx.context);
+    assert.equal(response.error.code, -32601);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    const unsupported = events.find((event) => event.type === "unsupported_client_request");
+    assert.ok(unsupported, "unsupported request event must be recorded");
+    assert.ok(Array.from(unsupported.payload.method).length <= 129);
+    assert.ok(unsupported.payload.method.includes("[REDACTED]"));
+    assert.ok(Array.from(unsupported.payload.request_id).length <= 129);
+    assert.ok(unsupported.payload.request_id.includes("[REDACTED]"));
+
+    const serialized = JSON.stringify(events);
+    assert.ok(!serialized.includes("promptTokenValue123"), "serialized audit events must not leak token value");
+    assert.ok(!serialized.includes("exact-secret-value"), "serialized audit events must not leak exact secret");
+    assert.ok(!serialized.includes("m".repeat(150)), "method must be truncated");
+    assert.ok(!serialized.includes("q".repeat(150)), "request_id must be truncated");
+  } finally {
+    removeTempDir(root);
+  }
+});
+
 test("concurrent permission requests are answered independently and all pending are cancelled together", async (t) => {
   const root = createTempDir("bac-perm-ctrl-");
   t.after(() => removeTempDir(root));
@@ -425,7 +581,6 @@ test("concurrent permission requests are answered independently and all pending 
     taskId: "ct_task-2",
     resolveTurnId: () => "trn_turn-2",
     auditSink: async (event) => { events.push(event); },
-    realpathSync: (value) => value,
     beforeRespond: () => gate
   });
   controller.observeSessionUpdate("sess-2", { sessionUpdate: "tool_call", toolCallId: "call-a", kind: "read", locations: [{ path: inside }] });
@@ -462,7 +617,6 @@ test("concurrent permission requests are answered independently and all pending 
     profile: { permission: { default: "deny", allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }] } },
     taskId: "ct_task-3",
     auditSink: async (event) => { events.push(event); },
-    realpathSync: (value) => value,
     beforeRespond: () => Promise.resolve()
   });
   fresh.observeSessionUpdate("sess-3", { sessionUpdate: "tool_call", toolCallId: "call-x", kind: "read", locations: [{ path: inside }] });
@@ -473,10 +627,188 @@ test("concurrent permission requests are answered independently and all pending 
   assert.equal(events[3].payload.reason, "session_cancelling");
 
   fresh.beginTurn("sess-3");
-  const nextTurn = makeContext(805);
+  // The next turn starts with an empty tool-call cache: an old turn toolCallId alone no longer matches.
+  const staleTurn = makeContext(805);
+  await fresh.handleAgentRequest("session/request_permission", permissionParams("sess-3", "call-x"), staleTurn.context);
+  assert.deepEqual(staleTurn.outcomes, [{ outcome: { outcome: "selected", optionId: "reject-once-1" } }]);
+  assert.equal(events[4].payload.reason, "cache_miss");
+  assert.equal(events[4].payload.decision, "denied");
+
+  fresh.observeSessionUpdate("sess-3", { sessionUpdate: "tool_call", toolCallId: "call-x", kind: "read", locations: [{ path: inside }] });
+  const nextTurn = makeContext(806);
   await fresh.handleAgentRequest("session/request_permission", permissionParams("sess-3", "call-x"), nextTurn.context);
   assert.deepEqual(nextTurn.outcomes, [{ outcome: { outcome: "selected", optionId: "allow-once-1" } }]);
-  assert.equal(events[4].payload.matched_rule, "read-ws");
+  assert.equal(events[5].payload.matched_rule, "read-ws");
+});
+
+test("cache keys are collision-free and permission requests must target registered sessions", async (t) => {
+  const root = createTempDir("bac-perm-keys-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  const inside = path.join(workspace, "a.txt");
+  const events = [];
+  const issues = [];
+  const knownSessions = new Set(["sess\u0000x"]);
+  const controller = new PermissionController({
+    profile: { permission: { default: "deny", allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }] } },
+    taskId: "ct_task-keys",
+    auditSink: async (event) => { events.push(event); },
+    reportIssue: (type, detail) => issues.push({ type, detail }),
+    isKnownSession: (sessionId) => knownSessions.has(sessionId),
+    beforeRespond: () => Promise.resolve()
+  });
+  controller.observeSessionUpdate("sess\u0000x", { sessionUpdate: "tool_call", toolCallId: "call-4", kind: "read", locations: [{ path: inside }] });
+  const colliding = makeContext(901);
+  const collisionResponse = await controller.handleAgentRequest(
+    "session/request_permission",
+    permissionParams("sess", "x\u0000call-4"),
+    colliding.context
+  );
+  assert.equal(collisionResponse.error.code, -32602);
+  assert.equal(colliding.outcomes.length, 0);
+  assert.equal(events.length, 0);
+  assert.equal(issues.filter((issue) => issue.type === "unknown_session_permission_request").length, 1);
+
+  const unknown = makeContext(902);
+  const unknownResponse = await controller.handleAgentRequest(
+    "session/request_permission",
+    permissionParams("ghost-session", "call-4"),
+    unknown.context
+  );
+  assert.equal(unknownResponse.error.code, -32602);
+  assert.equal(unknown.outcomes.length, 0);
+  assert.equal(issues.filter((issue) => issue.type === "unknown_session_permission_request").length, 2);
+
+  // Both sessions are registered: the NUL tuple must still miss the other session's cache instead of colliding.
+  const permissive = new PermissionController({
+    profile: { permission: { default: "deny", allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }] } },
+    taskId: "ct_task-keys-2",
+    auditSink: async (event) => { events.push(event); },
+    isKnownSession: () => true,
+    beforeRespond: () => Promise.resolve()
+  });
+  permissive.observeSessionUpdate("sess\u0000x", { sessionUpdate: "tool_call", toolCallId: "call-4", kind: "read", locations: [{ path: inside }] });
+  const otherSession = makeContext(903);
+  await permissive.handleAgentRequest("session/request_permission", permissionParams("sess", "x\u0000call-4"), otherSession.context);
+  assert.deepEqual(otherSession.outcomes, [{ outcome: { outcome: "selected", optionId: "reject-once-1" } }]);
+  assert.equal(events[0].payload.reason, "cache_miss");
+});
+
+test("replay updates are ignored and beginTurn clears per-session tool-call cache", async (t) => {
+  const root = createTempDir("bac-perm-replay-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  const inside = path.join(workspace, "a.txt");
+  const events = [];
+  const controller = new PermissionController({
+    profile: { permission: { default: "deny", allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }] } },
+    taskId: "ct_task-replay",
+    auditSink: async (event) => { events.push(event); },
+    beforeRespond: () => Promise.resolve()
+  });
+  controller.observeSessionUpdate("sess-r", {
+    sessionUpdate: "tool_call",
+    toolCallId: "call-replay",
+    kind: "read",
+    locations: [{ path: inside }]
+  }, { replay: true });
+  const replayed = makeContext(911);
+  await controller.handleAgentRequest("session/request_permission", permissionParams("sess-r", "call-replay"), replayed.context);
+  assert.deepEqual(replayed.outcomes, [{ outcome: { outcome: "selected", optionId: "reject-once-1" } }]);
+  assert.equal(events[0].payload.reason, "cache_miss");
+
+  controller.observeSessionUpdate("sess-r", {
+    sessionUpdate: "tool_call",
+    toolCallId: "call-3",
+    kind: "read",
+    locations: [{ path: inside }]
+  });
+  const firstTurn = makeContext(912);
+  await controller.handleAgentRequest("session/request_permission", permissionParams("sess-r", "call-3"), firstTurn.context);
+  assert.deepEqual(firstTurn.outcomes, [{ outcome: { outcome: "selected", optionId: "allow-once-1" } }]);
+
+  controller.cancelSessionPermissions("sess-r", "session_cancel");
+  controller.beginTurn("sess-r");
+  const nextTurnStale = makeContext(913);
+  await controller.handleAgentRequest("session/request_permission", permissionParams("sess-r", "call-3", { kind: "read", locations: [] }), nextTurnStale.context);
+  assert.deepEqual(nextTurnStale.outcomes, [{ outcome: { outcome: "selected", optionId: "reject-once-1" } }]);
+  assert.equal(events[2].payload.reason, "cache_miss");
+
+  controller.observeSessionUpdate("sess-r", {
+    sessionUpdate: "tool_call",
+    toolCallId: "call-3",
+    kind: "read",
+    locations: [{ path: inside }]
+  });
+  const nextTurnFresh = makeContext(914);
+  await controller.handleAgentRequest("session/request_permission", permissionParams("sess-r", "call-3", { kind: "read", locations: [] }), nextTurnFresh.context);
+  assert.deepEqual(nextTurnFresh.outcomes, [{ outcome: { outcome: "selected", optionId: "allow-once-1" } }]);
+  assert.equal(events[3].payload.matched_rule, "read-ws");
+});
+
+test("non-array locations fail closed in cache updates, requests and policy evaluation", async (t) => {
+  const root = createTempDir("bac-perm-loc-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  const inside = path.join(workspace, "a.txt");
+  const outside = path.join(root, "outside.txt");
+  const policy = new PermissionPolicy({
+    default: "deny",
+    allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }]
+  }, { platform: process.platform });
+  const options = [allowOnce("allow-once-1"), rejectOnce("reject-once-1")];
+  assert.equal(policy.evaluate({
+    cachedToolCall: cached("read", [inside]),
+    requestToolCall: { kind: "read", locations: { path: outside } },
+    options
+  }).decision, "denied");
+  assert.equal(policy.evaluate({
+    cachedToolCall: { kind: "read", locations: { path: inside }, locationsValid: true },
+    requestToolCall: { kind: "read", locations: [] },
+    options
+  }).decision, "denied");
+
+  const events = [];
+  const controller = new PermissionController({
+    profile: { permission: { default: "deny", allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }] } },
+    taskId: "ct_task-loc",
+    auditSink: async (event) => { events.push(event); },
+    beforeRespond: () => Promise.resolve()
+  });
+  controller.observeSessionUpdate("sess-l", {
+    sessionUpdate: "tool_call",
+    toolCallId: "call-l1",
+    kind: "read",
+    locations: [{ path: inside }]
+  });
+  controller.observeSessionUpdate("sess-l", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "call-l1",
+    locations: { path: outside }
+  });
+  const cachePoisoned = makeContext(921);
+  await controller.handleAgentRequest("session/request_permission", {
+    sessionId: "sess-l",
+    toolCall: { toolCallId: "call-l1", kind: "read" },
+    options
+  }, cachePoisoned.context);
+  assert.deepEqual(cachePoisoned.outcomes, [{ outcome: { outcome: "selected", optionId: "reject-once-1" } }]);
+  assert.equal(events[0].payload.decision, "denied");
+
+  controller.observeSessionUpdate("sess-l", {
+    sessionUpdate: "tool_call",
+    toolCallId: "call-l2",
+    kind: "read",
+    locations: [{ path: inside }]
+  });
+  const requestNonArray = makeContext(922);
+  await controller.handleAgentRequest("session/request_permission", {
+    sessionId: "sess-l",
+    toolCall: { toolCallId: "call-l2", kind: "read", locations: { path: inside } },
+    options
+  }, requestNonArray.context);
+  assert.deepEqual(requestNonArray.outcomes, [{ outcome: { outcome: "selected", optionId: "reject-once-1" } }]);
+  assert.equal(events[1].payload.decision, "denied");
 });
 
 test("cancelPendingByRequestId cancels only the targeted pending request", async (t) => {
@@ -491,7 +823,6 @@ test("cancelPendingByRequestId cancels only the targeted pending request", async
     profile: { permission: { default: "deny", allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }] } },
     taskId: "ct_task-4",
     auditSink: async (event) => { events.push(event); },
-    realpathSync: (value) => value,
     beforeRespond: () => gate
   });
   controller.observeSessionUpdate("sess-4", { sessionUpdate: "tool_call", toolCallId: "call-1", kind: "read", locations: [{ path: inside }] });

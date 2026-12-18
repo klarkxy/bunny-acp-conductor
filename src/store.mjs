@@ -199,6 +199,70 @@ function parseEventLines(raw, taskId) {
   return { events, discardedTrailing };
 }
 
+async function scanEventLogFile(file, taskId) {
+  let raw;
+  try {
+    raw = await fsp.readFile(file, "utf8");
+  } catch (error) {
+    if (error && error.code === "ENOENT") {
+      return { exists: false, size: 0, maxSeq: 0, lastTs: null, valid: true, needsNewline: false, hasTrailingBlankLines: false };
+    }
+    throw new StoreError(STORE_ERROR_CODES.IO, `Unable to read event log for task ${taskId}: ${error.message}`, {
+      retryable: false,
+      details: { task_id: taskId }
+    });
+  }
+  const size = Buffer.byteLength(raw, "utf8");
+  const lines = raw.split(/\r?\n/);
+  let end = lines.length;
+  while (end > 0 && lines[end - 1] === "") end -= 1;
+  while (end > 0 && lines[end - 1].trim() === "") end -= 1;
+  let maxSeq = 0;
+  let lastTs = null;
+  let previousSeq = 0;
+  let valid = true;
+  for (let index = 0; index < end; index += 1) {
+    const line = lines[index];
+    if (line.trim() === "") {
+      valid = false;
+      break;
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      parsed = null;
+    }
+    if (!isPlainObject(parsed) || !Number.isInteger(parsed.seq) || parsed.seq < 1 || parsed.seq <= previousSeq) {
+      valid = false;
+      break;
+    }
+    previousSeq = parsed.seq;
+    maxSeq = parsed.seq;
+    lastTs = typeof parsed.ts === "string" && validateIsoTimestamp(parsed.ts) ? parsed.ts : null;
+  }
+  let hasTrailingBlankLines = false;
+  if (raw.length > 0) {
+    let body = raw;
+    if (body.endsWith("\n")) body = body.slice(0, -1);
+    if (body.endsWith("\r")) body = body.slice(0, -1);
+    if (body.length > 0) {
+      const lastBreak = Math.max(body.lastIndexOf("\n"), body.lastIndexOf("\r"));
+      const tail = lastBreak >= 0 ? body.slice(lastBreak + 1) : body;
+      if (tail.trim() === "") hasTrailingBlankLines = true;
+    }
+  }
+  return {
+    exists: true,
+    size,
+    maxSeq,
+    lastTs,
+    valid,
+    needsNewline: raw.length > 0 && !raw.endsWith("\n"),
+    hasTrailingBlankLines
+  };
+}
+
 function validateStateDocument(state) {
   const fail = (message, details = {}) => {
     throw new StoreError(STORE_ERROR_CODES.CORRUPT, `State file validation failed: ${message}`, {
@@ -718,7 +782,22 @@ export class ConductorStore {
             );
           }
         }
-        const seq = task.last_event_seq + 1;
+        try {
+          eventFile = this.#paths.eventsFile(task_id);
+        } catch (error) {
+          throw validationError([{ path: "$.task_id", message: error.message }], "Task id is invalid.");
+        }
+        const summary = await scanEventLogFile(eventFile, task_id);
+        if (!summary.valid || summary.hasTrailingBlankLines) {
+          throw new StoreError(
+            STORE_ERROR_CODES.CORRUPT,
+            `Event log for task ${task_id} is not a valid ordered JSONL file; refusing to append.`,
+            { retryable: false, details: { task_id, reason: summary.valid ? "trailing_blank_lines" : "invalid_event_lines" } }
+          );
+        }
+        previousSize = summary.size;
+        // Reconcile with the event file tail so a crash between append and state write never reuses a sequence number.
+        const seq = Math.max(task.last_event_seq, summary.maxSeq) + 1;
         const ts = this.#now();
         const maxEventBytes = Number.isInteger(draft.retention?.max_event_bytes)
           ? draft.retention.max_event_bytes
@@ -734,7 +813,7 @@ export class ConductorStore {
           truncated: false,
           unknown
         };
-        const buildLine = () => `${JSON.stringify(event)}\n`;
+        const buildLine = () => `${summary.needsNewline ? "\n" : ""}${JSON.stringify(event)}\n`;
         let line;
         try {
           line = buildLine();
@@ -745,22 +824,6 @@ export class ConductorStore {
           event.payload = { truncated: true };
           event.truncated = true;
           line = buildLine();
-        }
-        try {
-          eventFile = this.#paths.eventsFile(task_id);
-        } catch (error) {
-          throw validationError([{ path: "$.task_id", message: error.message }], "Task id is invalid.");
-        }
-        try {
-          previousSize = (await fsp.stat(eventFile)).size;
-        } catch (error) {
-          if (error && error.code === "ENOENT") previousSize = 0;
-          else {
-            throw new StoreError(STORE_ERROR_CODES.IO, `Unable to inspect event log for task ${task_id}: ${error.message}`, {
-              retryable: false,
-              details: { task_id }
-            });
-          }
         }
         try {
           await fsp.appendFile(eventFile, line, "utf8");
@@ -1754,8 +1817,30 @@ export class ConductorStore {
     return this.#withTransaction(async (state) => {
       const report = this.#recoverState(state, timestamp);
       const discarded = await this.#discardIncompleteEventLines();
-      return { ...report, discarded_incomplete_event_lines: discarded };
+      const reconciled = await this.#reconcileEventStateWithLogs(state, timestamp);
+      return { ...report, discarded_incomplete_event_lines: discarded, reconciled_event_sequences: reconciled };
     });
+  }
+
+  async #reconcileEventStateWithLogs(state, timestamp) {
+    let reconciled = 0;
+    for (const task of Object.values(state.tasks)) {
+      let file;
+      try {
+        file = this.#paths.eventsFile(task.task_id);
+      } catch {
+        continue;
+      }
+      const summary = await scanEventLogFile(file, task.task_id);
+      if (!summary.exists || !summary.valid || summary.maxSeq <= 0) continue;
+      if (summary.maxSeq > task.last_event_seq) {
+        task.last_event_seq = summary.maxSeq;
+        if (typeof summary.lastTs === "string") task.last_event_at = summary.lastTs;
+        task.updated_at = timestamp;
+        reconciled += 1;
+      }
+    }
+    return reconciled;
   }
 
   #recoverState(state, now) {

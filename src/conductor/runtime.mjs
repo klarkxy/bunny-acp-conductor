@@ -474,6 +474,7 @@ export class ConductorRuntime {
   async #launchEntry(taskId, profile, plan, setupTimeoutMs, deadline, store, secrets) {
     this.#assertAcceptingWork();
     let connection = null;
+    let entry = null;
     let permissions;
     try {
       permissions = new PermissionController({
@@ -483,6 +484,13 @@ export class ConductorRuntime {
         secrets,
         now: () => this.#nowIso(),
         logger: this.#logger,
+        isKnownSession: (sessionId) => {
+          try {
+            return Boolean(entry && entry.adapter && entry.adapter.getSession(sessionId));
+          } catch {
+            return false;
+          }
+        },
         resolveTurnId: () => {
           try {
             return store.getTask(taskId)?.current_turn_id ?? null;
@@ -519,7 +527,7 @@ export class ConductorRuntime {
     } catch (error) {
       throw toAcpError(error);
     }
-    const entry = {
+    entry = {
       taskId,
       profileId: profile.profile_id,
       connection,

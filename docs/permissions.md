@@ -57,10 +57,10 @@
 
 权限请求到达后立即独立评估并响应，不存在等待人工审批的中间状态，也不引入 `needs_input` 状态。
 
-1. **缓存要求**：`session/update` 中 `tool_call` 与 `tool_call_update` 的 `toolCallId`、`kind`、`title`、`locations` 按会话缓存（LRU 上限 512 条）。权限请求的 `toolCallId` 未出现在缓存中时直接按 `default_deny` 拒绝（审计 `reason: "cache_miss"`），请求自身携带的 `kind` / `locations` 不能绕过缓存要求。
-2. **字段合并**：缓存命中后，工具类型取缓存与请求中出现的所有 `kind`（任一不在规则内即不命中）；路径取缓存与请求中所有 location 的并集，任一 location 格式非法、为相对路径或位于规则前缀之外即不命中。
+1. **缓存要求**：`session/update` 中 `tool_call` 与 `tool_call_update` 的 `toolCallId`、`kind`、`title`、`locations` 按会话缓存（LRU 上限 512 条，缓存键使用无碰撞的二元组编码）。缓存只在当前 turn 内有效：`beginTurn(sessionId)` 清空该会话的全部 tool call 缓存，旧 turn 的 `toolCallId` 进入新 turn 后按缓存缺失处理；`replay=true` 的重放更新不写入缓存。权限请求的 `toolCallId` 未出现在当前 turn 缓存中时直接按 `default_deny` 拒绝（审计 `reason: "cache_miss"`），请求自身携带的 `kind` / `locations` 不能绕过缓存要求。
+2. **字段合并**：缓存命中后，工具类型取缓存与请求中出现的所有 `kind`（任一不在规则内即不命中）；路径取缓存与请求中所有 location 的并集，任一 location 字段不是数组、条目格式非法、为相对路径或位于规则前缀之外即不命中。
 3. **维度为 AND**：规则同时定义 `tool_kinds` 与 `path_prefixes` 时两者都必须命中；只定义 `tool_kinds` 的规则按类型匹配，只定义 `path_prefixes` 的规则按路径匹配（仍需缓存命中且 locations 非空）。
-4. **路径规范化**：前缀与 location 都解析符号链接（不存在的尾段沿最深已存在祖先解析真实路径），按目录边界比较（`/ws` 不匹配 `/ws-evil`）；Windows 与 macOS 大小写不敏感，Linux 大小写敏感。
+4. **路径解析**：前缀与 location 都按原始路径逐段解析（不做会折叠 `..` 的词法规范化）：遇到符号链接时按链接目标继续解析，`link/..` 中的 `..` 作用于链接目标目录；不含符号链接的缺失尾段按词法保留，用于尚不存在的目标路径；悬空符号链接、缺失符号链接目标、符号链接环、缺失组件后的 `..` 及无法检查的路径一律 fail-closed。目录前缀含不可解析路径时该规则不参与命中。解析结果按目录边界比较（`/ws` 不匹配 `/ws-evil`）；Windows 与 macOS 大小写不敏感，Linux 大小写敏感。
 5. **禁止的匹配维度**：`title`、选项 `name`、工具 `name`、通配符都不参与匹配。
 6. **命中规则**：按配置顺序第一条命中的规则生效，审计记录其 ID（匿名规则记录 `allow[<index>]`）。
 
@@ -79,6 +79,7 @@
 ## 取消协同
 
 - `AcpV1Adapter.cancel(sessionId)` 先调用 `onSessionCancel(sessionId)`，再由连接写出 `session/cancel` 通知。运行时把该钩子接到 `PermissionController.cancelSessionPermissions(sessionId, "session_cancel")`：将该会话标记为 cancelling，并立即对所有仍待处理的 `session/request_permission` 响应 `{ outcome: { outcome: "cancelled" } }`。
+- 权限请求的 `params.sessionId` 必须属于本连接已注册的 ACP 会话（运行时通过适配器 `getSession()` 校验）；未知会话返回 JSON-RPC `-32602` 并记录一次 `unknown_session_permission_request` 诊断，防止用未注册 sessionId 绕过 cancelling 标记或复用其他会话缓存。
 - 处于 cancelling 的会话收到新的权限请求时直接返回 `cancelled`（`reason: "session_cancelling"`），直到下一次 `session/prompt` 派发前调用 `beginTurn(sessionId)` 清除标记。
 - 待处理窗口包含 `beforeRespond` 阶段（默认让出一个 `setImmediate` 事件循环回合），同批次到达的 `$/cancel_request` 可以先取消请求；`cancelPendingByRequestId(requestId, "cancel_request")` 只取消目标请求，其余请求继续按策略评估。
 - 连接被丢弃或运行时关闭时 `dispose()` 把所有待处理权限请求响应为 `cancelled`。
@@ -126,16 +127,16 @@
 - `decision`：`allowed`、`denied` 或 `cancelled`；`reason` 取值包括 `allowlist_match`、`default_deny`、`cache_miss`、`no_allow_once_option`、`session_cancel`、`session_cancelling`、`cancel_request`、`connection_closed`。
 - `option` 为最终选中的选项（`optionId` 与 `kind`）；回落为 `cancelled` 响应时为 `null`。
 - `delivered` 表示响应帧是否成功写入连接。
-- 摘要字段限制：`title` 先压缩为单行再截断到 120 字符；`locations` 最多 16 条且每条截断到 200 字符；`tool_call_id` 截断到 256 字符；`option_id` 截断到 128 字符。所有摘要字段在写入前统一经 `redactText()` 脱敏，命中凭据模式（`token=`、`Bearer`、`sk-` 等）或 profile `env` / `env_passthrough` 精确值时替换为 `[REDACTED]`。不记录完整命令、完整 prompt 或原始请求 params。
+- 摘要字段限制：`title` 先压缩为单行再截断到 120 字符；`locations` 最多 16 条且每条截断到 200 字符；`tool_call_id` 截断到 256 字符；`kind` 截断到 64 字符；`option_id` 与 `outcome.optionId` 共用同一脱敏限长结果（128 字符）；字符串 `request_id` 压缩单行并脱敏截断到 128 字符，数字 ID 原样保留；未支持方法的 `method` 压缩单行并脱敏截断到 128 字符。所有摘要字段在写入前统一经 `redactText()` 脱敏，命中凭据模式（`token=`、`Bearer`、`sk-` 等）或 profile `env` / `env_passthrough` 精确值时替换为 `[REDACTED]`。审计中的 `outcome.optionId` 从已脱敏的 `option_id` 重建，与发给 Agent 的协议响应（保留原始 optionId）相互独立。不记录完整命令、完整 prompt 或原始请求 params。
 - 审计写入失败不改变已经发出的权限响应，仅记录一条 `permission_audit_failed` 警告日志（不含敏感内容）。
 
 ### `unsupported_client_request`
 
-每个任务内每个未支持方法只记录一次，`payload` 包含 `task_id`、`turn_id`、`method`、首次请求的 `request_id` 与 `recorded_at`。
+每个任务内每个未支持方法只记录一次，`payload` 包含 `task_id`、`turn_id`、经单行化、脱敏并截断到 128 字符的 `method`、首次请求的 `request_id`（字符串同样单行化、脱敏并截断到 128 字符）与 `recorded_at`。
 
 ### 存储约定
 
-`appendEvent({ task_id, turn_id, type, payload, replay, late, unknown })` 在进程内队列与 `.state.lock` 内执行：读取状态、分配 `seq = last_event_seq + 1`、追加一行 JSONL、更新任务 `last_event_seq` / `last_event_at` 并原子写回状态文件。状态写回失败时尽力把事件文件截回追加前长度，避免 `seq` 与文件内容不一致。单条事件序列化后超过 `settings.max_event_bytes` 时把 `payload` 替换为 `{ "truncated": true }` 并置 `truncated: true`。事件保留窗口裁剪、`acp_list_events` 查询与 `session/update` 全量归一化由 Issue #7 继续接入；本接口只定义追加与单事件截断。
+`appendEvent({ task_id, turn_id, type, payload, replay, late, unknown })` 在进程内队列与 `.state.lock` 内执行：读取状态与事件文件末尾，按 `seq = max(last_event_seq, 事件文件最后合法 seq) + 1` 分配序号（保证崩溃后序号永不复用），追加一行 JSONL、更新任务 `last_event_seq` / `last_event_at` 并原子写回状态文件。状态写回失败时尽力把事件文件截回追加前长度，避免 `seq` 与文件内容不一致；事件文件存在非法行、乱序或尾部空行时拒绝追加并返回 `store_corrupt`。启动恢复 `recoverOnStartup()` 在清理不完整尾行后对账每个任务的事件文件与状态，把落后于事件文件尾部的 `last_event_seq` / `last_event_at` 校正并持久化，报告字段 `reconciled_event_sequences` 给出校正任务数。单条事件序列化后超过 `settings.max_event_bytes` 时把 `payload` 替换为 `{ "truncated": true }` 并置 `truncated: true`。事件保留窗口裁剪、`acp_list_events` 查询与 `session/update` 全量归一化由 Issue #7 继续接入；本接口只定义追加、启动对账与单事件截断。
 
 ## 风险说明与已知限制
 
@@ -159,4 +160,4 @@ node --test --test-concurrency=1 test/permission-integration.test.mjs
 node scripts/validate-package.mjs
 ```
 
-覆盖场景：默认拒绝与选项优先级（`reject_once` → `reject_always` → `cancelled`）、绝不自动选择 `allow_always`、allowlist 类型/路径 AND 命中、缓存缺失 fail-closed、相对路径与畸形 location、前缀边界、符号链接解析、平台大小写差异、首条命中规则、并发权限请求、待处理请求整体/定向取消、cancelling 会话新请求自动取消、`beginTurn()` 后恢复策略评估、`$/cancel_request`、`session/cancel` 钩子、`-32601` / `-32602` 错误与一次性事件、审计摘要脱敏与截断、非法配置启动前报错、`appendEvent` 的序号、截断、校验与回滚边界。
+覆盖场景：默认拒绝与选项优先级（`reject_once` → `reject_always` → `cancelled`）、绝不自动选择 `allow_always`、allowlist 类型/路径 AND 命中、缓存缺失 fail-closed、非数组 locations、相对路径与畸形 location、前缀边界、符号链接加 `..` 越界、悬空符号链接、真实 POSIX 文件系统符号链接回归（在 Linux/macOS 上运行；Windows 上跳过，覆盖可用 `docker run --rm -v "<repo>:/repo" -w /repo node:26-bookworm-slim node --test --test-concurrency=1 test/permission-policy.test.mjs` 在 Linux 容器中执行）、平台大小写差异、首条命中规则、并发权限请求、待处理请求整体/定向取消、cancelling 会话新请求自动取消、未注册会话与无碰撞缓存键、replay 更新忽略与 `beginTurn()` 清空 turn 缓存、`$/cancel_request`、`session/cancel` 钩子、`-32601` / `-32602` 错误与一次性事件、审计字段 `optionId` / `outcome` / `request_id` / `method` 整条序列化脱敏扫描与截断、非法配置启动前报错、`appendEvent` 的序号、截断、校验、回滚边界，以及事件已追加但状态未写崩溃窗口的启动对账与追加对账回归。

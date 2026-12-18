@@ -481,3 +481,245 @@ test("store.appendEvent allocates monotonic seq, updates task event state, valid
   );
   assert.equal(store.getTask(taskId).last_event_seq, 2);
 });
+
+test("runtime redacts agent-controlled optionId, string request_id and unsupported method across the event log", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "permission-secret-fields",
+    trace,
+    allowedCwdRoots: [workspace],
+    env: { AUDIT_NOTE: "exact-secret-value" },
+    permission: {
+      default: "deny",
+      allow: [{ id: "read-workspace", tool_kinds: ["read"], path_prefixes: [workspace] }]
+    }
+  })]);
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  await waitFor(() => runtime.store.getTurn(created.turn_id)?.phase === "completed", {
+    timeoutMs: 6000,
+    description: "permission-secret-fields turn completion"
+  });
+
+  const rawSecretRequestId = "req-token=promptTokenValue123 exact-secret-value-" + "q".repeat(160);
+  const rawSecretOptionId = "token=promptTokenValue123 exact-secret-value-" + "z".repeat(160);
+  const response = responseFor(trace, rawSecretRequestId);
+  assert.ok(response, "string-id permission response must be written");
+  assert.equal(response.result.outcome.outcome, "selected");
+  assert.equal(response.result.outcome.optionId, rawSecretOptionId, "protocol response must echo the exact optionId");
+  const unsupportedResponse = responseFor(trace, 841);
+  assert.ok(unsupportedResponse, "unsupported request must receive a JSON-RPC error");
+  assert.equal(unsupportedResponse.error.code, -32601);
+
+  await waitFor(
+    () => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 1 &&
+      readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request").length === 1,
+    { description: "permission and unsupported audit events" }
+  );
+  const eventFile = path.join(dataDir, "store", "events", `${created.task_id}.jsonl`);
+  const rawEventFile = fs.readFileSync(eventFile, "utf8");
+  for (const forbidden of ["promptTokenValue123", "exact-secret-value", rawSecretOptionId, rawSecretRequestId]) {
+    assert.ok(!rawEventFile.includes(forbidden), `event log must not contain ${forbidden.slice(0, 24)}`);
+  }
+  const events = readTaskEvents(dataDir, created.task_id);
+  const permissionEvent = events.find((event) => event.type === "permission_decision");
+  assert.equal(permissionEvent.payload.outcome.outcome, "selected");
+  assert.equal(permissionEvent.payload.outcome.optionId, permissionEvent.payload.option.option_id);
+  assert.ok(Array.from(permissionEvent.payload.outcome.optionId).length <= 129);
+  assert.ok(permissionEvent.payload.outcome.optionId.includes("[REDACTED]"));
+  assert.ok(Array.from(permissionEvent.payload.request_id).length <= 129);
+  assert.ok(permissionEvent.payload.request_id.includes("[REDACTED]"));
+  assert.ok(permissionEvent.payload.tool_call.title.includes("[REDACTED]"));
+  const unsupportedEvent = events.find((event) => event.type === "unsupported_client_request");
+  assert.ok(Array.from(unsupportedEvent.payload.method).length <= 129);
+  assert.ok(unsupportedEvent.payload.method.includes("[REDACTED]"));
+  assert.equal(unsupportedEvent.payload.request_id, 841);
+  assert.ok(!JSON.stringify(events).includes("promptTokenValue123"));
+  assert.ok(!JSON.stringify(events).includes("exact-secret-value"));
+});
+
+test("runtime rejects permission requests for unregistered sessions and keeps the registered session policy working", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "permission-unknown-session",
+    trace,
+    allowedCwdRoots: [workspace],
+    permission: {
+      default: "deny",
+      allow: [{ id: "read-workspace", tool_kinds: ["read"], path_prefixes: [workspace] }]
+    }
+  })]);
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  await waitFor(() => runtime.store.getTurn(created.turn_id)?.phase === "completed", {
+    timeoutMs: 6000,
+    description: "permission-unknown-session turn completion"
+  });
+
+  const unknownSessionResponse = responseFor(trace, 851);
+  assert.ok(unknownSessionResponse, "unknown-session permission request must be answered");
+  assert.equal(unknownSessionResponse.result, undefined);
+  assert.equal(unknownSessionResponse.error.code, -32602);
+  const registeredResponse = responseFor(trace, 852);
+  assert.ok(registeredResponse, "registered-session permission request must be answered");
+  assert.deepEqual(registeredResponse.result, { outcome: { outcome: "selected", optionId: "allow-once-u2" } });
+
+  await waitFor(() => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 1, {
+    description: "one permission audit event for the registered session"
+  });
+  const events = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision");
+  assert.equal(events[0].payload.request_id, 852);
+  assert.equal(events[0].payload.decision, "allowed");
+  assert.equal(events[0].payload.matched_rule, "read-workspace");
+});
+
+async function createStoredTask(store, workspace, suffix) {
+  const promptSha = (suffix === "1" ? "a" : "b").repeat(64);
+  return store.createTask({
+    bunny_item_id: `item-${suffix}`,
+    bunny_task_id: `task-${suffix}`,
+    agent_profile_id: "fake-acp",
+    cwd: workspace,
+    idempotency_key: `create-${suffix}`,
+    request_fingerprint: computeRequestFingerprint({
+      agent_profile_id: "fake-acp",
+      cwd: workspace,
+      prompt_sha256: promptSha
+    }),
+    prompt_sha256: promptSha,
+    prompt_bytes: 5,
+    prompt_summary: "hello"
+  });
+}
+
+function crashEventLine(seq, ts) {
+  return JSON.stringify({
+    seq,
+    ts,
+    turn_id: null,
+    type: "permission_decision",
+    payload: { decision: "denied" },
+    replay: false,
+    late: false,
+    truncated: false,
+    unknown: false
+  }) + "\n";
+}
+
+test("startup recovery reconciles an appended event tail with a lagging state sequence", async (t) => {
+  const dataDir = createTempDir("bac-perm-crash-startup-");
+  const workspace = path.join(dataDir, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const storeOptions = {
+    dataDir,
+    logger: silentLogger,
+    env: { MINIMAX_DATA_DIR: "C:\\nonexistent-minimax-dir" },
+    homedir: path.join(dataDir, "home"),
+    recoverOnOpen: false
+  };
+  let store = await openStore(storeOptions);
+  try {
+    const created = await createStoredTask(store, workspace, "1");
+    const taskId = created.task.task_id;
+    await store.appendEvent({
+      task_id: taskId,
+      turn_id: created.turn.turn_id,
+      type: "permission_decision",
+      payload: { decision: "denied" }
+    });
+    await store.close();
+    const eventsFile = path.join(dataDir, "store", "events", `${taskId}.jsonl`);
+    const crashTs = "2026-12-19T01:02:03.000Z";
+    fs.appendFileSync(eventsFile, crashEventLine(2, crashTs), "utf8");
+
+    store = await openStore(storeOptions);
+    assert.equal(store.getTask(taskId).last_event_seq, 1);
+    const report = await store.recoverOnStartup();
+    assert.equal(report.reconciled_event_sequences, 1);
+    assert.equal(store.getTask(taskId).last_event_seq, 2);
+    assert.equal(store.getTask(taskId).last_event_at, crashTs);
+
+    const next = await store.appendEvent({
+      task_id: taskId,
+      turn_id: null,
+      type: "permission_decision",
+      payload: { decision: "denied" }
+    });
+    assert.equal(next.seq, 3);
+    assert.deepEqual(readTaskEvents(dataDir, taskId).map((event) => event.seq), [1, 2, 3]);
+    await store.applyEventRetention(taskId);
+    assert.deepEqual(readTaskEvents(dataDir, taskId).map((event) => event.seq), [1, 2, 3]);
+    assert.equal(store.getTask(taskId).last_event_seq, 3);
+  } finally {
+    try {
+      await store.close();
+    } catch {
+      // Best effort cleanup.
+    }
+    removeTempDir(dataDir);
+  }
+});
+
+test("appendEvent reconciles a lagging state sequence with the event file tail without reusing seq", async (t) => {
+  const dataDir = createTempDir("bac-perm-crash-append-");
+  const workspace = path.join(dataDir, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const storeOptions = {
+    dataDir,
+    logger: silentLogger,
+    env: { MINIMAX_DATA_DIR: "C:\\nonexistent-minimax-dir" },
+    homedir: path.join(dataDir, "home"),
+    recoverOnOpen: false
+  };
+  let store = await openStore(storeOptions);
+  try {
+    const created = await createStoredTask(store, workspace, "1");
+    const taskId = created.task.task_id;
+    await store.appendEvent({
+      task_id: taskId,
+      turn_id: created.turn.turn_id,
+      type: "permission_decision",
+      payload: { decision: "denied" }
+    });
+    await store.close();
+    const eventsFile = path.join(dataDir, "store", "events", `${taskId}.jsonl`);
+    fs.appendFileSync(eventsFile, crashEventLine(2, "2026-12-19T02:03:04.000Z"), "utf8");
+
+    store = await openStore(storeOptions);
+    assert.equal(store.getTask(taskId).last_event_seq, 1);
+    const next = await store.appendEvent({
+      task_id: taskId,
+      turn_id: null,
+      type: "permission_decision",
+      payload: { decision: "denied" }
+    });
+    assert.equal(next.seq, 3);
+    assert.equal(store.getTask(taskId).last_event_seq, 3);
+    assert.deepEqual(readTaskEvents(dataDir, taskId).map((event) => event.seq), [1, 2, 3]);
+    await store.applyEventRetention(taskId);
+    assert.deepEqual(readTaskEvents(dataDir, taskId).map((event) => event.seq), [1, 2, 3]);
+  } finally {
+    try {
+      await store.close();
+    } catch {
+      // Best effort cleanup.
+    }
+    removeTempDir(dataDir);
+  }
+});

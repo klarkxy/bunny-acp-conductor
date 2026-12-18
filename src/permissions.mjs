@@ -10,8 +10,15 @@ const MAX_TITLE_CHARS = 120;
 const MAX_LOCATION_CHARS = 200;
 const MAX_AUDIT_LOCATIONS = 16;
 const MAX_OPTION_ID_CHARS = 128;
+const MAX_OPTION_KIND_CHARS = 32;
+const MAX_METHOD_CHARS = 128;
+const MAX_REQUEST_ID_CHARS = 128;
+const MAX_KIND_CHARS = 64;
+const MAX_RAW_PATH_CHARS = 2048;
 const MAX_CACHED_TOOL_CALLS = 512;
 const MAX_CACHED_TITLE_CHARS = 512;
+const MAX_SYMLINK_EXPANSIONS = 40;
+const MAX_PATH_COMPONENTS = 4096;
 
 function clipChars(value, maxChars) {
   const chars = Array.from(value);
@@ -23,43 +30,123 @@ function singleLine(value) {
   return value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
 }
 
-function defaultRealpathSync(target) {
-  if (typeof fs.realpathSync.native === "function") return fs.realpathSync.native(target);
-  return fs.realpathSync(target);
+function auditText(value, secrets, maxChars) {
+  return clipChars(redactText(singleLine(value), secrets), maxChars);
 }
 
-function normalizePathText(input) {
-  let text = path.resolve(input).replace(/\\/g, "/");
-  if (text.length > 1 && text.endsWith("/") && !/^[A-Za-z]:\/$/.test(text)) {
-    text = text.replace(/\/+$/, "");
+function auditRequestId(value, secrets) {
+  if (typeof value === "string") return auditText(value, secrets, MAX_REQUEST_ID_CHARS);
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  return null;
+}
+
+function defaultPathImpl(platform) {
+  return platform === "win32" ? path.win32 : path.posix;
+}
+
+function splitPathComponents(text, pathImpl) {
+  const pattern = pathImpl === path.win32 ? /[\\/]+/ : /\/+/;
+  return text.split(pattern).filter((component) => component.length > 0);
+}
+
+function joinResolvedRoot(pathImpl, root, segments) {
+  if (segments.length === 0) return root;
+  return pathImpl.join(root, ...segments);
+}
+
+function normalizeCanonicalText(pathImpl, root, segments) {
+  let joined = joinResolvedRoot(pathImpl, root, segments);
+  if (pathImpl === path.win32) joined = joined.replace(/\\/g, "/");
+  if (joined.length > 1 && joined.endsWith("/") && joined !== "/" && !/^[A-Za-z]:\/$/.test(joined)) {
+    joined = joined.replace(/\/+$/, "");
   }
-  return text;
+  return joined;
 }
 
-// Resolve symlinks on the existing prefix of a path so non-existent targets still compare by their real ancestor.
-function canonicalizePath(input, realpathSync) {
-  const lexical = path.resolve(input);
-  let resolved = lexical;
-  try {
-    resolved = realpathSync(lexical);
-  } catch {
-    let current = lexical;
-    const tail = [];
-    for (;;) {
-      const parent = path.dirname(current);
-      if (parent === current) break;
-      tail.unshift(path.basename(current));
-      current = parent;
-      try {
-        const realAncestor = realpathSync(current);
-        resolved = tail.length > 0 ? path.join(realAncestor, ...tail) : realAncestor;
-        break;
-      } catch {
-        // Keep walking up until an existing ancestor can be resolved.
-      }
+// Resolve an absolute path component by component on the original raw text, following symlinks in order.
+// Lexical path.resolve() is intentionally avoided because it collapses "symlink/.." before symlink expansion.
+// A component that is missing after traversing a symlink target (dangling symlink) or any path that cannot be
+// verified is reported as unresolvable so callers can fail closed.
+function resolveRealPath(input, { pathImpl, lstatSync, readlinkSync, maxSymlinks = MAX_SYMLINK_EXPANSIONS }) {
+  if (typeof input !== "string" || input.length === 0 || input.includes("\0") || input.length > MAX_RAW_PATH_CHARS) {
+    return { ok: false, reason: "invalid_path" };
+  }
+  if (!isAbsolutePath(input)) return { ok: false, reason: "not_absolute" };
+  const rootText = pathImpl.parse(input).root;
+  if (!rootText) return { ok: false, reason: "not_absolute" };
+  let root = rootText;
+  let segments = [];
+  let queue = splitPathComponents(input.slice(rootText.length), pathImpl)
+    .map((component) => ({ component, fromSymlink: false }));
+  let symlinkExpansions = 0;
+  let processed = 0;
+
+  while (queue.length > 0) {
+    processed += 1;
+    if (processed > MAX_PATH_COMPONENTS) return { ok: false, reason: "too_many_components" };
+    const item = queue.shift();
+    const component = item.component;
+    if (component === "" || component === ".") continue;
+    if (component === "..") {
+      if (segments.length > 0) segments.pop();
+      continue;
     }
+    const candidate = joinResolvedRoot(pathImpl, root, [...segments, component]);
+    let stats;
+    try {
+      stats = lstatSync(candidate);
+    } catch (error) {
+      const code = error && typeof error.code === "string" ? error.code : null;
+      if (code === "ENOENT") {
+        if (item.fromSymlink) return { ok: false, reason: "dangling_symlink" };
+        // The missing component has no symlink below it; resolve the remaining non-symlink suffix lexically.
+        // A ".." after a missing component is rejected because it could re-enter an existing path with symlinks.
+        segments.push(component);
+        for (const rest of queue) {
+          if (rest.component === "" || rest.component === ".") continue;
+          if (rest.component === ".." || rest.fromSymlink) return { ok: false, reason: "unresolvable" };
+          segments.push(rest.component);
+        }
+        break;
+      }
+      if (code === "ELOOP") return { ok: false, reason: "symlink_loop" };
+      return { ok: false, reason: "unresolvable" };
+    }
+    if (stats && typeof stats.isSymbolicLink === "function" && stats.isSymbolicLink()) {
+      symlinkExpansions += 1;
+      if (symlinkExpansions > maxSymlinks) return { ok: false, reason: "symlink_loop" };
+      let target;
+      try {
+        target = readlinkSync(candidate);
+      } catch {
+        return { ok: false, reason: "unresolvable" };
+      }
+      if (typeof target !== "string" || target.length === 0 || target.includes("\0")) {
+        return { ok: false, reason: "unresolvable" };
+      }
+      const targetRoot = pathImpl.parse(target).root;
+      const remaining = queue;
+      if (targetRoot) {
+        root = targetRoot;
+        segments = [];
+        queue = [
+          ...splitPathComponents(target.slice(targetRoot.length), pathImpl).map((comp) => ({ component: comp, fromSymlink: true })),
+          ...remaining
+        ];
+      } else {
+        queue = [
+          ...splitPathComponents(target, pathImpl).map((comp) => ({ component: comp, fromSymlink: true })),
+          ...remaining
+        ];
+      }
+      continue;
+    }
+    if (queue.length > 0 && stats && typeof stats.isDirectory === "function" && !stats.isDirectory()) {
+      return { ok: false, reason: "not_a_directory" };
+    }
+    segments.push(component);
   }
-  return normalizePathText(resolved);
+  return { ok: true, path: normalizeCanonicalText(pathImpl, root, segments) };
 }
 
 function compareKey(text, platform) {
@@ -73,10 +160,15 @@ function isPathInsideRoot(candidateKey, prefixKey) {
 
 function extractLocations(list) {
   const paths = [];
+  if (!Array.isArray(list)) return { paths, valid: false };
   let valid = true;
-  if (!Array.isArray(list)) return { paths, valid };
   for (const entry of list) {
-    if (!isPlainObject(entry) || typeof entry.path !== "string" || entry.path.length === 0 || entry.path.length > 2048) {
+    if (
+      !isPlainObject(entry) ||
+      typeof entry.path !== "string" ||
+      entry.path.length === 0 ||
+      entry.path.length > MAX_RAW_PATH_CHARS
+    ) {
       valid = false;
       continue;
     }
@@ -132,9 +224,21 @@ export function cancelledDecision(reason) {
   };
 }
 
+function permissionCacheKey(sessionId, toolCallId) {
+  // JSON tuple encoding is collision-free for arbitrary sessionId / toolCallId strings (including NULs).
+  return JSON.stringify([sessionId, toolCallId]);
+}
+
 export class PermissionPolicy {
-  constructor(permissionConfig, { platform = process.platform, realpathSync = defaultRealpathSync } = {}) {
-    if (typeof realpathSync !== "function") throw new TypeError("realpathSync must be a function");
+  constructor(permissionConfig, {
+    platform = process.platform,
+    pathImpl = defaultPathImpl(platform),
+    lstatSync = fs.lstatSync,
+    readlinkSync = fs.readlinkSync
+  } = {}) {
+    if (typeof lstatSync !== "function" || typeof readlinkSync !== "function") {
+      throw new TypeError("lstatSync and readlinkSync must be functions");
+    }
     const validation = validatePermissionPolicy(permissionConfig, "$.permission");
     if (!validation.ok) {
       throw new AcpError(createError(
@@ -144,21 +248,41 @@ export class PermissionPolicy {
       ));
     }
     this.platform = platform;
-    this.realpathSync = realpathSync;
-    this.rules = validation.value.allow.map((rule, index) => ({
-      id: rule.id ?? `allow[${index}]`,
-      toolKinds: Array.isArray(rule.tool_kinds) ? new Set(rule.tool_kinds) : null,
-      pathPrefixes: Array.isArray(rule.path_prefixes)
-        ? rule.path_prefixes.map((prefix) => canonicalizePath(prefix, realpathSync))
-        : null
-    }));
+    this._pathImpl = pathImpl;
+    this._lstatSync = lstatSync;
+    this._readlinkSync = readlinkSync;
+    this.rules = validation.value.allow.map((rule, index) => {
+      let pathPrefixes = null;
+      let ruleUsable = true;
+      if (Array.isArray(rule.path_prefixes)) {
+        pathPrefixes = [];
+        for (const prefix of rule.path_prefixes) {
+          const resolved = resolveRealPath(prefix, {
+            pathImpl: this._pathImpl,
+            lstatSync: this._lstatSync,
+            readlinkSync: this._readlinkSync
+          });
+          if (!resolved.ok) {
+            ruleUsable = false;
+            break;
+          }
+          pathPrefixes.push(resolved.path);
+        }
+      }
+      return {
+        id: rule.id ?? `allow[${index}]`,
+        toolKinds: Array.isArray(rule.tool_kinds) ? new Set(rule.tool_kinds) : null,
+        pathPrefixes,
+        usable: ruleUsable
+      };
+    });
   }
 
   evaluate({ cachedToolCall = null, requestToolCall = {}, options = [] } = {}) {
     const request = isPlainObject(requestToolCall) ? requestToolCall : {};
     const cached = isPlainObject(cachedToolCall) ? cachedToolCall : null;
     if (!cached) {
-      // A permission request whose toolCallId was never announced through tool_call/tool_call_update is fail-closed.
+      // A permission request whose toolCallId was never announced for the current turn is fail-closed.
       return denyDecision(options, { policy: "default_deny", reason: "cache_miss", matchedRule: null });
     }
 
@@ -167,15 +291,17 @@ export class PermissionPolicy {
       if (typeof source === "string" && source.length > 0 && !kinds.includes(source)) kinds.push(source);
     }
 
+    let locationsValid = cached.locationsValid !== false && request.locationsValid !== false;
+    if (cached.locations !== undefined && cached.locations !== null && !Array.isArray(cached.locations)) locationsValid = false;
+    if (request.locations !== undefined && request.locations !== null && !Array.isArray(request.locations)) locationsValid = false;
     const cachedLocations = Array.isArray(cached.locations) ? cached.locations : [];
     const requestLocations = Array.isArray(request.locations) ? request.locations : [];
-    let locationsValid = cached.locationsValid !== false && request.locationsValid !== false;
     const rawLocations = [];
     for (const entry of [...cachedLocations, ...requestLocations]) {
       const raw = typeof entry === "string"
         ? entry
         : (isPlainObject(entry) && typeof entry.path === "string" ? entry.path : null);
-      if (raw === null || raw.length === 0 || raw.length > 2048) {
+      if (raw === null || raw.length === 0 || raw.length > MAX_RAW_PATH_CHARS) {
         locationsValid = false;
         continue;
       }
@@ -187,10 +313,20 @@ export class PermissionPolicy {
         locationsValid = false;
         continue;
       }
-      canonicalLocations.push(canonicalizePath(raw, this.realpathSync));
+      const resolved = resolveRealPath(raw, {
+        pathImpl: this._pathImpl,
+        lstatSync: this._lstatSync,
+        readlinkSync: this._readlinkSync
+      });
+      if (!resolved.ok) {
+        locationsValid = false;
+        continue;
+      }
+      canonicalLocations.push(resolved.path);
     }
 
     for (const rule of this.rules) {
+      if (!rule.usable) continue;
       let matched = true;
       if (rule.toolKinds) {
         if (kinds.length === 0 || !kinds.every((kind) => rule.toolKinds.has(kind))) matched = false;
@@ -233,16 +369,21 @@ export class PermissionPolicy {
 }
 
 function applyToolCallFields(entry, update) {
-  if (typeof update.kind === "string" && update.kind.length > 0 && update.kind.length <= 64) {
+  if (typeof update.kind === "string" && update.kind.length > 0 && update.kind.length <= MAX_KIND_CHARS) {
     entry.kind = update.kind;
   }
   if (typeof update.title === "string" && update.title.length > 0) {
     entry.title = clipChars(update.title, MAX_CACHED_TITLE_CHARS);
   }
-  if (Array.isArray(update.locations)) {
-    const extracted = extractLocations(update.locations);
-    entry.locations = extracted.paths;
-    entry.locationsValid = extracted.valid;
+  if (Object.prototype.hasOwnProperty.call(update, "locations") && update.locations !== undefined) {
+    if (Array.isArray(update.locations)) {
+      const extracted = extractLocations(update.locations);
+      entry.locations = extracted.paths;
+      entry.locationsValid = extracted.valid;
+    } else {
+      entry.locations = [];
+      entry.locationsValid = false;
+    }
   }
 }
 
@@ -251,17 +392,25 @@ export class PermissionController {
     profile,
     taskId = null,
     platform = process.platform,
+    pathImpl = defaultPathImpl(platform),
+    lstatSync = fs.lstatSync,
+    readlinkSync = fs.readlinkSync,
     secrets = [],
     now = () => new Date().toISOString(),
     resolveTurnId = null,
     auditSink = null,
     reportIssue = null,
     logger = null,
-    realpathSync = defaultRealpathSync,
+    isKnownSession = null,
     beforeRespond = null,
     maxCachedToolCalls = MAX_CACHED_TOOL_CALLS
   } = {}) {
-    this._policy = new PermissionPolicy(isPlainObject(profile) ? profile.permission : undefined, { platform, realpathSync });
+    this._policy = new PermissionPolicy(isPlainObject(profile) ? profile.permission : undefined, {
+      platform,
+      pathImpl,
+      lstatSync,
+      readlinkSync
+    });
     this._taskId = typeof taskId === "string" ? taskId : null;
     this._secrets = Array.isArray(secrets) ? secrets.filter((item) => typeof item === "string" && item.length > 0) : [];
     this._now = typeof now === "function" ? now : () => new Date().toISOString();
@@ -269,6 +418,7 @@ export class PermissionController {
     this._auditSink = typeof auditSink === "function" ? auditSink : null;
     this._reportIssue = typeof reportIssue === "function" ? reportIssue : null;
     this._logger = logger;
+    this._isKnownSession = typeof isKnownSession === "function" ? isKnownSession : null;
     this._beforeRespond = typeof beforeRespond === "function"
       ? beforeRespond
       : () => new Promise((resolve) => setImmediate(resolve));
@@ -290,21 +440,22 @@ export class PermissionController {
     return new Set(this._cancellingSessions);
   }
 
-  observeSessionUpdate(sessionId, update) {
+  observeSessionUpdate(sessionId, update, meta = null) {
+    if (isPlainObject(meta) && meta.replay === true) return;
     if (typeof sessionId !== "string" || sessionId.length === 0 || !isPlainObject(update)) return;
     const updateKind = update.sessionUpdate;
     if (updateKind !== "tool_call" && updateKind !== "tool_call_update") return;
     const toolCallId = update.toolCallId;
     if (typeof toolCallId !== "string" || toolCallId.length === 0 || toolCallId.length > MAX_TOOL_CALL_ID_CHARS) return;
-    const key = `${sessionId}\u0000${toolCallId}`;
+    const key = permissionCacheKey(sessionId, toolCallId);
     let entry = this._toolCalls.get(key) ?? null;
     if (updateKind === "tool_call") {
-      entry = { kind: null, title: null, locations: [], locationsValid: true };
+      entry = { sessionId, kind: null, title: null, locations: [], locationsValid: true };
       applyToolCallFields(entry, update);
     } else if (entry) {
       applyToolCallFields(entry, update);
     } else {
-      entry = { kind: null, title: null, locations: [], locationsValid: true };
+      entry = { sessionId, kind: null, title: null, locations: [], locationsValid: true };
       applyToolCallFields(entry, update);
     }
     this._toolCalls.delete(key);
@@ -315,7 +466,11 @@ export class PermissionController {
   }
 
   beginTurn(sessionId) {
-    if (typeof sessionId === "string" && sessionId.length > 0) this._cancellingSessions.delete(sessionId);
+    if (typeof sessionId !== "string" || sessionId.length === 0) return;
+    this._cancellingSessions.delete(sessionId);
+    for (const [key, entry] of [...this._toolCalls]) {
+      if (entry.sessionId === sessionId) this._toolCalls.delete(key);
+    }
   }
 
   cancelSessionPermissions(sessionId, reason = "session_cancel") {
@@ -339,8 +494,10 @@ export class PermissionController {
     if (method === "session/request_permission") {
       return this.#handlePermissionRequest(params, context);
     }
-    const safeMethod = typeof method === "string" && method.length > 0 ? method.slice(0, 128) : "unknown";
-    this.#report("unsupported_request", safeMethod, { onceKey: `unsupported_request:${safeMethod}` });
+    const safeMethod = typeof method === "string" && method.length > 0 ? method.slice(0, MAX_METHOD_CHARS) : "unknown";
+    this.#report("unsupported_request", auditText(safeMethod, this._secrets, MAX_METHOD_CHARS), {
+      onceKey: `unsupported_request:${safeMethod}`
+    });
     void this.#recordUnsupportedRequest(safeMethod, context?.requestId ?? null);
     return {
       error: {
@@ -362,7 +519,7 @@ export class PermissionController {
 
   #lookupCached(sessionId, toolCallId) {
     if (typeof toolCallId !== "string" || toolCallId.length === 0) return null;
-    const entry = this._toolCalls.get(`${sessionId}\u0000${toolCallId}`);
+    const entry = this._toolCalls.get(permissionCacheKey(sessionId, toolCallId));
     if (!entry) return null;
     return {
       kind: entry.kind,
@@ -422,6 +579,17 @@ export class PermissionController {
     if (!context || typeof context.respondResult !== "function") {
       return { error: { code: -32603, message: "Internal error: missing agent request responder." } };
     }
+    if (this._isKnownSession && !this._isKnownSession(params.sessionId)) {
+      this.#report("unknown_session_permission_request", auditText(params.sessionId, this._secrets, MAX_REQUEST_ID_CHARS), {
+        onceKey: "unknown_session_permission_request"
+      });
+      return {
+        error: {
+          code: -32602,
+          message: "Invalid params: sessionId is not a registered ACP session for this connection."
+        }
+      };
+    }
 
     const toolCall = params.toolCall;
     const toolCallId = typeof toolCall.toolCallId === "string" &&
@@ -430,12 +598,13 @@ export class PermissionController {
       ? toolCall.toolCallId
       : null;
     const cached = this.#lookupCached(params.sessionId, toolCallId);
-    const locationExtract = Array.isArray(toolCall.locations)
+    const hasRequestLocations = Object.prototype.hasOwnProperty.call(toolCall, "locations") && toolCall.locations !== undefined;
+    const locationExtract = hasRequestLocations
       ? extractLocations(toolCall.locations)
       : { paths: [], valid: true };
     const requestSnapshot = {
       toolCallId,
-      kind: typeof toolCall.kind === "string" && toolCall.kind.length > 0 && toolCall.kind.length <= 64 ? toolCall.kind : null,
+      kind: typeof toolCall.kind === "string" && toolCall.kind.length > 0 && toolCall.kind.length <= MAX_KIND_CHARS ? toolCall.kind : null,
       title: typeof toolCall.title === "string" && toolCall.title.length > 0 ? toolCall.title : null,
       locations: locationExtract.paths,
       locationsValid: locationExtract.valid
@@ -522,8 +691,8 @@ export class PermissionController {
       payload: {
         task_id: this._taskId,
         turn_id: turnId,
-        method,
-        request_id: typeof requestId === "string" || typeof requestId === "number" ? requestId : null,
+        method: auditText(method, this._secrets, MAX_METHOD_CHARS),
+        request_id: auditRequestId(requestId, this._secrets),
         recorded_at: this._now()
       }
     };
@@ -550,28 +719,38 @@ function buildPermissionAuditPayload(entry, decision, { taskId, secrets, now }) 
   }
   const titleSource = req.title ?? cached?.title ?? null;
   const kind = req.kind ?? cached?.kind ?? null;
+  const safeOptionId = decision.option
+    ? auditText(decision.option.optionId, secrets, MAX_OPTION_ID_CHARS)
+    : null;
+  let outcome;
+  if (decision.outcome && decision.outcome.outcome === "selected") {
+    const outcomeOptionId = typeof decision.outcome.optionId === "string" ? decision.outcome.optionId : "";
+    outcome = {
+      outcome: "selected",
+      optionId: safeOptionId ?? auditText(outcomeOptionId, secrets, MAX_OPTION_ID_CHARS)
+    };
+  } else {
+    outcome = { outcome: "cancelled" };
+  }
   return {
     task_id: taskId,
     turn_id: entry.turnId,
-    request_id: entry.requestId,
+    request_id: auditRequestId(entry.requestId, secrets),
     tool_call: {
-      tool_call_id: req.toolCallId ? clipChars(redactText(req.toolCallId, secrets), MAX_TOOL_CALL_ID_CHARS) : null,
-      kind: typeof kind === "string" ? clipChars(redactText(kind, secrets), 64) : null,
-      title: typeof titleSource === "string"
-        ? clipChars(redactText(singleLine(titleSource), secrets), MAX_TITLE_CHARS)
-        : null,
-      locations: locations.slice(0, MAX_AUDIT_LOCATIONS).map((location) =>
-        clipChars(redactText(location, secrets), MAX_LOCATION_CHARS))
+      tool_call_id: req.toolCallId ? auditText(req.toolCallId, secrets, MAX_TOOL_CALL_ID_CHARS) : null,
+      kind: typeof kind === "string" ? auditText(kind, secrets, MAX_KIND_CHARS) : null,
+      title: typeof titleSource === "string" ? auditText(titleSource, secrets, MAX_TITLE_CHARS) : null,
+      locations: locations.slice(0, MAX_AUDIT_LOCATIONS).map((location) => auditText(location, secrets, MAX_LOCATION_CHARS))
     },
     policy: decision.policy,
     matched_rule: decision.matched_rule ?? null,
     decision: decision.decision,
     reason: decision.reason,
-    outcome: decision.outcome,
+    outcome,
     option: decision.option
       ? {
-        option_id: clipChars(redactText(decision.option.optionId, secrets), MAX_OPTION_ID_CHARS),
-        kind: decision.option.kind
+        option_id: safeOptionId,
+        kind: auditText(decision.option.kind, secrets, MAX_OPTION_KIND_CHARS)
       }
       : null,
     delivered: entry.delivered === true,
