@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "mcpServers": {
+    "bunny-acp-conductor": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "./server.mjs"
+      ],
+      "description": "Local ACP client tools for Bunny",
+      "timeout": 120000
+    }
+  }
+}
