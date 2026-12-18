@@ -171,6 +171,8 @@ test("owner lock rejects a live second instance and takes over stale or PID-reus
   fs.writeFileSync(lockPath, JSON.stringify({
     pid: 2147483647,
     pid_started_at: "2020-01-01T00:00:00.000Z",
+    token: "stale-dead",
+    created_at: "2020-01-01T00:00:00.000Z",
     started_at: "2020-01-01T00:00:00.000Z",
     instance_id: "stale-dead"
   }));
@@ -184,6 +186,8 @@ test("owner lock rejects a live second instance and takes over stale or PID-reus
   fs.writeFileSync(lockPath, JSON.stringify({
     pid: 424242,
     pid_started_at: "2020-01-01T00:00:00.000Z",
+    token: "reused-pid",
+    created_at: "2020-01-01T00:00:00.000Z",
     started_at: "2020-01-01T00:00:00.000Z",
     instance_id: "reused-pid"
   }));
@@ -200,6 +204,8 @@ test("owner lock rejects a live second instance and takes over stale or PID-reus
   fs.writeFileSync(lockPath, JSON.stringify({
     pid: 424242,
     pid_started_at: "2026-12-19T03:00:00.000Z",
+    token: "live-owner",
+    created_at: "2026-12-19T03:00:00.000Z",
     started_at: "2026-12-19T03:00:00.000Z",
     instance_id: "live-owner"
   }));

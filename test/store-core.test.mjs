@@ -430,19 +430,21 @@ test("task and turn transitions enforce the state machine and synchronize prompt
   assert.equal(failedDispatched.task.prompt_delivered, true);
   assert.equal(failedDispatched.task.last_error.code, "agent_error");
 
-  // interrupted from dispatching
+  // interrupted is reserved for restart recovery; runtime transitionTurn rejects it
   const h = await store.createTask(makeInput({ bunny_task_id: "task-h", idempotency_key: "idem-h" }));
   await store.transitionTask({ task_id: h.task.task_id, to: "starting" });
   await store.bindSession({ task_id: h.task.task_id, external_session_id: "sess-h" });
   await store.transitionTurn({ turn_id: h.turn.turn_id, to: "dispatching" });
-  const interrupted = await store.transitionTurn({
-    turn_id: h.turn.turn_id,
-    to: "interrupted",
-    patch: { reason: "conductor_restarted_during_dispatch" }
-  });
-  assert.equal(interrupted.turn.prompt_delivered, "unknown");
-  assert.equal(interrupted.task.status, "interrupted");
-  assert.equal(interrupted.task.prompt_delivered, "unknown");
+  await expectCode(
+    store.transitionTurn({
+      turn_id: h.turn.turn_id,
+      to: "interrupted",
+      patch: { reason: "conductor_restarted_during_dispatch" }
+    }),
+    STORE_ERROR_CODES.INVALID_STATE_TRANSITION
+  );
+  assert.equal(store.getTurn(h.turn.turn_id).phase, "dispatching");
+  assert.equal(store.getTask(h.task.task_id).status, "starting");
 });
 
 test("createTask is idempotent for identical requests and serializes concurrent duplicates", async (t) => {
@@ -462,10 +464,15 @@ test("createTask is idempotent for identical requests and serializes concurrent 
   assert.equal(Object.keys(persisted.createIdempotency).length, 1);
 
   const conflict = await expectCode(
-    store.createTask(makeInput({ request_fingerprint: sha("different-request") })),
+    store.createTask(makeInput({ prompt_sha256: sha("different-request") })),
     ERROR_CODES.IDEMPOTENCY_CONFLICT
   );
   assert.equal(conflict.details.existing_task_id, first.task.task_id);
+  const mismatch = await expectCode(
+    store.createTask(makeInput({ request_fingerprint: sha("unrelated-request-fingerprint") })),
+    ERROR_CODES.IDEMPOTENCY_CONFLICT
+  );
+  assert.equal(mismatch.details.reason, "request_fingerprint_mismatch");
 
   const concurrentDir = tempDir(t);
   const concurrent = await openStore({ dataDir: concurrentDir, now: makeClock() });
@@ -775,20 +782,16 @@ test("followUp enforces idempotency, single in-flight turn per session, and foll
     ERROR_CODES.TASK_NOT_FOLLOWABLE
   );
 
-  const interruptedTask = await store.createTask(makeInput({
-    bunny_task_id: "task-interrupted-follow",
-    idempotency_key: "idem-interrupted-follow"
+  const unknownTask = await store.createTask(makeInput({
+    bunny_task_id: "task-unknown-follow",
+    idempotency_key: "idem-unknown-follow"
   }));
-  await store.transitionTask({ task_id: interruptedTask.task.task_id, to: "starting" });
-  await store.bindSession({ task_id: interruptedTask.task.task_id, external_session_id: "sess-interrupted-follow" });
-  await store.transitionTurn({ turn_id: interruptedTask.turn.turn_id, to: "dispatching" });
-  await store.transitionTurn({
-    turn_id: interruptedTask.turn.turn_id,
-    to: "interrupted",
-    patch: { reason: "conductor_restarted_during_dispatch" }
-  });
+  await store.transitionTask({ task_id: unknownTask.task.task_id, to: "starting" });
+  await store.bindSession({ task_id: unknownTask.task.task_id, external_session_id: "sess-unknown-follow" });
+  await store.transitionTurn({ turn_id: unknownTask.turn.turn_id, to: "dispatching" });
+  await store.transitionTurn({ turn_id: unknownTask.turn.turn_id, to: "unknown", patch: { reason: "dispatch_write_failed" } });
   await expectCode(
-    store.followUp(followInput(interruptedTask.task.task_id, { idempotency_key: "after-interrupted" })),
+    store.followUp(followInput(unknownTask.task.task_id, { idempotency_key: "after-unknown" })),
     ERROR_CODES.TASK_NOT_FOLLOWABLE
   );
 

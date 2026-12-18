@@ -61,9 +61,9 @@ export const TASK_TRANSITIONS = Object.freeze({
 });
 
 export const TURN_TRANSITIONS = Object.freeze({
-  prepared: Object.freeze(["dispatching", "failed", "cancelled", "unknown"]),
-  dispatching: Object.freeze(["dispatched", "unknown", "interrupted"]),
-  dispatched: Object.freeze(["completed", "cancelled", "failed", "unknown", "interrupted"]),
+  prepared: Object.freeze(["dispatching", "failed", "cancelled"]),
+  dispatching: Object.freeze(["dispatched", "unknown"]),
+  dispatched: Object.freeze(["completed", "cancelled", "failed", "unknown"]),
   completed: Object.freeze([]),
   cancelled: Object.freeze([]),
   failed: Object.freeze([]),
@@ -540,3 +540,136 @@ export function validateRetentionPolicyPatch(patch) {
   return normalized;
 }
 
+
+function hasValidErrorShape(value) {
+  return (
+    isPlainObject(value) &&
+    typeof value.code === "string" && value.code.trim() !== "" &&
+    typeof value.message === "string" && value.message.trim() !== ""
+  );
+}
+
+export function evaluateTurnResult(turn, result) {
+  const conflict = (reason) => ({ ok: false, reason });
+  const ok = (status, promptDelivered, forcedCancel, stopReason) => ({
+    ok: true,
+    normalized: {
+      status,
+      prompt_delivered: promptDelivered,
+      forced_cancel: forcedCancel,
+      stop_reason: stopReason
+    }
+  });
+  if (!isPlainObject(result) || !TASK_TERMINAL_STATUSES.has(result.status)) {
+    return conflict("invalid_result_status");
+  }
+  if (result.task_id !== undefined && typeof result.task_id !== "string") return conflict("invalid_result_task_id");
+  if (result.turn_id !== undefined && typeof result.turn_id !== "string") return conflict("invalid_result_turn_id");
+  if (result.prompt_delivered !== undefined && ![false, true, "unknown"].includes(result.prompt_delivered)) {
+    return conflict("invalid_result_prompt_delivered");
+  }
+  if (result.forced_cancel !== undefined && result.forced_cancel !== null && typeof result.forced_cancel !== "boolean") {
+    return conflict("invalid_result_forced_cancel");
+  }
+  if (result.stop_reason !== undefined && result.stop_reason !== null && typeof result.stop_reason !== "string") {
+    return conflict("invalid_result_stop_reason");
+  }
+  const hasError = result.error !== undefined && result.error !== null;
+  if (hasError && !hasValidErrorShape(result.error)) return conflict("invalid_result_error");
+
+  const status = result.status;
+  const phase = turn.phase;
+  if (TURN_TERMINAL_PHASES.has(phase)) {
+    if (phase !== status) return conflict("turn_terminal_status_mismatch");
+    if (result.prompt_delivered !== undefined && result.prompt_delivered !== turn.prompt_delivered) {
+      return conflict("result_prompt_delivered_mismatch");
+    }
+    if (result.forced_cancel !== undefined && (result.forced_cancel ?? null) !== (turn.forced_cancel ?? null)) {
+      return conflict("result_forced_cancel_mismatch");
+    }
+    if (result.stop_reason !== undefined && (result.stop_reason ?? null) !== (turn.stop_reason ?? null)) {
+      return conflict("result_stop_reason_mismatch");
+    }
+    return ok(status, turn.prompt_delivered, turn.forced_cancel ?? null, turn.stop_reason ?? null);
+  }
+
+  if (phase === "prepared") {
+    if (status === "failed") {
+      if (!hasError) return conflict("failed_result_requires_error");
+      if (result.prompt_delivered !== undefined && result.prompt_delivered !== false) {
+        return conflict("prepared_turn_cannot_report_prompt_delivered");
+      }
+      if (result.forced_cancel !== undefined && result.forced_cancel !== null) return conflict("result_forced_cancel_mismatch");
+      if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
+      return ok("failed", false, null, null);
+    }
+    if (status === "cancelled") {
+      if (result.forced_cancel !== true) return conflict("pre_dispatch_cancel_result_requires_forced_cancel");
+      if (result.prompt_delivered !== undefined && result.prompt_delivered !== false) {
+        return conflict("prepared_turn_cannot_report_prompt_delivered");
+      }
+      if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
+      return ok("cancelled", false, true, null);
+    }
+    return conflict("result_status_incompatible_with_prepared_turn");
+  }
+
+  if (phase === "dispatching") {
+    if (status !== "unknown" && status !== "interrupted") {
+      return conflict("result_status_incompatible_with_dispatching_turn");
+    }
+    if (result.prompt_delivered !== undefined && result.prompt_delivered !== "unknown") {
+      return conflict("dispatching_turn_requires_unknown_prompt_delivery");
+    }
+    if (result.forced_cancel !== undefined && result.forced_cancel !== null) return conflict("result_forced_cancel_mismatch");
+    if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
+    return ok(status, "unknown", null, null);
+  }
+
+  if (phase === "dispatched") {
+    if (status === "completed") {
+      if (!VALID_STOP_REASONS.includes(result.stop_reason)) return conflict("completed_result_requires_valid_stop_reason");
+      if (result.prompt_delivered !== undefined && result.prompt_delivered !== true) {
+        return conflict("dispatched_turn_completed_requires_prompt_delivered_true");
+      }
+      if (result.forced_cancel !== undefined && result.forced_cancel !== null) return conflict("result_forced_cancel_mismatch");
+      if (hasError) return conflict("completed_result_must_not_have_error");
+      return ok("completed", true, null, result.stop_reason);
+    }
+    if (status === "cancelled") {
+      if (typeof result.forced_cancel !== "boolean") return conflict("cancelled_result_requires_forced_cancel");
+      if (result.forced_cancel === false) {
+        if (result.prompt_delivered !== undefined && result.prompt_delivered !== true) {
+          return conflict("confirmed_cancel_requires_prompt_delivered_true");
+        }
+        if (result.stop_reason !== "cancelled") return conflict("confirmed_cancel_requires_cancelled_stop_reason");
+        return ok("cancelled", true, false, "cancelled");
+      }
+      if (result.prompt_delivered !== undefined && result.prompt_delivered !== "unknown") {
+        return conflict("forced_cancel_requires_unknown_prompt_delivery");
+      }
+      if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
+      return ok("cancelled", "unknown", true, null);
+    }
+    if (status === "failed") {
+      if (!hasError) return conflict("failed_result_requires_error");
+      if (result.prompt_delivered !== undefined && result.prompt_delivered !== true) {
+        return conflict("dispatched_failure_requires_prompt_delivered_true");
+      }
+      if (result.forced_cancel !== undefined && result.forced_cancel !== null) return conflict("result_forced_cancel_mismatch");
+      if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
+      return ok("failed", true, null, null);
+    }
+    if (status === "unknown" || status === "interrupted") {
+      if (result.prompt_delivered !== undefined && result.prompt_delivered !== "unknown") {
+        return conflict("dispatched_uncertain_result_requires_unknown_prompt_delivery");
+      }
+      if (result.forced_cancel !== undefined && result.forced_cancel !== null) return conflict("result_forced_cancel_mismatch");
+      if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
+      return ok(status, "unknown", null, null);
+    }
+    return conflict("result_status_incompatible_with_dispatched_turn");
+  }
+
+  return conflict("turn_phase_not_recoverable");
+}

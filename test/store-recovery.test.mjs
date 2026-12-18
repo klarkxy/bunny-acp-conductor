@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { STORE_ERROR_CODES, openStore } from "../src/store.mjs";
+import { STORE_ERROR_CODES, computeRequestFingerprint, openStore } from "../src/store.mjs";
 import { ERROR_CODES } from "../src/errors.mjs";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -32,7 +32,11 @@ function makeInput(bunnyTaskId, idempotencyKey) {
     agent_profile_id: "example-agent",
     cwd: "/workspace/project",
     idempotency_key: idempotencyKey,
-    request_fingerprint: promptSha("b"),
+    request_fingerprint: computeRequestFingerprint({
+      agent_profile_id: "example-agent",
+      cwd: "/workspace/project",
+      prompt_sha256: promptSha("a")
+    }),
     prompt_sha256: promptSha("a"),
     prompt_bytes: 42,
     prompt_summary: "prompt summary"
@@ -175,14 +179,14 @@ test("a real child process restart takes over a stale owner lock and recovers pe
   const dir = tempDir(t, "bac-store-child-");
   const storeUrl = pathToFileURL(path.join(ROOT, "src", "store.mjs")).href;
   const childScript = `
-import { openStore } from ${JSON.stringify(storeUrl)};
+import { computeRequestFingerprint, openStore } from ${JSON.stringify(storeUrl)};
 const store = await openStore({ now: () => "2026-12-19T05:00:00.000Z" });
 const base = {
   bunny_item_id: "item-child",
   agent_profile_id: "example-agent",
   cwd: "/workspace/project",
-  request_fingerprint: "b".repeat(64),
   prompt_sha256: "a".repeat(64),
+  request_fingerprint: computeRequestFingerprint({ agent_profile_id: "example-agent", cwd: "/workspace/project", prompt_sha256: "a".repeat(64) }),
   prompt_bytes: 7,
   prompt_summary: "child prompt"
 };
@@ -321,7 +325,7 @@ test("terminal result files take precedence over crash recovery and are immutabl
       diagnostics: { phase: "turn_running", retry_safe: false }
     }
   });
-  assert.equal(failedResult.prompt_delivered, undefined);
+  assert.equal(failedResult.prompt_delivered, true);
 
   await store.close();
   const reopened = await openStore({ dataDir: dir, now: makeClock(), recoverOnOpen: false });

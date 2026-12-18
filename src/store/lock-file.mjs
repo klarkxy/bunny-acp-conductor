@@ -1,0 +1,297 @@
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { STORE_ERROR_CODES, StoreError } from "./errors.mjs";
+import { createDefaultProcessProbe } from "./process-info.mjs";
+
+const START_TIME_TOLERANCE_MS = 5000;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function parseLockPayload(raw) {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isValidLockPayload(owner) {
+  return Boolean(
+    owner &&
+    Number.isInteger(owner.pid) && owner.pid > 0 &&
+    typeof owner.pid_started_at === "string" && Number.isFinite(Date.parse(owner.pid_started_at)) &&
+    typeof owner.token === "string" && owner.token.length > 0 &&
+    typeof owner.created_at === "string" && Number.isFinite(Date.parse(owner.created_at))
+  );
+}
+
+export function ownStartTimeFrom(probe) {
+  if (probe && typeof probe.ownStartTime === "function") return probe.ownStartTime();
+  return new Date(Date.now() - process.uptime() * 1000).toISOString();
+}
+
+export function isLockOwnerAlive(owner, probe, { toleranceMs = START_TIME_TOLERANCE_MS, maxAgeMs = null, nowMs = Date.now() } = {}) {
+  if (!owner || typeof owner !== "object") return false;
+  if (!Number.isInteger(owner.pid) || owner.pid <= 0) return false;
+  if (!probe.isAlive(owner.pid)) return false;
+  let actual = null;
+  if (typeof probe.getStartTime === "function") actual = probe.getStartTime(owner.pid);
+  if (typeof actual === "string") {
+    const recordedMs = Date.parse(owner.pid_started_at);
+    const actualMs = Date.parse(actual);
+    if (Number.isFinite(recordedMs) && Number.isFinite(actualMs) && Math.abs(actualMs - recordedMs) > toleranceMs) {
+      return false;
+    }
+    return true;
+  }
+  if (Number.isInteger(maxAgeMs) && typeof owner.created_at === "string") {
+    const createdMs = Date.parse(owner.created_at);
+    if (Number.isFinite(createdMs) && nowMs - createdMs > maxAgeMs) return false;
+  }
+  return true;
+}
+
+async function tryCreateLockFile(lockPath, payload) {
+  const directory = path.dirname(lockPath);
+  const base = path.basename(lockPath);
+  await fsp.mkdir(directory, { recursive: true });
+  const temp = path.join(directory, `.${base}.${process.pid}.${randomUUID()}.tmp`);
+  let handle = null;
+  try {
+    handle = await fsp.open(temp, "wx");
+    await handle.writeFile(`${JSON.stringify(payload)}\n`, "utf8");
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    try {
+      await fsp.link(temp, lockPath);
+      return true;
+    } catch (error) {
+      if (error && error.code === "EEXIST") return false;
+      throw new StoreError(
+        STORE_ERROR_CODES.IO,
+        `Failed to create lock ${base}: ${error.message}`,
+        { retryable: false, details: { lock_file: base, cause: error.code ?? null } }
+      );
+    }
+  } catch (error) {
+    if (handle) {
+      try {
+        await handle.close();
+      } catch {
+        // ignore close failure
+      }
+    }
+    if (error instanceof StoreError) throw error;
+    throw new StoreError(
+      STORE_ERROR_CODES.IO,
+      `Failed to create lock ${base}: ${error.message}`,
+      { retryable: false, details: { lock_file: base, cause: error.code ?? null } }
+    );
+  } finally {
+    try {
+      await fsp.unlink(temp);
+    } catch {
+      // temp file cleanup is best effort
+    }
+  }
+}
+
+async function reclaimStaleGuard(guardPath, observedRaw) {
+  const reclaimedPath = `${guardPath}.stale.${process.pid}.${randomUUID()}`;
+  try {
+    await fsp.rename(guardPath, reclaimedPath);
+  } catch (error) {
+    return Boolean(error && error.code === "ENOENT");
+  }
+  let movedRaw = null;
+  try {
+    movedRaw = await fsp.readFile(reclaimedPath, "utf8");
+  } catch {
+    movedRaw = null;
+  }
+  if (movedRaw === observedRaw) {
+    try {
+      await fsp.unlink(reclaimedPath);
+    } catch {
+      // best effort
+    }
+    return true;
+  }
+  try {
+    await fsp.link(reclaimedPath, guardPath);
+  } catch {
+    // another live guard exists; discard our stale copy
+  }
+  try {
+    await fsp.unlink(reclaimedPath);
+  } catch {
+    // best effort
+  }
+  return false;
+}
+
+async function acquireReclaimGuard(guardPath, { probe, now, deadline, pollMs }) {
+  const guardPayload = {
+    pid: process.pid,
+    pid_started_at: ownStartTimeFrom(probe),
+    token: randomUUID(),
+    created_at: now()
+  };
+  for (;;) {
+    if (await tryCreateLockFile(guardPath, guardPayload)) {
+      let released = false;
+      return {
+        token: guardPayload.token,
+        async release() {
+          if (released) return;
+          released = true;
+          try {
+            const raw = await fsp.readFile(guardPath, "utf8");
+            const owner = parseLockPayload(raw);
+            if (owner && owner.token === guardPayload.token) await fsp.unlink(guardPath);
+          } catch {
+            // Never remove a guard whose token cannot be verified.
+          }
+        }
+      };
+    }
+    let raw;
+    try {
+      raw = await fsp.readFile(guardPath, "utf8");
+    } catch (error) {
+      if (error && error.code === "ENOENT") continue;
+      throw new StoreError(STORE_ERROR_CODES.IO, `Failed to read reclaim guard: ${error.message}`, {
+        retryable: false,
+        details: { cause: error.code ?? null }
+      });
+    }
+    const owner = parseLockPayload(raw);
+    const valid = owner !== null && isValidLockPayload(owner);
+    const alive = valid && isLockOwnerAlive(owner, probe, { maxAgeMs: 10000 });
+    if (!alive) {
+      await reclaimStaleGuard(guardPath, raw);
+      continue;
+    }
+    if (Date.now() >= deadline) return null;
+    await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+  }
+}
+
+export async function acquireLockFile(lockPath, {
+  payload,
+  validate = isValidLockPayload,
+  isAliveOwner,
+  probe = createDefaultProcessProbe(),
+  now = () => new Date().toISOString(),
+  timeoutMs = 10000,
+  pollMs = 15,
+  liveOwnerBehavior = "wait",
+  buildLiveError = null,
+  buildTimeoutError = null
+} = {}) {
+  if (!payload || typeof payload.token !== "string" || payload.token.length === 0) {
+    throw new TypeError("lock payload requires a non-empty token");
+  }
+  await fsp.mkdir(path.dirname(lockPath), { recursive: true });
+  const base = path.basename(lockPath);
+  const deadline = Date.now() + timeoutMs;
+  const timeoutError = () => (
+    typeof buildTimeoutError === "function"
+      ? buildTimeoutError()
+      : new StoreError(
+        STORE_ERROR_CODES.LOCK_TIMEOUT,
+        `Timed out waiting for lock ${base}.`,
+        { retryable: true, details: { lock_file: base, timeout_ms: timeoutMs } }
+      )
+  );
+  const checkAlive = typeof isAliveOwner === "function"
+    ? isAliveOwner
+    : (owner) => isLockOwnerAlive(owner, probe);
+
+  for (;;) {
+    if (await tryCreateLockFile(lockPath, payload)) {
+      let released = false;
+      return {
+        owner: structuredClone(payload),
+        async release() {
+          if (released) return;
+          released = true;
+          try {
+            const raw = await fsp.readFile(lockPath, "utf8");
+            const owner = parseLockPayload(raw);
+            if (owner && owner.token === payload.token) await fsp.unlink(lockPath);
+          } catch {
+            // Never remove a lock whose token cannot be verified.
+          }
+        }
+      };
+    }
+
+    let raw;
+    try {
+      raw = await fsp.readFile(lockPath, "utf8");
+    } catch (error) {
+      if (error && error.code === "ENOENT") continue;
+      throw new StoreError(STORE_ERROR_CODES.IO, `Failed to read lock ${base}: ${error.message}`, {
+        retryable: false,
+        details: { lock_file: base, cause: error.code ?? null }
+      });
+    }
+    const owner = parseLockPayload(raw);
+    const valid = owner !== null && validate(owner);
+    const alive = valid && checkAlive(owner, probe);
+    if (alive) {
+      if (liveOwnerBehavior === "throw" && typeof buildLiveError === "function") {
+        throw buildLiveError(owner);
+      }
+      if (Date.now() >= deadline) throw timeoutError();
+      await sleep(pollMs);
+      continue;
+    }
+
+    if (Date.now() >= deadline) throw timeoutError();
+    const guard = await acquireReclaimGuard(`${lockPath}.reclaim`, {
+      probe,
+      now,
+      deadline: Math.min(deadline, Date.now() + Math.max(pollMs * 4, 1000)),
+      pollMs
+    });
+    if (!guard) {
+      if (Date.now() >= deadline) throw timeoutError();
+      await sleep(pollMs);
+      continue;
+    }
+    try {
+      let currentRaw;
+      try {
+        currentRaw = await fsp.readFile(lockPath, "utf8");
+      } catch (error) {
+        if (error && error.code === "ENOENT") continue;
+        throw new StoreError(STORE_ERROR_CODES.IO, `Failed to re-read lock ${base}: ${error.message}`, {
+          retryable: false,
+          details: { lock_file: base, cause: error.code ?? null }
+        });
+      }
+      const currentOwner = parseLockPayload(currentRaw);
+      const currentValid = currentOwner !== null && validate(currentOwner);
+      const currentAlive = currentValid && checkAlive(currentOwner, probe);
+      if (!currentAlive) {
+        try {
+          await fsp.unlink(lockPath);
+        } catch (error) {
+          if (!error || error.code !== "ENOENT") {
+            // Retry on the next iteration until the deadline.
+          }
+        }
+      }
+    } finally {
+      await guard.release();
+    }
+  }
+}

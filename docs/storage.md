@@ -11,14 +11,18 @@
   store/
     state.json                  # schemaVersion、tasks、bindings、turns、createIdempotency、retention
     .state.lock                 # 状态事务文件锁（短暂持有）
+    .state.lock.reclaim         # 陈旧状态锁回收互斥锁（短暂持有）
     events/<task_id>.jsonl      # 归一化事件，每行含 seq
     turns/<turn_id>.request.json # 派发前固化的请求记录（由后续 Issue 写入）
     results/<turn_id>.json      # 终态固化结果，写入后不可变
   logs/conductor.log            # 结构化日志
-  .owner.lock                   # 单活实例锁：pid、进程启动时间、实例启动时间、instance_id
+  .owner.lock                   # 单活实例锁：pid、pid_started_at、token、created_at、started_at、instance_id
+  .owner.lock.reclaim           # 陈旧 owner 锁回收互斥锁（短暂持有）
 ```
 
-数据目录默认 `~/.bunny-acp-conductor/`，可用环境变量 `BUNNY_ACP_DATA_DIR` 或 `openStore({ dataDir })` 覆盖。`assertSafeDataDir()` 拒绝把数据目录指向 MiniMax Code 内部状态目录（`MINIMAX_DATA_DIR` 或 `~/.minimax` 及其子目录），所有写入都限定在配置的数据目录内。
+锁文件均通过“写完整临时文件并 fsync → 原子硬链接到锁路径”创建，锁路径上出现的文件始终是完整载荷；临时文件在创建成功或失败后清理。
+
+数据目录默认 `~/.bunny-acp-conductor/`，可用环境变量 `BUNNY_ACP_DATA_DIR` 或 `openStore({ dataDir })` 覆盖。`assertSafeDataDir()` 同时比较词法路径与解析真实路径后的位置：对候选路径和受保护根（`MINIMAX_DATA_DIR` 与 `~/.minimax`）各自向上查找最近已存在祖先并调用 `fs.realpathSync.native` 拼接剩余路径段；Windows 与 macOS 按大小写不敏感比较。指向受保护目录的符号链接、目录联接及其不存在的子路径都会被拒绝，`openStore()` 在创建目录后还会对真实路径再校验一次；指向合法插件自有目录的符号链接/联接可正常使用。
 
 ## 数据模型（state.json v1）
 
@@ -36,21 +40,21 @@
 
 任务状态：`created`、`starting`、`running`、`cancelling`、`completed`、`cancelled`、`failed`、`interrupted`、`unknown`。Turn 阶段：`prepared`、`dispatching`、`dispatched` 与五个终态。
 
-- `transitionTask({ task_id, to, patch })` 校验任务级转换；`patch` 支持 `last_error` 与 `cancel_requested_at`。进入终态时要求当前 Turn 已处于同名终态；无 Turn 的残留任务只允许直接转 `failed`。终态经 `transitionTask` 回到 `starting` 会被拒绝，续派必须走 `followUp()`，由同一次原子提交创建新 Turn 并把任务置为 `starting`。
+- `transitionTask({ task_id, to, patch })` 校验任务级转换；`patch` 支持 `last_error` 与 `cancel_requested_at`。`created → starting` 要求当前 turn 为 `prepared`；`starting → running` 要求当前 turn 已为 `dispatched`；进入终态时要求当前 Turn 已处于同名终态；无 Turn 的残留任务只允许直接转 `failed`。终态经 `transitionTask` 回到 `starting` 会被拒绝，续派必须走 `followUp()`，由同一次原子提交创建新 Turn 并把任务置为 `starting`。
 - `transitionTurn({ task_id?, turn_id, to, patch })` 校验 Turn 阶段转换与任务状态组合，并同步任务状态与 `prompt_delivered` 投影：
-  - `prepared → dispatching`：要求任务为 `starting` 或 `cancelling`，写 `dispatching_at`，`prompt_delivered` 置 `"unknown"`。
-  - `dispatching → dispatched`：要求任务为 `starting` 或 `cancelling`，写 `dispatched_at`；任务为 `starting` 时转 `running`，`cancelling` 时保持 `cancelling`。
-  - `dispatched → completed`：要求合法 `stop_reason`（`end_turn`、`max_tokens`、`max_turn_requests`、`refusal`），`prompt_delivered=true`。
+  - `prepared → dispatching`：仅允许任务为 `starting`，写 `dispatching_at`，`prompt_delivered` 置 `"unknown"`。任务处于 `cancelling` 且 turn 仍为 `prepared` 时拒绝派发（`pre_dispatch_cancelled_task_cannot_dispatch`），预派发取消只能收敛为 `cancelled`。
+  - `dispatching → dispatched`：要求任务为 `starting` 或 `cancelling`（后者只可能是 turn 已进入 `dispatching` 后接受取消），写 `dispatched_at`；任务为 `starting` 时转 `running`，`cancelling` 时保持 `cancelling`。
+  - `dispatched → completed`：要求任务为 `running` 或 `cancelling` 且合法 `stop_reason`（`end_turn`、`max_tokens`、`max_turn_requests`、`refusal`），`prompt_delivered=true`。
   - `prepared → cancelled`：仅任务处于 `cancelling`，要求 `forced_cancel=true`、`prompt_delivered=false`、`stop_reason=null`。
-  - `dispatched → cancelled`：`forced_cancel=false` 要求 `prompt_delivered=true` 且 `stop_reason="cancelled"`；`forced_cancel=true` 要求 `prompt_delivered="unknown"` 且 `stop_reason=null`。
-  - `prepared → failed`：任务为 `created` 或 `starting`，`prompt_delivered=false`，必须提供结构化 `error`。`dispatched → failed`：`prompt_delivered=true`，必须提供 `error`。
-  - `prepared/dispatching/dispatched → unknown`：已进入过 `dispatching` 的 turn 记 `"unknown"`，停留在 `prepared` 的 turn 记 `false`。
-  - `dispatching/dispatched → interrupted`：`prompt_delivered="unknown"`，`retry_safe=false`。
+  - `dispatched → cancelled`：`forced_cancel=false` 允许任务为 `running` 或 `cancelling`，要求 `prompt_delivered=true` 且 `stop_reason="cancelled"`；`forced_cancel=true` 仅允许任务处于 `cancelling`，要求 `prompt_delivered="unknown"` 且 `stop_reason=null`。
+  - `prepared → failed`：任务为 `created` 或 `starting`，`prompt_delivered=false`，必须提供结构化 `error`。`dispatched → failed`：任务为 `running` 或 `cancelling`，`prompt_delivered=true`，必须提供 `error`。
+  - `dispatching/dispatched → unknown`：`prompt_delivered="unknown"`。`prepared` 不提供运行期 `unknown` 转换；派发前失败收敛为 `failed`，预派发取消收敛为 `cancelled`。
+  - `interrupted` 仅由启动恢复产生；运行期 `transitionTurn` 拒绝该转换。
 - 非法转换抛出 `StoreError`（`code="invalid_state_transition"`，`details` 含 `from`、`to`、`task_id`、`turn_id`、`reason`），状态文件保持不变；传入 `logger` 时记录 `invalid_state_transition` 警告。终态 Turn 不可再次转换。
 
 ## 主要接口
 
-`openStore(options)` 打开数据目录并返回 `ConductorStore`；`options` 支持 `dataDir`、`env`、`homedir`、`now`、`logger`、`processProbe`、`ownerLock`（默认 `true`）、`recoverOnOpen`（默认 `true`）、`migrations`、`retention`、`lockTimeoutMs`、`lockPollMs`。`store.close()` 释放单活实例锁。
+`openStore(options)` 打开数据目录并返回 `ConductorStore`；`options` 支持 `dataDir`、`env`、`homedir`、`now`、`logger`、`processProbe`、`ownerLock`（默认 `true`）、`recoverOnOpen`（默认 `true`）、`migrations`、`retention`、`lockTimeoutMs`、`lockPollMs`。`store.close()` 等待已排队事务完成并释放单活实例锁。
 
 读写接口：
 
@@ -67,7 +71,7 @@
 
 ## 幂等与并发约束
 
-- **createTask**：按 `(bunny_item_id, bunny_task_id, idempotency_key)` 查 `CreateIdempotencyIndex`。新键在单次事务中原子写入 task、首个 turn（`prepared`，`seq=1`）和索引行。同键不同 `request_fingerprint` 返回 `idempotency_conflict`。同键同指纹时调用 `classifyCreateRetry()`：
+- **createTask**：`request_fingerprint` 必须等于 `computeRequestFingerprint({ agent_profile_id, cwd, prompt_sha256 })`（对 `[agent_profile_id, cwd, prompt_sha256]` 的 SHA-256）；入参与派生值不一致时返回 `idempotency_conflict`（`details.reason="request_fingerprint_mismatch"`），不会创建或复用任务。随后按 `(bunny_item_id, bunny_task_id, idempotency_key)` 查 `CreateIdempotencyIndex`：新键在单次事务中原子写入 task、首个 turn（`prepared`，`seq=1`）和索引行；同键不同指纹返回 `idempotency_conflict`。同键同指纹时调用 `classifyCreateRetry()`：
   - `reuse`：任务处于非终态、已有 ExternalBinding，或任意 turn 曾进入 `dispatching`/`dispatched` → 返回既有 task 与当前 turn（`reused:true`）。
   - `safe_retry`：任务终态为 `failed` 或 `cancelled`、`prompt_delivered=false`、无绑定、所有 turn 从未进入派发 → 同一事务创建新 task 与首 turn，索引改指向新 task，旧 task 保留原终态并写 `superseded_by_task_id=新 task_id`（`reused:false, reattempt:true, previous_task_id`）。
   - `not_allowed`：返回 `create_retry_not_allowed`，`details` 含 `existing_task_id`、`status`、`prompt_delivered`、`has_binding`，不做任何修改。
@@ -78,9 +82,11 @@
 
 ## 锁与写入协议
 
-- **单活实例锁**：`open()` 以 `wx` 独占创建 `.owner.lock`，记录 `pid`、`pid_started_at`、`started_at`、`instance_id`。锁被存活实例持有时抛出 `conductor_instance_locked`（`retryable:true`，`details.owner` 含 `pid`、`started_at`、`pid_started_at`）。判定存活时校验 PID 与进程启动时间（容差 5 秒），PID 被复用而启动时间不符时视为陈旧锁接管。`close()` 仅在 `instance_id` 匹配时删除锁文件。
-- **状态文件锁**：`.state.lock` 以 `wx` 创建，事务结束按 token 校验后释放；持有者进程退出或锁文件内容损坏且超时后由等待方清理重试。
-- **原子写**：`atomicWriteFile()` 写入同目录临时文件，`fsync` 后重命名覆盖目标，并在支持的平台 fsync 目录。
+- **原子建锁**：锁路径通过完整临时文件（写 JSON、fsync、关闭）加 `link(temp, lockPath)` 原子创建；`link` 遇 `EEXIST` 表示已有持有者，临时文件始终清理。因此合法锁文件不会以半截内容出现在锁路径上，任何解析失败或缺少必需字段的锁文件（包括旧格式载荷）都按陈旧锁回收。
+- **陈旧锁接管**：等待方先原子创建 `<lock>.reclaim` 回收互斥锁，只有持有回收锁的一方会重新读取主锁并确认其仍为陈旧/无效后删除它，然后释放回收锁并重新竞争主锁；并发接管方无法删除其他进程刚创建的新锁，保证同一时刻至多一个实例认为自己持有主锁。回收锁由存活持有者持有时等待其释放，回收锁自身遗留时按同样载荷规则清理。
+- **单活实例锁**：`.owner.lock` 载荷包含 `pid`、`pid_started_at`、`token`、`created_at`、`started_at`、`instance_id`（与 token 相同）。每次尝试基于截止时间等待回收锁与主锁，不再受固定重试次数限制。锁被存活实例持有时抛出 `conductor_instance_locked`（`retryable:true`，`details.owner` 含 `pid`、`started_at`、`pid_started_at`）；存活判定同时校验 PID 与进程启动时间（容差 5 秒），PID 被复用而启动时间不符时视为陈旧锁接管。`close()` 仅在 `token`/`instance_id` 匹配时删除锁文件。
+- **状态文件锁**：`.state.lock` 载荷包含 `pid`、`pid_started_at`、`token`、`created_at`；PID 存活判定复用进程启动时间校验，进程启动时间不可得时以 `staleAfterMs`（默认 300 秒）作为兜底上限。持有者退出、PID 被复用或载荷缺失/非法时由回收协议接管；真正存活的持有者会让等待方在 `lockTimeoutMs` 后得到 `store_lock_timeout`，不会抢占。事务结束按 token 校验后释放。
+- **原子写**：`atomicWriteFile()` 写入同目录临时文件，`fsync` 后重命名覆盖目标，并在支持的平台 fsync 目录。Windows 下重命名遇到瞬态 `EPERM`/`EACCES`/`EBUSY` 时执行有限次短退避重试（10/20/40/80/120/200/300/400/500ms），其他错误或重试耗尽后清理临时文件并返回 `store_io_error`。
 
 ## schema 版本与迁移
 
@@ -95,23 +101,32 @@
 
 ## 启动恢复与结果文件
 
-`openStore()` 加载状态后默认执行 `recoverOnStartup()`；该接口可重复调用且幂等。恢复顺序遵循 ADR 第 9.1 节：
+`openStore()` 加载状态后默认执行 `recoverOnStartup()`；该接口可重复调用且幂等，状态恢复与事件尾行清理在同一进程队列与 `.state.lock` 会话内执行。恢复顺序遵循 ADR 第 9.1 节：
 
 1. 任务在非终态而当前 turn 已是终态时，用 turn 同步任务状态与投影。
-2. 非终态 turn 若已有 `results/<turn_id>.json`，以结果文件为准补齐终态（`recovered_from_result`）。
-3. `dispatching` / `dispatched` 且无终态的 turn 置 `interrupted`，`prompt_delivered="unknown"`，原因分别为 `conductor_restarted_during_dispatch` / `conductor_restarted_while_running`。
+2. 非终态 turn 若已有 `results/<turn_id>.json`，先按 `evaluateTurnResult()` 校验结果与该 turn 阶段及派发提交点是否兼容（见下文“TurnResult 文件约定”）。兼容时以结果为准补齐终态（`recovered_from_result`）；不兼容时忽略该结果文件并记入报告 `ignored_results`（含 `turn_id`、`result_status`、`turn_phase`、`reason`），文件保留原样，随后按第 3–6 条常规恢复收敛。具体地：`prepared` turn 的 `completed`/`unknown` 结果、`dispatching` turn 的 `failed`/`completed`/`cancelled` 结果、`dispatched` turn 声称 `failed` 且 `prompt_delivered=false` 的结果都会被忽略，绝不把已过提交点的 turn 记为 `failed`/`prompt_delivered=false`，也不把未派发的 turn 记为已投递。
+3. `dispatching` / `dispatched` 且无兼容终态结果的 turn 置 `interrupted`，`prompt_delivered="unknown"`，原因分别为 `conductor_restarted_during_dispatch` / `conductor_restarted_while_running`。
 4. 任务为 `cancelling` 且 turn 为 `prepared`：置 `cancelled`、`forced_cancel=true`、`prompt_delivered=false`、`stop_reason=null`，原因 `conductor_restarted_during_cancel`，保留 ExternalBinding 与续派资格。
 5. 任务为 `created`/`starting` 且 turn 为 `prepared`：置 `failed`、`prompt_delivered=false`，原因 `conductor_restarted_before_dispatch`。
 6. 任务处于非终态却没有对应 turn：置 `failed`，`last_error.code="conductor_state_incomplete"`、`details.retry_safe=true`、`prompt_delivered=false`，清空 `current_turn_id`，使同键创建可走安全重试。
-7. 清理事件日志末尾不完整或非法的尾行，报告 `discarded_incomplete_event_lines`。
+7. 清理事件日志末尾不完整或非法的尾行，报告 `discarded_incomplete_event_lines`：去掉末尾空白行后最多丢弃 1 条不合法非空尾行；若倒数第二条仍不合法则返回 `store_corrupt` 并保留文件原样，等待人工检查。多个文件的清理先全部校验再统一原子重写，避免部分修改。
 
 恢复路径保留原 turn 的 prompt 字段与会话绑定，不创建新 turn，不重放 prompt；`followUp()` 对 `interrupted`、`unknown`、`failed` 任务返回 `task_not_followable`。
 
-**TurnResult 文件约定**：`writeTurnResult()` 原子写入 `store/results/<turn_id>.json`，要求 `task_id`/`turn_id` 与 turn 匹配、`status` 为终态，自动补齐 `schemaVersion`、`task_id`、`turn_id`、`finalized_at`，保留 `outcome`、`stop_reason`、`prompt_delivered`、`forced_cancel`、`error`、`reason` 及结果载荷字段（`output_text`、`tool_calls`、`usage`、`duration_ms`、`diagnostics` 等）。同一 turn 的结果文件只写一次，重复写入返回 `result_immutable`；`readTurnResult()` 读取并校验。
+**TurnResult 文件约定**：`writeTurnResult()` 原子写入 `store/results/<turn_id>.json`，要求 `task_id`/`turn_id` 与 turn 匹配、`status` 为终态，且结果与当前 turn 阶段兼容：
+
+| turn 阶段 | 允许的 result.status | 规范化的字段 |
+| - | - | - |
+| `prepared` | `failed`（必须带 error，`prompt_delivered=false`）；`cancelled`（`forced_cancel=true`，`prompt_delivered=false`，`stop_reason=null`） | 预派发终态 |
+| `dispatching` | `unknown` 或 `interrupted`（`prompt_delivered="unknown"`，`stop_reason=null`） | 不确定终态 |
+| `dispatched` | `completed`（合法 `stop_reason`，`prompt_delivered=true`）；`cancelled`（`forced_cancel=false` 要求 `prompt_delivered=true`、`stop_reason="cancelled"`；`forced_cancel=true` 要求 `prompt_delivered="unknown"`、`stop_reason=null`）；`failed`（必须带 error，`prompt_delivered=true`）；`unknown` / `interrupted`（`prompt_delivered="unknown"`） | 派发后终态 |
+| 已终态 | 必须与 turn 当前终态相同，字段一致 | 沿用 turn 字段 |
+
+不兼容的写入返回 `store_validation_failed` 且不落盘。兼容结果自动补齐 `schemaVersion`、`task_id`、`turn_id`、`finalized_at`，并按上表规范化 `prompt_delivered`、`forced_cancel`、`stop_reason`；保留 `outcome`、`error`、`reason` 及结果载荷字段（`output_text`、`tool_calls`、`usage`、`duration_ms`、`diagnostics` 等）。同一 turn 的结果文件只写一次，重复写入返回 `result_immutable`；`readTurnResult()` 读取并校验。恢复时的兼容性校验复用 `evaluateTurnResult()`；即使结果文件被绕过 API 直接写入磁盘，冲突结果也会被忽略而不会破坏提交点不变量。
 
 ## 保留与清理
 
-- `applyEventRetention(task_id)`：解析事件 JSONL，丢弃末尾不完整行，保留最后 `max_events_per_task` 条，使保留集合保持为连续后缀 `[earliest_available_seq, last_event_seq]`；先持久化新的 `earliest_available_seq` 与 `last_event_seq`，再原子重写事件文件。空文件时 `earliest_available_seq = last_event_seq + 1`。中间行损坏返回 `store_corrupt` 且不修改状态。
+- `applyEventRetention(task_id)`：在进程队列与 `.state.lock` 持有期间解析事件 JSONL，丢弃末尾不完整行，保留最后 `max_events_per_task` 条，使保留集合保持为连续后缀 `[earliest_available_seq, last_event_seq]`；先持久化新的 `earliest_available_seq` 与 `last_event_seq`，再在同一临界区原子重写事件文件，后续事务或清理不会与重写交错。空文件时 `earliest_available_seq = last_event_seq + 1`。中间行损坏返回 `store_corrupt` 且不修改状态。
 - `purgeSupersededTasks({ older_than_ms, now })`：按 `superseded_task_retention_ms`（或显式阈值）删除超过窗口的被替代旧任务、其 turn 记录与事件/请求/结果文件；当前幂等索引指向的任务始终保留。
 - `purgeExpiredResults({ older_than_ms, now })`：按 `result_retention_ms` 删除超过窗口的终态结果文件，turn 与任务状态保持不变。
 - `runRetention({ now })`：依次对存在事件文件的每个任务执行事件裁剪、清理被替代任务与过期结果文件。
@@ -120,8 +135,8 @@
 ## 定向测试
 
 ```powershell
-node --test --test-concurrency=1 test/store-core.test.mjs test/store-recovery.test.mjs test/store-migrations.test.mjs test/store-retention-lock.test.mjs
+node --test --test-concurrency=1 test/store-core.test.mjs test/store-recovery.test.mjs test/store-migrations.test.mjs test/store-retention-lock.test.mjs test/store-review-regressions.test.mjs test/store-lock-race.test.mjs test/manifest.test.mjs test/paths-log.test.mjs
 node scripts/validate-package.mjs
 ```
 
-测试覆盖：任务/绑定/turn 创建读取更新查询、事务原子落盘、幂等重复与冲突、安全替代、并发创建、同任务与同 session 单 in-flight、允许与拒绝的续派状态、非法状态转换、真实子进程退出后的陈旧锁接管与启动恢复、结果文件优先恢复、无 turn 残留恢复、事件尾行清理、v0→v1 迁移与备份、高版本拒绝、损坏文件、数据目录可配置与内部目录保护、单活锁与 PID 复用、跨实例文件锁、事件前缀裁剪与被替代任务清理。
+测试覆盖：任务/绑定/turn 创建读取更新查询、事务原子落盘、幂等重复与冲突、安全替代、并发创建、同任务与同 session 单 in-flight、允许与拒绝的续派状态、非法与 ADR 外状态转换、预派发取消不可派发、结果文件与提交点兼容性（写入拒绝与恢复忽略）、请求指纹派生校验、真实子进程退出后的陈旧锁接管与启动恢复、12 进程并发 stale owner/state 锁接管、state 锁 PID 复用与旧载荷自愈、无 turn 残留恢复、事件尾行清理与深层损坏、v0→v1 迁移与备份、高版本拒绝、损坏文件、数据目录可配置与符号链接/联接内部目录保护、Windows 瞬态重命名重试、事件前缀裁剪与被替代任务清理。

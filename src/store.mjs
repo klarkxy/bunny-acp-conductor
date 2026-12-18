@@ -33,12 +33,12 @@ import {
   findInFlightTurnForSession,
   findInFlightTurnForTask,
   findTurnByKey,
+  evaluateTurnResult,
   generateTaskId,
   generateTurnId,
   isTaskFollowable,
   isTerminalTaskStatus,
   isTerminalTurnPhase,
-  isTurnDispatchAttempted,
   isTurnRetrySafe,
   normalizeErrorObject,
   turnsForTask,
@@ -74,40 +74,65 @@ function serializeState(state) {
   return `${JSON.stringify(state, null, 2)}\n`;
 }
 
-function isSameOrInside(candidate, parent) {
-  const rel = path.relative(parent, candidate);
-  if (rel === "") return true;
-  if (path.isAbsolute(rel)) return false;
-  if (process.platform === "win32") {
-    const lower = rel.toLowerCase();
-    return lower !== ".." && !lower.startsWith("..\\") && !lower.startsWith("../");
+function realPathWithExistingAncestor(target) {
+  const resolved = path.resolve(target);
+  const tail = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const real = typeof fs.realpathSync.native === "function"
+        ? fs.realpathSync.native(current)
+        : fs.realpathSync(current);
+      return tail.length > 0 ? path.join(real, ...tail.reverse()) : real;
+    } catch (error) {
+      if (!error || (error.code !== "ENOENT" && error.code !== "ENOTDIR")) {
+        return resolved;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      tail.push(path.basename(current));
+      current = parent;
+    }
   }
-  return rel !== ".." && !rel.startsWith(`..${path.sep}`);
 }
 
 function normalizeForCompare(value) {
   const resolved = path.resolve(value);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  return caseInsensitive ? resolved.toLowerCase() : resolved;
+}
+
+function isSameOrInside(candidate, parent) {
+  const rel = path.relative(normalizeForCompare(parent), normalizeForCompare(candidate));
+  if (rel === "") return true;
+  if (path.isAbsolute(rel)) return false;
+  const lower = rel.toLowerCase();
+  return lower !== ".." && !lower.startsWith(`..${path.sep}`) && !lower.startsWith("../") && !lower.startsWith("..\\");
 }
 
 export function assertSafeDataDir(dataDir, {
   env = process.env,
   homedir = os.homedir()
 } = {}) {
-  const candidate = normalizeForCompare(dataDir);
-  const protectedRoots = new Set();
-  const defaultRoot = path.join(homedir, ".minimax");
-  protectedRoots.add(normalizeForCompare(defaultRoot));
+  const candidateLexical = path.resolve(dataDir);
+  const candidateReal = realPathWithExistingAncestor(candidateLexical);
+  const candidates = [candidateLexical, candidateReal];
+  const protectedRawRoots = [path.join(homedir, ".minimax")];
   if (typeof env.MINIMAX_DATA_DIR === "string" && env.MINIMAX_DATA_DIR.trim() !== "") {
-    protectedRoots.add(normalizeForCompare(env.MINIMAX_DATA_DIR));
+    protectedRawRoots.push(env.MINIMAX_DATA_DIR);
   }
-  for (const root of protectedRoots) {
-    if (isSameOrInside(candidate, root)) {
-      throw new StoreError(
-        STORE_ERROR_CODES.INVALID_DATA_DIR,
-        "The plugin data directory must be a plugin-owned location outside MiniMax Code's internal state directory.",
-        { retryable: false, details: { reason: "minimax_internal_state_dir" } }
-      );
+  for (const rawRoot of protectedRawRoots) {
+    const roots = [path.resolve(rawRoot), realPathWithExistingAncestor(rawRoot)];
+    for (const root of roots) {
+      for (const candidate of candidates) {
+        if (isSameOrInside(candidate, root)) {
+          throw new StoreError(
+            STORE_ERROR_CODES.INVALID_DATA_DIR,
+            "The plugin data directory must be a plugin-owned location outside MiniMax Code's internal state directory.",
+            { retryable: false, details: { reason: "minimax_internal_state_dir" } }
+          );
+        }
+      }
     }
   }
 }
@@ -287,6 +312,7 @@ export class ConductorStore {
       for (const directory of [paths.root, paths.storeDir, paths.eventsDir, paths.turnsDir, paths.resultsDir, paths.logsDir]) {
         await fsp.mkdir(directory, { recursive: true });
       }
+      assertSafeDataDir(await fsp.realpath(root), { env, homedir });
       let ownerLock = null;
       try {
         if (this.#ownerLockEnabled) {
@@ -419,7 +445,7 @@ export class ConductorStore {
       now: this.#now,
       timeoutMs: this.#lockTimeoutMs,
       pollMs: this.#lockPollMs,
-      isAlive: this.#probe.isAlive
+      probe: this.#probe
     });
   }
 
@@ -683,6 +709,26 @@ export class ConductorStore {
 
   async createTask(input) {
     const normalized = validateCreateTaskInput(input);
+    const derivedFingerprint = computeRequestFingerprint({
+      agent_profile_id: normalized.agent_profile_id,
+      cwd: normalized.cwd,
+      prompt_sha256: normalized.prompt_sha256
+    });
+    if (normalized.request_fingerprint !== derivedFingerprint) {
+      throw new StoreError(
+        ERROR_CODES.IDEMPOTENCY_CONFLICT,
+        "The request_fingerprint does not match the canonical create request fields (agent_profile_id, cwd, prompt_sha256).",
+        {
+          retryable: false,
+          details: {
+            bunny_item_id: normalized.bunny_item_id,
+            bunny_task_id: normalized.bunny_task_id,
+            idempotency_key: normalized.idempotency_key,
+            reason: "request_fingerprint_mismatch"
+          }
+        }
+      );
+    }
     return this.#withTransaction((state) => {
       const now = this.#now();
       const key = createIndexKey(normalized.bunny_item_id, normalized.bunny_task_id, normalized.idempotency_key);
@@ -1031,13 +1077,31 @@ export class ConductorStore {
       if (!TASK_TRANSITIONS[from].includes(normalized.to)) {
         throw this.#invalidTransition(from, normalized.to, { task_id: task.task_id });
       }
-      if (normalized.to === "starting" && from !== "created") {
-        throw this.#invalidTransition(from, normalized.to, {
-          task_id: task.task_id,
-          reason: "follow_up_requires_new_turn"
-        });
-      }
       const current = task.current_turn_id ? state.turns[task.current_turn_id] : null;
+      if (normalized.to === "starting") {
+        if (from !== "created") {
+          throw this.#invalidTransition(from, normalized.to, {
+            task_id: task.task_id,
+            reason: "follow_up_requires_new_turn"
+          });
+        }
+        if (!current || current.phase !== "prepared") {
+          throw this.#invalidTransition(from, normalized.to, {
+            task_id: task.task_id,
+            turn_id: current ? current.turn_id : null,
+            reason: "starting_requires_prepared_turn"
+          });
+        }
+      }
+      if (normalized.to === "running") {
+        if (!current || current.phase !== "dispatched") {
+          throw this.#invalidTransition(from, normalized.to, {
+            task_id: task.task_id,
+            turn_id: current ? current.turn_id : null,
+            reason: "running_requires_dispatched_turn"
+          });
+        }
+      }
       if (isTerminalTaskStatus(normalized.to)) {
         if (current) {
           if (!isTerminalTurnPhase(current.phase) || current.phase !== normalized.to) {
@@ -1125,10 +1189,9 @@ export class ConductorStore {
         throw failInvalid("not_current_turn");
       }
 
-      const attemptedBefore = isTurnDispatchAttempted(turn);
-
       if (to === "dispatching") {
-        requireTaskStatus(["starting", "cancelling"], "dispatching_requires_starting_or_cancelling_task");
+        if (task.status === "cancelling") throw failInvalid("pre_dispatch_cancelled_task_cannot_dispatch");
+        requireTaskStatus(["starting"], "dispatching_requires_starting_task");
         rejectForcedCancel();
         rejectNullTerminalFields();
         if (patch.error !== undefined && patch.error !== null) throw failValidation("$.patch.error", "must be null while dispatching");
@@ -1209,9 +1272,13 @@ export class ConductorStore {
           task.prompt_delivered = false;
           task.updated_at = now;
         } else {
-          requireTaskStatus(["running", "cancelling"], "dispatched_cancel_requires_running_or_cancelling_task");
           if (typeof patch.forced_cancel !== "boolean") {
             throw failValidation("$.patch.forced_cancel", "is required for cancellation of a dispatched turn");
+          }
+          if (patch.forced_cancel === true) {
+            requireTaskStatus(["cancelling"], "forced_cancel_requires_cancelling_task");
+          } else {
+            requireTaskStatus(["running", "cancelling"], "dispatched_cancel_requires_running_or_cancelling_task");
           }
           let stopReason;
           let promptDelivered;
@@ -1297,33 +1364,11 @@ export class ConductorStore {
         requireTaskStatus(["starting", "running", "cancelling"], "unknown_requires_starting_running_or_cancelling_task");
         rejectForcedCancel();
         rejectNullTerminalFields();
-        const expectedDelivered = attemptedBefore ? "unknown" : false;
-        if (patch.prompt_delivered !== undefined && patch.prompt_delivered !== expectedDelivered) {
-          throw failValidation("$.patch.prompt_delivered", `must be ${JSON.stringify(expectedDelivered)} for this unknown transition`);
+        if (patch.prompt_delivered !== undefined && patch.prompt_delivered !== "unknown") {
+          throw failValidation("$.patch.prompt_delivered", 'must be "unknown" for this unknown transition');
         }
         this.#finalizeTurn(turn, {
           phase: "unknown",
-          outcome: patch.outcome ?? null,
-          stop_reason: null,
-          prompt_delivered: expectedDelivered,
-          error: normalized.errorObject,
-          forced_cancel: null,
-          reason: patch.reason ?? null,
-          jsonrpc_request_id: patch.jsonrpc_request_id
-        }, now);
-        task.status = "unknown";
-        task.prompt_delivered = expectedDelivered;
-        if (turn.error) task.last_error = clone(turn.error);
-        task.updated_at = now;
-      } else if (to === "interrupted") {
-        requireTaskStatus(["starting", "running", "cancelling"], "interrupted_requires_in_progress_task");
-        rejectForcedCancel();
-        rejectNullTerminalFields();
-        if (patch.prompt_delivered !== undefined && patch.prompt_delivered !== "unknown") {
-          throw failValidation("$.patch.prompt_delivered", 'must be "unknown" for interrupted turns');
-        }
-        this.#finalizeTurn(turn, {
-          phase: "interrupted",
           outcome: patch.outcome ?? null,
           stop_reason: null,
           prompt_delivered: "unknown",
@@ -1332,7 +1377,7 @@ export class ConductorStore {
           reason: patch.reason ?? null,
           jsonrpc_request_id: patch.jsonrpc_request_id
         }, now);
-        task.status = "interrupted";
+        task.status = "unknown";
         task.prompt_delivered = "unknown";
         if (turn.error) task.last_error = clone(turn.error);
         task.updated_at = now;
@@ -1400,6 +1445,13 @@ export class ConductorStore {
           details: { task_id, turn_id }
         });
       }
+      const compatibility = evaluateTurnResult(turn, result);
+      if (!compatibility.ok) {
+        throw validationError(
+          [{ path: "$.result", message: `is incompatible with turn phase ${turn.phase}: ${compatibility.reason}` }],
+          "Turn result input is invalid for the current turn state."
+        );
+      }
       let file;
       try {
         file = this.#paths.resultFile(turn_id);
@@ -1417,7 +1469,10 @@ export class ConductorStore {
         ...clone(result),
         task_id,
         turn_id,
-        status: result.status,
+        status: compatibility.normalized.status,
+        prompt_delivered: compatibility.normalized.prompt_delivered,
+        forced_cancel: compatibility.normalized.forced_cancel,
+        stop_reason: compatibility.normalized.stop_reason,
         finalized_at: result.finalized_at ?? this.#now()
       };
       await atomicWriteFile(file, `${JSON.stringify(finalized, null, 2)}\n`);
@@ -1429,13 +1484,16 @@ export class ConductorStore {
 
   async recoverOnStartup({ now } = {}) {
     const timestamp = now ?? this.#now();
-    const report = await this.#withTransaction((state) => this.#recoverState(state, timestamp));
-    const discarded = await this.#discardIncompleteEventLines();
-    return { ...report, discarded_incomplete_event_lines: discarded };
+    return this.#withTransaction(async (state) => {
+      const report = this.#recoverState(state, timestamp);
+      const discarded = await this.#discardIncompleteEventLines();
+      return { ...report, discarded_incomplete_event_lines: discarded };
+    });
   }
 
   #recoverState(state, now) {
     const actions = [];
+    const ignoredResults = [];
 
     for (const task of Object.values(state.tasks)) {
       if (isTerminalTaskStatus(task.status)) continue;
@@ -1466,7 +1524,18 @@ export class ConductorStore {
             details: { task_id: task.task_id, turn_id: turn.turn_id }
           });
         }
-        this.#applyResultToTurn(task, turn, result, now);
+        const compatibility = evaluateTurnResult(turn, result);
+        if (!compatibility.ok) {
+          ignoredResults.push({
+            task_id: task.task_id,
+            turn_id: turn.turn_id,
+            result_status: result.status ?? null,
+            turn_phase: turn.phase,
+            reason: compatibility.reason
+          });
+          continue;
+        }
+        this.#applyResultToTurn(task, turn, result, compatibility.normalized, now);
         actions.push({
           task_id: task.task_id,
           turn_id: turn.turn_id,
@@ -1570,32 +1639,14 @@ export class ConductorStore {
       }
     }
 
-    return { changed: actions.length > 0, recovered: actions };
+    return { changed: actions.length > 0, recovered: actions, ignored_results: ignoredResults };
   }
 
-  #applyResultToTurn(task, turn, result, now) {
-    const status = result.status;
-    const attempted = isTurnDispatchAttempted(turn) || turn.phase === "dispatching" || turn.phase === "dispatched";
-    let promptDelivered;
-    if ([false, true, "unknown"].includes(result.prompt_delivered)) {
-      promptDelivered = result.prompt_delivered;
-    } else if (status === "completed") {
-      promptDelivered = true;
-    } else if (status === "cancelled") {
-      promptDelivered = result.forced_cancel === false ? true : (attempted ? "unknown" : false);
-    } else if (status === "failed") {
-      promptDelivered = attempted ? true : false;
-    } else {
-      promptDelivered = "unknown";
-    }
-    let forcedCancel = null;
-    if (status === "cancelled") {
-      forcedCancel = typeof result.forced_cancel === "boolean"
-        ? result.forced_cancel
-        : (promptDelivered === true ? false : true);
-    }
-    let stopReason = result.stop_reason ?? null;
-    if (status === "cancelled" && forcedCancel === true) stopReason = null;
+  #applyResultToTurn(task, turn, result, normalized, now) {
+    const status = normalized.status;
+    const promptDelivered = normalized.prompt_delivered;
+    const forcedCancel = normalized.forced_cancel;
+    const stopReason = normalized.stop_reason;
     const error = result.error === undefined || result.error === null ? null : clone(result.error);
     if (error !== null && !isValidErrorObject(error)) {
       throw new StoreError(STORE_ERROR_CODES.CORRUPT, `Result file for turn ${turn.turn_id} contains an invalid error object.`, {
@@ -1619,7 +1670,15 @@ export class ConductorStore {
   }
 
   async #discardIncompleteEventLines() {
-    let discarded = 0;
+    const isValidEventLine = (line) => {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        parsed = null;
+      }
+      return isPlainObject(parsed) && Number.isInteger(parsed.seq) && parsed.seq >= 1;
+    };
     let entries;
     try {
       entries = await fsp.readdir(this.#paths.eventsDir, { withFileTypes: true });
@@ -1627,6 +1686,7 @@ export class ConductorStore {
       if (error && error.code === "ENOENT") return 0;
       throw error;
     }
+    const rewrites = [];
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
       const file = path.join(this.#paths.eventsDir, entry.name);
@@ -1636,33 +1696,32 @@ export class ConductorStore {
       } catch {
         continue;
       }
-      let lines = text.split(/\r?\n/);
-      while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-      let changed = false;
-      while (lines.length > 0) {
-        const last = lines[lines.length - 1];
-        if (last.trim() === "") {
-          lines.pop();
-          changed = true;
-          continue;
-        }
-        let parsed = null;
-        try {
-          parsed = JSON.parse(last);
-        } catch {
-          parsed = null;
-        }
-        if (isPlainObject(parsed) && Number.isInteger(parsed.seq) && parsed.seq >= 1) break;
-        lines.pop();
-        discarded += 1;
-        changed = true;
+      const lines = text.split(/\r?\n/);
+      let end = lines.length;
+      while (end > 0 && lines[end - 1] === "") end -= 1;
+      while (end > 0 && lines[end - 1].trim() === "") end -= 1;
+      if (end === 0) continue;
+      if (isValidEventLine(lines[end - 1])) continue;
+      if (end >= 2 && !isValidEventLine(lines[end - 2])) {
+        throw new StoreError(
+          STORE_ERROR_CODES.CORRUPT,
+          `Event log ${entry.name} contains more than one invalid trailing line; preserving it for inspection.`,
+          {
+            retryable: false,
+            details: { file: entry.name, task_id: entry.name.slice(0, -".jsonl".length) }
+          }
+        );
       }
-      if (changed) {
-        const next = lines.length > 0 ? `${lines.join("\n")}\n` : "";
-        await atomicWriteFile(file, next);
-      }
+      const kept = lines.slice(0, end - 1);
+      rewrites.push({
+        file,
+        text: kept.length > 0 ? `${kept.join("\n")}\n` : ""
+      });
     }
-    return discarded;
+    for (const rewrite of rewrites) {
+      await atomicWriteFile(rewrite.file, rewrite.text);
+    }
+    return rewrites.length;
   }
 
   // ---------- Retention & cleanup ----------
@@ -1677,64 +1736,73 @@ export class ConductorStore {
 
   async applyEventRetention(taskId) {
     this.#assertOpen();
-    let rewrite = null;
-    const result = await this.#withTransaction(async (state) => {
-      const now = this.#now();
-      const task = this.#requireTask(state, taskId);
-      let file;
+    return this.#enqueue(async () => {
+      const release = await this.#acquireStateLock();
       try {
-        file = this.#paths.eventsFile(taskId);
-      } catch (error) {
-        throw validationError([{ path: "$.task_id", message: error.message }], "Task id is invalid.");
-      }
-      let raw;
-      try {
-        raw = await fsp.readFile(file, "utf8");
-      } catch (error) {
-        if (error && error.code === "ENOENT") {
-          return {
-            task_id: taskId,
-            trimmed: 0,
-            kept: 0,
-            earliest_available_seq: task.earliest_available_seq,
-            last_event_seq: task.last_event_seq,
-            discarded_trailing: 0
-          };
+        const state = await this.#readStateFile();
+        const now = this.#now();
+        const task = this.#requireTask(state, taskId);
+        let file;
+        try {
+          file = this.#paths.eventsFile(taskId);
+        } catch (error) {
+          throw validationError([{ path: "$.task_id", message: error.message }], "Task id is invalid.");
         }
-        throw new StoreError(STORE_ERROR_CODES.IO, `Unable to read event log for task ${taskId}: ${error.message}`, {
-          retryable: false,
-          details: { task_id: taskId }
-        });
+        let raw;
+        try {
+          raw = await fsp.readFile(file, "utf8");
+        } catch (error) {
+          if (error && error.code === "ENOENT") {
+            return {
+              task_id: taskId,
+              trimmed: 0,
+              kept: 0,
+              earliest_available_seq: task.earliest_available_seq,
+              last_event_seq: task.last_event_seq,
+              discarded_trailing: 0
+            };
+          }
+          throw new StoreError(STORE_ERROR_CODES.IO, `Unable to read event log for task ${taskId}: ${error.message}`, {
+            retryable: false,
+            details: { task_id: taskId }
+          });
+        }
+        const parsed = parseEventLines(raw, taskId);
+        const max = state.retention.max_events_per_task;
+        const kept = max <= 0 ? [] : parsed.events.slice(Math.max(0, parsed.events.length - max));
+        const trimmed = parsed.events.length - kept.length;
+        const maxSeq = parsed.events.reduce((current, event) => Math.max(current, event.seq), 0);
+        const lastSeq = Math.max(task.last_event_seq ?? 0, maxSeq);
+        const earliest = kept.length > 0 ? kept[0].seq : (lastSeq > 0 ? lastSeq + 1 : 1);
+        const needsRewrite = trimmed > 0 || parsed.discardedTrailing > 0;
+        const stateChanged = needsRewrite || lastSeq !== task.last_event_seq || earliest !== task.earliest_available_seq;
+        if (stateChanged) {
+          task.last_event_seq = lastSeq;
+          task.earliest_available_seq = earliest;
+          task.updated_at = now;
+        }
+        const result = {
+          task_id: taskId,
+          trimmed,
+          kept: kept.length,
+          earliest_available_seq: earliest,
+          last_event_seq: lastSeq,
+          discarded_trailing: parsed.discardedTrailing
+        };
+        if (stateChanged) {
+          state.updated_at = this.#now();
+          await atomicWriteFile(this.#paths.state, serializeState(state));
+          this.#state = state;
+        }
+        if (needsRewrite) {
+          const nextText = kept.length > 0 ? `${kept.map((event) => JSON.stringify(event)).join("\n")}\n` : "";
+          await atomicWriteFile(file, nextText);
+        }
+        return result;
+      } finally {
+        await release();
       }
-      const parsed = parseEventLines(raw, taskId);
-      const max = state.retention.max_events_per_task;
-      const kept = max <= 0 ? [] : parsed.events.slice(Math.max(0, parsed.events.length - max));
-      const trimmed = parsed.events.length - kept.length;
-      const maxSeq = parsed.events.reduce((current, event) => Math.max(current, event.seq), 0);
-      const lastSeq = Math.max(task.last_event_seq ?? 0, maxSeq);
-      const earliest = kept.length > 0 ? kept[0].seq : (lastSeq > 0 ? lastSeq + 1 : 1);
-      const needsRewrite = trimmed > 0 || parsed.discardedTrailing > 0;
-      if (needsRewrite || lastSeq !== task.last_event_seq || earliest !== task.earliest_available_seq) {
-        task.last_event_seq = lastSeq;
-        task.earliest_available_seq = earliest;
-        task.updated_at = now;
-      }
-      if (needsRewrite) rewrite = kept;
-      return {
-        task_id: taskId,
-        trimmed,
-        kept: kept.length,
-        earliest_available_seq: earliest,
-        last_event_seq: lastSeq,
-        discarded_trailing: parsed.discardedTrailing
-      };
     });
-    if (rewrite !== null) {
-      const file = this.#paths.eventsFile(taskId);
-      const text = rewrite.length > 0 ? `${rewrite.map((event) => JSON.stringify(event)).join("\n")}\n` : "";
-      await atomicWriteFile(file, text);
-    }
-    return result;
   }
 
   async purgeSupersededTasks({ older_than_ms, now } = {}) {
