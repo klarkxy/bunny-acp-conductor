@@ -37,6 +37,23 @@ async function closeSafely(adapter) {
   }
 }
 
+function createFakeChild(pid = 4343) {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdin.on("data", () => {});
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.pid = pid;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.killed = false;
+  child.kill = () => {
+    child.killed = true;
+    return true;
+  };
+  return child;
+}
+
 test("initialize negotiates ACP v1, records clientInfo and parses agent capabilities", async () => {
   const tempDir = createTempDir();
   const trace = path.join(tempDir, "trace.jsonl");
@@ -447,11 +464,13 @@ test("agent-to-client requests receive -32601, diagnostics deduplicate and permi
       requestTimeoutMs: 3000
     });
     await adapter.newSession(tempDir);
-    await waitFor(() => {
-      const messages = readTrace(trace);
-      return messages.filter((message) => message.id === 900 || message.id === 901).length === 2;
-    }, { description: "two -32601 responses in trace" });
-    const responses = readTrace(trace).filter((message) => message.id === 900 || message.id === 901);
+    await waitFor(
+      () => readTrace(trace).filter((message) => !message.method && Object.prototype.hasOwnProperty.call(message, "error")).length === 2,
+      { description: "two -32601 responses in trace" }
+    );
+    const responses = readTrace(trace).filter((message) => !message.method && Object.prototype.hasOwnProperty.call(message, "error"));
+    const requestIds = responses.map((response) => response.id);
+    assert.equal(new Set(requestIds).size, 2);
     for (const response of responses) {
       assert.equal(response.result, undefined);
       assert.equal(response.error.code, -32601);
@@ -462,20 +481,59 @@ test("agent-to-client requests receive -32601, diagnostics deduplicate and permi
     assert.equal(unsupported[0].detail, "fs/read_text_file");
 
     assert.throws(
-      () => adapter.respondPermission(900, { outcome: "cancelled" }),
+      () => adapter.respondPermission(requestIds[0], { outcome: "cancelled" }),
       (error) => error instanceof AcpError && error.code === "protocol_error" && error.details.reason === "unknown_request_id"
     );
     assert.throws(
-      () => adapter.respondPermission(900, { outcome: "bogus" }),
+      () => adapter.respondPermission(requestIds[0], { outcome: "bogus" }),
       (error) => error instanceof AcpError && error.code === "invalid_params"
     );
     assert.throws(
-      () => adapter.respondPermission(900, { outcome: "selected" }),
+      () => adapter.respondPermission(requestIds[0], { outcome: "selected" }),
       (error) => error instanceof AcpError && error.code === "invalid_params"
     );
     assert.throws(
       () => adapter.respondPermission({}, { outcome: "cancelled" }),
       (error) => error instanceof AcpError && error.code === "invalid_params"
+    );
+    await adapter.shutdown();
+  } finally {
+    await closeSafely(adapter);
+    removeTempDir(tempDir);
+  }
+});
+
+test("adapter passes the real requestId to deferred agent request handlers and respondPermission responds with it", async () => {
+  const tempDir = createTempDir();
+  const trace = path.join(tempDir, "trace.jsonl");
+  let adapter = null;
+  try {
+    const deferred = [];
+    adapter = await connectAcpAgent({
+      profile: makeFakeProfile(tempDir, { scenario: "agent-permission-request", trace }),
+      cwd: tempDir,
+      requestTimeoutMs: 3000,
+      onAgentRequest: (method, params, context) => {
+        deferred.push({ method, params, requestId: context.requestId, context });
+        return { deferred: true };
+      }
+    });
+    await adapter.newSession(tempDir);
+    await waitFor(() => deferred.length === 1, { description: "deferred permission request via adapter" });
+    assert.equal(deferred[0].method, "session/request_permission");
+    assert.ok(typeof deferred[0].requestId === "number" || typeof deferred[0].requestId === "string");
+    assert.equal(typeof deferred[0].context.respondResult, "function");
+
+    adapter.respondPermission(deferred[0].requestId, { outcome: "selected", optionId: "allow_once" });
+    await waitFor(
+      () => readTrace(trace).some((message) => !message.method && message.id === deferred[0].requestId && Object.prototype.hasOwnProperty.call(message, "result")),
+      { description: "permission response written with the real requestId" }
+    );
+    const response = readTrace(trace).find((message) => !message.method && message.id === deferred[0].requestId && Object.prototype.hasOwnProperty.call(message, "result"));
+    assert.deepEqual(response.result, { outcome: { outcome: "selected", optionId: "allow_once" } });
+    assert.throws(
+      () => adapter.respondPermission(deferred[0].requestId, { outcome: "cancelled" }),
+      (error) => error instanceof AcpError && error.code === "protocol_error" && error.details.reason === "unknown_request_id"
     );
     await adapter.shutdown();
   } finally {
@@ -892,6 +950,34 @@ test("session restore keeps request_timeout and process_exited instead of sessio
   }
 });
 
+test("session resume authentication errors keep auth_required and include session_id", async () => {
+  const tempDir = createTempDir();
+  let adapter = null;
+  try {
+    adapter = await connectAcpAgent({
+      profile: makeFakeProfile(tempDir, { scenario: "resume-auth-error" }),
+      cwd: tempDir,
+      requestTimeoutMs: 3000
+    });
+    await assert.rejects(adapter.resumeSession("sess-resume-auth", tempDir), (error) => {
+      assert.ok(error instanceof AcpError);
+      assert.equal(error.code, "auth_required");
+      assert.equal(error.retryable, false);
+      assert.equal(error.details.phase, "session_resume");
+      assert.equal(error.details.method, "session/resume");
+      assert.equal(error.details.jsonrpc_code, -32000);
+      assert.equal(error.details.agent_message, "Authentication required");
+      assert.equal(error.details.session_id, "sess-resume-auth");
+      return true;
+    });
+    assert.equal(adapter.getSession("sess-resume-auth"), null);
+    await adapter.shutdown();
+  } finally {
+    await closeSafely(adapter);
+    removeTempDir(tempDir);
+  }
+});
+
 test("agent exit during a pending prompt rejects with process_exited and notifies exit listeners", async () => {
   const tempDir = createTempDir();
   let adapter = null;
@@ -931,6 +1017,220 @@ test("agent exit during a pending prompt rejects with process_exited and notifie
     await adapter.shutdown();
   } finally {
     await closeSafely(adapter);
+    removeTempDir(tempDir);
+  }
+});
+
+test("process exit convergence waits for trailing stdout responses and stderr after the exit event", { timeout: 10000 }, async () => {
+  const tempDir = createTempDir();
+  try {
+    const runCase = async ({ method, params, requestOptions, responseMessage, expect }) => {
+      const child = createFakeChild();
+      const connection = launchAcpConnection({
+        profile: makeFakeProfile(tempDir),
+        cwd: tempDir,
+        spawnImpl: () => child,
+        requestTimeoutMs: 1000,
+        exitStreamDrainMs: 500
+      });
+      try {
+        child.emit("spawn");
+        const pending = connection.request(method, params, requestOptions);
+        let settled = false;
+        pending.then(() => { settled = true; }, () => { settled = true; });
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(settled, false);
+        child.emit("exit", 0, null);
+        assert.equal(connection.state, "exiting");
+        assert.equal(connection.exitInfo, null);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(settled, false);
+        child.stderr.write("trailing stderr token=stTsSecretValue\n");
+        child.stdout.write(`${JSON.stringify(responseMessage)}\n`);
+        child.stdout.end();
+        child.stderr.end();
+        await expect(pending);
+        await waitFor(() => connection.exitInfo !== null, { timeoutMs: 1500, description: "exit convergence after stream drain" });
+        assert.equal(connection.exitInfo.kind, "exit");
+        assert.equal(connection.exitInfo.code, 0);
+        assert.equal(connection.exitInfo.spawned, true);
+        const summary = connection.stderrSummary;
+        assert.ok(summary.text.includes("trailing stderr"));
+        assert.equal(summary.text.includes("stTsSecretValue"), false);
+        assert.ok(summary.text.includes("token=[REDACTED]"));
+      } finally {
+        await connection.close({ gracefulMs: 50, killTimeoutMs: 100 }).catch(() => {});
+      }
+    };
+
+    await runCase({
+      method: "initialize",
+      params: { protocolVersion: 1 },
+      requestOptions: { phase: "initialize" },
+      responseMessage: { jsonrpc: "2.0", id: 1, result: { protocolVersion: 1, agentCapabilities: {} } },
+      expect: async (pending) => assert.deepEqual(await pending, { protocolVersion: 1, agentCapabilities: {} })
+    });
+    await runCase({
+      method: "initialize",
+      params: { protocolVersion: 1 },
+      requestOptions: { phase: "initialize" },
+      responseMessage: { jsonrpc: "2.0", id: 1, error: { code: -32000, message: "Authentication required" } },
+      expect: async (pending) => {
+        await assert.rejects(pending, (error) => {
+          assert.ok(error instanceof AcpError);
+          assert.equal(error.code, "auth_required");
+          assert.equal(error.details.jsonrpc_code, -32000);
+          assert.equal(error.details.phase, "initialize");
+          return true;
+        });
+      }
+    });
+    await runCase({
+      method: "initialize",
+      params: { protocolVersion: 1 },
+      requestOptions: { phase: "initialize" },
+      responseMessage: { jsonrpc: "2.0", id: 1, error: { code: -32022, message: "Unsupported version", data: { requested: 1, returned: 2 } } },
+      expect: async (pending) => {
+        await assert.rejects(pending, (error) => {
+          assert.ok(error instanceof AcpError);
+          assert.equal(error.code, "protocol_version_unsupported");
+          assert.equal(error.details.returned, 2);
+          return true;
+        });
+      }
+    });
+    await runCase({
+      method: "session/prompt",
+      params: { sessionId: "s-1", prompt: [{ type: "text", text: "late" }] },
+      requestOptions: { phase: "turn_running", timeoutMs: null },
+      responseMessage: { jsonrpc: "2.0", id: 1, result: { stopReason: "end_turn" } },
+      expect: async (pending) => assert.deepEqual(await pending, { stopReason: "end_turn" })
+    });
+  } finally {
+    removeTempDir(tempDir);
+  }
+});
+
+test("stream drain fallback converges when a grandchild keeps stdout and stderr open", { timeout: 5000 }, async () => {
+  const tempDir = createTempDir();
+  let adapter = null;
+  try {
+    const started = Date.now();
+    adapter = await connectAcpAgent({
+      profile: makeFakeProfile(tempDir, { scenario: "grandchild-holds-pipes" }),
+      cwd: tempDir,
+      requestTimeoutMs: 2000,
+      initializeTimeoutMs: 2000,
+      exitStreamDrainMs: 80
+    });
+    assert.equal(adapter.protocolVersion, 1);
+    await waitFor(() => adapter.connection.exitInfo !== null, {
+      timeoutMs: 1200,
+      description: "grandchild pipe fallback convergence"
+    });
+    assert.equal(adapter.connection.exitInfo.kind, "exit");
+    assert.equal(adapter.connection.exitInfo.code, 0);
+    assert.ok(Date.now() - started < 1000);
+    await adapter.shutdown();
+  } finally {
+    await closeSafely(adapter);
+    removeTempDir(tempDir);
+  }
+});
+
+test("real process exit does not drop trailing initialize, auth/version errors, terminal responses or stderr", { timeout: 30000 }, async () => {
+  const tempDir = createTempDir();
+  const silentLogger = { info() {}, warn() {}, error() {}, redact: (value) => value };
+  try {
+    for (let i = 0; i < 8; i += 1) {
+      let adapter = null;
+      const secret = `stressSecretValue${i}`;
+      try {
+        adapter = await connectAcpAgent({
+          profile: makeFakeProfile(tempDir, {
+            scenario: "exit-after-init-response",
+            stderrBytes: 2048,
+            envPassthrough: ["FAKE_ACP_SECRET"]
+          }),
+          cwd: tempDir,
+          env: { ...process.env, FAKE_ACP_SECRET: secret },
+          logger: silentLogger,
+          requestTimeoutMs: 3000
+        });
+        assert.equal(adapter.protocolVersion, 1);
+        await waitFor(() => adapter.connection.exitInfo !== null, {
+          timeoutMs: 2000,
+          description: "stress initialize exit convergence"
+        });
+        assert.equal(adapter.connection.exitInfo.code, 0);
+        const summary = adapter.connection.stderrSummary;
+        assert.ok(summary.total_bytes > 2048);
+        assert.equal(summary.text.includes(secret), false);
+        assert.ok(summary.text.includes("[REDACTED]"));
+        await adapter.shutdown();
+        adapter = null;
+      } finally {
+        await closeSafely(adapter);
+      }
+    }
+
+    for (let i = 0; i < 5; i += 1) {
+      await assert.rejects(
+        connectAcpAgent({
+          profile: makeFakeProfile(tempDir, { scenario: "exit-after-auth-error" }),
+          cwd: tempDir,
+          logger: silentLogger,
+          requestTimeoutMs: 3000
+        }),
+        (error) => error instanceof AcpError && error.code === "auth_required" && error.details.jsonrpc_code === -32000
+      );
+      await waitFor(() => getTrackedProcessCount() === 0, {
+        timeoutMs: 2000,
+        description: "auth error process cleanup"
+      });
+    }
+
+    for (let i = 0; i < 5; i += 1) {
+      await assert.rejects(
+        connectAcpAgent({
+          profile: makeFakeProfile(tempDir, { scenario: "exit-after-version-error" }),
+          cwd: tempDir,
+          logger: silentLogger,
+          requestTimeoutMs: 3000
+        }),
+        (error) => error instanceof AcpError && error.code === "protocol_version_unsupported" && error.details.returned === 2
+      );
+      await waitFor(() => getTrackedProcessCount() === 0, {
+        timeoutMs: 2000,
+        description: "version error process cleanup"
+      });
+    }
+
+    for (let i = 0; i < 6; i += 1) {
+      let adapter = null;
+      try {
+        adapter = await connectAcpAgent({
+          profile: makeFakeProfile(tempDir, { scenario: "exit-after-prompt-response" }),
+          cwd: tempDir,
+          logger: silentLogger,
+          requestTimeoutMs: 3000,
+          sessionSetupTimeoutMs: 3000
+        });
+        const session = await adapter.newSession(tempDir);
+        const outcome = await adapter.prompt(session.sessionId, [{ type: "text", text: "bye" }]);
+        assert.deepEqual(outcome, { stop_reason: "end_turn" });
+        await waitFor(() => adapter.connection.exitInfo !== null, {
+          timeoutMs: 2000,
+          description: "stress prompt exit convergence"
+        });
+        assert.equal(adapter.connection.exitInfo.code, 0);
+        await adapter.shutdown();
+        adapter = null;
+      } finally {
+        await closeSafely(adapter);
+      }
+    }
+  } finally {
     removeTempDir(tempDir);
   }
 });

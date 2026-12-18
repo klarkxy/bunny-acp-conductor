@@ -281,36 +281,93 @@ test("transport answers unsupported agent requests with -32601 and reports each 
   }
 });
 
-test("transport lets a request handler defer and respond through respondResult with id validation", async () => {
+test("transport passes the real requestId through handler context for deferred responses", async () => {
   const seen = [];
   const h = createHarness({
-    onRequest: async (method, params) => {
-      seen.push({ method, params });
+    onRequest: async (method, params, context) => {
+      seen.push({ method, params, requestId: context.requestId, context });
       return { deferred: true };
     }
   });
   try {
+    const inboundId = `agent-req-${Date.now()}`;
     h.input.write(`${JSON.stringify({
       jsonrpc: "2.0",
-      id: "agent-1",
+      id: inboundId,
       method: "session/request_permission",
       params: { sessionId: "s-1" }
     })}\n`);
     await waitFor(() => seen.length === 1, { description: "deferred handler invocation" });
+    assert.equal(seen[0].method, "session/request_permission");
+    assert.equal(seen[0].requestId, inboundId);
+    assert.equal(typeof seen[0].context.respondResult, "function");
+    assert.equal(typeof seen[0].context.respondError, "function");
     assert.equal(h.outputMessages.length, 0);
-    h.transport.respondResult("agent-1", { outcome: { outcome: "cancelled" } });
+
+    seen[0].context.respondResult({ outcome: { outcome: "cancelled" } });
     await waitFor(() => h.outputMessages.length === 1, { description: "deferred response frame" });
     assert.deepEqual(h.frames()[0], {
       jsonrpc: "2.0",
-      id: "agent-1",
+      id: seen[0].requestId,
       result: { outcome: { outcome: "cancelled" } }
     });
     assert.throws(
-      () => h.transport.respondResult("agent-1", {}),
+      () => h.transport.respondResult(seen[0].requestId, {}),
       (error) => error instanceof AcpError && error.code === "protocol_error" && error.details.reason === "unknown_request_id"
     );
     assert.throws(
       () => h.transport.respondError("missing-id", -32603, "Internal error"),
+      (error) => error instanceof AcpError && error.code === "protocol_error" && error.details.reason === "unknown_request_id"
+    );
+  } finally {
+    cleanupHarness(h);
+  }
+});
+
+test("transport rejects a duplicate in-flight request id without disturbing the original pending request", async () => {
+  const seen = [];
+  const h = createHarness({
+    onRequest: async (method, params, context) => {
+      seen.push({ method, params, requestId: context.requestId, context });
+      if (method === "session/request_permission") return { deferred: true };
+      return { result: { unexpected: true } };
+    }
+  });
+  try {
+    const requestId = `agent-duplicate-${Date.now()}`;
+    h.input.write(`${JSON.stringify({
+      jsonrpc: "2.0",
+      id: requestId,
+      method: "session/request_permission",
+      params: { sessionId: "s-1" }
+    })}\n`);
+    await waitFor(() => seen.length === 1, { description: "original deferred request" });
+    assert.equal(seen[0].requestId, requestId);
+
+    h.input.write(`${JSON.stringify({
+      jsonrpc: "2.0",
+      id: requestId,
+      method: "fs/read_text_file",
+      params: { path: "/tmp/x" }
+    })}\n`);
+    await waitFor(() => h.outputMessages.length === 1, { description: "duplicate id rejection" });
+    assert.deepEqual(h.frames()[0], {
+      jsonrpc: "2.0",
+      id: requestId,
+      error: { code: -32600, message: "Invalid Request: duplicate in-flight request id" }
+    });
+    assert.equal(seen.length, 1);
+    assert.ok(h.issues.some((issue) => issue.type === "duplicate_request_id"));
+
+    seen[0].context.respondResult({ outcome: { outcome: "cancelled" } });
+    await waitFor(() => h.outputMessages.length === 2, { description: "original request response after duplicate" });
+    assert.deepEqual(h.frames()[1], {
+      jsonrpc: "2.0",
+      id: seen[0].requestId,
+      result: { outcome: { outcome: "cancelled" } }
+    });
+    assert.throws(
+      () => h.transport.respondResult(seen[0].requestId, {}),
       (error) => error instanceof AcpError && error.code === "protocol_error" && error.details.reason === "unknown_request_id"
     );
   } finally {

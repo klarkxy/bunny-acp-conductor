@@ -42,7 +42,8 @@ export class AcpV1Adapter {
     clientInfo = CLIENT_INFO,
     clientCapabilities = CLIENT_CAPABILITIES,
     initializeTimeoutMs,
-    sessionSetupTimeoutMs
+    sessionSetupTimeoutMs,
+    onAgentRequest = null
   } = {}) {
     if (!(connection instanceof AcpConnection)) {
       throw new TypeError("AcpV1Adapter requires an AcpConnection instance");
@@ -52,11 +53,12 @@ export class AcpV1Adapter {
     this._clientCapabilities = { ...clientCapabilities };
     this._initializeTimeoutMs = initializeTimeoutMs;
     this._sessionSetupTimeoutMs = sessionSetupTimeoutMs;
+    this._onAgentRequest = typeof onAgentRequest === "function" ? onAgentRequest : null;
     this._negotiated = null;
     this._sessions = new Map();
 
     connection.setNotificationHandler((method, params) => this._handleNotification(method, params));
-    connection.setRequestHandler((method, params) => this._handleAgentRequest(method, params));
+    connection.setRequestHandler((method, params, context) => this._handleAgentRequest(method, params, context));
   }
 
   get connection() {
@@ -314,7 +316,9 @@ export class AcpV1Adapter {
       if (isNew) this._sessions.delete(sessionId);
       const acpError = asAcpError(error);
       const details = isPlainObject(acpError.details) ? acpError.details : {};
-      if (acpError.code === ERROR_CODES.AUTH_REQUIRED) throw acpError;
+      if (acpError.code === ERROR_CODES.AUTH_REQUIRED) {
+        throw this._mapSessionResumeError(acpError, "session_resume", "auth_required", sessionId);
+      }
       if (details.jsonrpc_code === -32601) {
         if (canLoad) return this.loadSession(sessionId, sessionCwd, { onUpdate });
         throw this._mapSessionResumeError(acpError, "session_resume", "method_not_found", sessionId);
@@ -454,7 +458,10 @@ export class AcpV1Adapter {
     );
   }
 
-  _handleAgentRequest(method, _params) {
+  _handleAgentRequest(method, params, context) {
+    if (this._onAgentRequest) {
+      return this._onAgentRequest(method, params, context);
+    }
     const safeMethod = typeof method === "string" ? method.slice(0, 128) : "unknown";
     this._connection.reportProtocolIssue(
       "unsupported_request",

@@ -15,6 +15,7 @@ import { ByteTailBuffer, truncateTextBytes } from "./text.mjs";
 const DEFAULT_STDERR_LIMIT_BYTES = 16384;
 const DEFAULT_GRACEFUL_SHUTDOWN_MS = 2000;
 const DEFAULT_KILL_TIMEOUT_MS = 1000;
+const DEFAULT_EXIT_STREAM_DRAIN_MS = 1000;
 
 const ownedChildren = new Set();
 let exitHookInstalled = false;
@@ -83,12 +84,16 @@ export class AcpConnection {
     stderrLimitBytes = DEFAULT_STDERR_LIMIT_BYTES,
     gracefulShutdownMs = DEFAULT_GRACEFUL_SHUTDOWN_MS,
     killTimeoutMs = DEFAULT_KILL_TIMEOUT_MS,
+    exitStreamDrainMs = DEFAULT_EXIT_STREAM_DRAIN_MS,
     spawnImpl = spawn,
     onDiagnostic = null
   } = {}) {
     const normalizedRequestTimeoutMs = requestTimeoutMs === undefined ? DEFAULT_REQUEST_TIMEOUT_MS : requestTimeoutMs;
     const normalizedMaxLineBytes = maxLineBytes === undefined ? DEFAULT_MAX_LINE_BYTES : maxLineBytes;
     validateTransportOptions({ requestTimeoutMs: normalizedRequestTimeoutMs, maxLineBytes: normalizedMaxLineBytes });
+    if (!Number.isFinite(exitStreamDrainMs) || exitStreamDrainMs < 0) {
+      throw new TypeError("exitStreamDrainMs must be a non-negative number");
+    }
 
     const planResult = prepareLaunchPlan(profile, { cwd, env, platform });
     if (!planResult.ok) throw asAcpError(planResult.error);
@@ -109,9 +114,12 @@ export class AcpConnection {
     this._stderrTail = new ByteTailBuffer(stderrLimitBytes);
     this._gracefulShutdownMs = gracefulShutdownMs;
     this._killTimeoutMs = killTimeoutMs;
+    this._exitStreamDrainMs = exitStreamDrainMs;
     this._state = "spawning";
     this._spawned = false;
     this._exitInfo = null;
+    this._pendingExit = null;
+    this._exitConvergePromise = null;
     this._exitListeners = new Set();
     this._diagnosticListeners = new Set();
     this._closePromise = null;
@@ -190,14 +198,7 @@ export class AcpConnection {
         this._handleChildError(error);
       });
       child.once("exit", (code, signal) => {
-        this._finalizeExit({
-          kind: "exit",
-          code: Number.isInteger(code) ? code : null,
-          signal: typeof signal === "string" ? signal : null,
-          errorCode: ERROR_CODES.PROCESS_EXITED,
-          message: `External ACP agent process exited (code ${code ?? "null"}, signal ${signal ?? "null"}).`,
-          reason: "process_exited"
-        });
+        this._handleChildExit(code, signal);
       });
     } catch (error) {
       ownedChildren.delete(child);
@@ -313,7 +314,7 @@ export class AcpConnection {
 
   _handleStreamClosed() {
     // stdout ended or an oversized line was read: tear down the owned process tree.
-    if (this._state === "closed" || this._closePromise) return;
+    if (this._state === "closed" || this._state === "exiting" || this._pendingExit || this._closePromise) return;
     try {
       if (this._child.exitCode === null && this._child.signalCode === null) this._child.kill();
     } catch {
@@ -347,8 +348,68 @@ export class AcpConnection {
     });
   }
 
+  _handleChildExit(code, signal) {
+    if (this._exitInfo || this._pendingExit) return;
+    const descriptor = {
+      kind: "exit",
+      code: Number.isInteger(code) ? code : null,
+      signal: typeof signal === "string" ? signal : null,
+      errorCode: ERROR_CODES.PROCESS_EXITED,
+      message: `External ACP agent process exited (code ${code ?? "null"}, signal ${signal ?? "null"}).`,
+      reason: "process_exited"
+    };
+    this._pendingExit = descriptor;
+    if (this._state !== "closed") this._state = "exiting";
+    this._exitConvergePromise = this._waitForStreamsToSettle().then(() => {
+      if (!this._exitInfo) this._finalizeExit(descriptor);
+    });
+  }
+
+  _waitForStreamsToSettle() {
+    const streams = [this._child.stdout, this._child.stderr].filter(Boolean);
+    const isSettled = (stream) => stream.destroyed || stream.readableEnded === true || stream.closed === true;
+    return new Promise((resolve) => {
+      let remaining = 0;
+      let finished = false;
+      let timer = null;
+      const cleanups = [];
+      const finish = () => {
+        if (finished) return;
+        finished = true;
+        if (timer !== null) clearTimeout(timer);
+        for (const cleanup of cleanups) cleanup();
+        resolve();
+      };
+      for (const stream of streams) {
+        if (isSettled(stream)) continue;
+        remaining += 1;
+        let done = false;
+        const onSettled = () => {
+          if (done) return;
+          done = true;
+          remaining -= 1;
+          if (remaining <= 0) finish();
+        };
+        stream.once("end", onSettled);
+        stream.once("close", onSettled);
+        stream.once("error", onSettled);
+        cleanups.push(() => {
+          stream.off("end", onSettled);
+          stream.off("close", onSettled);
+          stream.off("error", onSettled);
+        });
+      }
+      if (remaining <= 0) {
+        finish();
+        return;
+      }
+      timer = setTimeout(finish, this._exitStreamDrainMs);
+    });
+  }
+
   _finalizeExit({ kind, code, signal, errorCode, message, reason, os_error = null }) {
     if (this._exitInfo) return;
+    this._pendingExit = null;
     const info = Object.freeze({
       kind,
       code: code ?? null,
@@ -456,6 +517,10 @@ export class AcpConnection {
       // SIGKILL is not supported on Windows; child.kill() already requested termination.
     }
     if (await this._waitForExit(250)) return;
+    if (this._pendingExit && this._exitConvergePromise) {
+      await this._exitConvergePromise;
+    }
+    if (this._exitInfo) return;
     this._finalizeExit({
       kind: "forced_close",
       code: null,

@@ -71,7 +71,7 @@ export class JsonRpcTransport {
     this._onClose = typeof onClose === "function" ? onClose : null;
     this._nextId = 1;
     this._pending = new Map();
-    this._pendingIncoming = new Set();
+    this._pendingIncoming = new Map();
     this._buffer = Buffer.alloc(0);
     this._closed = false;
     this._reportedIssueCount = 0;
@@ -470,14 +470,34 @@ export class JsonRpcTransport {
       this.reportProtocolIssue("unsupported_request", method, { onceKey: `unsupported_request:${method}` });
       return;
     }
-    this._pendingIncoming.add(id);
+    if (this._pendingIncoming.has(id)) {
+      this.reportProtocolIssue(
+        "duplicate_request_id",
+        `id=${String(id)}`,
+        { onceKey: `duplicate_request_id:${typeof id}:${String(id)}` }
+      );
+      this._writeError(id, -32600, "Invalid Request: duplicate in-flight request id");
+      return;
+    }
+    const token = Symbol("pendingIncomingRequest");
+    this._pendingIncoming.set(id, token);
     let deferred = false;
     try {
-      const response = await this._onRequest(method, params);
+      const context = Object.freeze({
+        requestId: id,
+        respondResult: (result) => this.respondResult(id, result),
+        respondError: (code, message, data) => this.respondError(id, code, message, data)
+      });
+      const response = await this._onRequest(method, params, context);
+      if (this._pendingIncoming.get(id) !== token) {
+        // The handler already responded through the context, or the transport closed.
+        return;
+      }
       if (response && response.deferred === true) {
         deferred = true;
         return;
       }
+      this._pendingIncoming.delete(id);
       if (response && isPlainObject(response.error) && Number.isInteger(response.error.code)) {
         const errorMessage = typeof response.error.message === "string" && response.error.message.length > 0
           ? response.error.message
@@ -490,9 +510,12 @@ export class JsonRpcTransport {
       }
     } catch (error) {
       this.reportProtocolIssue("request_handler_error", error instanceof Error ? error.message : String(error));
-      this._writeError(id, -32603, "Internal error");
+      if (this._pendingIncoming.get(id) === token) {
+        this._pendingIncoming.delete(id);
+        this._writeError(id, -32603, "Internal error");
+      }
     } finally {
-      if (!deferred) this._pendingIncoming.delete(id);
+      if (!deferred && this._pendingIncoming.get(id) === token) this._pendingIncoming.delete(id);
     }
   }
 }

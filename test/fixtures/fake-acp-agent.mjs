@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
@@ -40,12 +41,26 @@ function notify(method, params) {
   send({ jsonrpc: "2.0", method, params });
 }
 
+function writeAndExit(message, code = 0) {
+  process.stdout.write(`${JSON.stringify(message)}\n`, () => {
+    process.exit(code);
+  });
+}
+
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 if (scenario === "hang") {
   setInterval(() => {}, 1000);
+}
+
+if (scenario === "grandchild-holds-pipes") {
+  const grandchild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 700)"], {
+    stdio: ["ignore", "inherit", "inherit"],
+    windowsHide: true
+  });
+  grandchild.unref();
 }
 
 if (stderrBytes > 0) {
@@ -116,6 +131,30 @@ async function handleMessage(message) {
   const isRequest = id !== undefined && id !== null;
 
   if (method === "initialize") {
+    if (scenario === "exit-after-init-response") {
+      const response = initializeResponse();
+      writeAndExit({ jsonrpc: "2.0", id, result: response.result }, 0);
+      return;
+    }
+    if (scenario === "exit-after-auth-error") {
+      writeAndExit({ jsonrpc: "2.0", id, error: { code: -32000, message: "Authentication required" } }, 0);
+      return;
+    }
+    if (scenario === "exit-after-version-error") {
+      writeAndExit({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32022, message: "Unsupported protocol version", data: { requested: 1, returned: 2 } }
+      }, 0);
+      return;
+    }
+    if (scenario === "grandchild-holds-pipes") {
+      const response = initializeResponse();
+      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result: response.result })}\n`, () => {
+        process.exit(0);
+      });
+      return;
+    }
     if (scenario === "init-auth-error") {
       sendError(id, -32000, "Authentication required");
       return;
@@ -154,6 +193,18 @@ async function handleMessage(message) {
       send({ jsonrpc: "2.0", id: 900, method: "fs/read_text_file", params: { sessionId, path: "/tmp/example" } });
       send({ jsonrpc: "2.0", id: 901, method: "fs/read_text_file", params: { sessionId, path: "/tmp/example-2" } });
     }
+    if (scenario === "agent-permission-request") {
+      send({
+        jsonrpc: "2.0",
+        id: 777,
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: { toolCallId: "call-9" },
+          options: [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }]
+        }
+      });
+    }
     return;
   }
 
@@ -182,6 +233,10 @@ async function handleMessage(message) {
   if (method === "session/resume") {
     if (scenario === "resume-no-response") return;
     if (scenario === "resume-exit") process.exit(7);
+    if (scenario === "resume-auth-error") {
+      sendError(id, -32000, "Authentication required");
+      return;
+    }
     if (scenario === "resume-method-not-found") {
       sendError(id, -32601, "Method not found");
       return;
@@ -206,6 +261,10 @@ async function handleMessage(message) {
     }
     if (scenario === "prompt-error-internal") {
       sendError(id, -32603, "Internal agent failure");
+      return;
+    }
+    if (scenario === "exit-after-prompt-response") {
+      writeAndExit({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } }, 0);
       return;
     }
     if (scenario === "exit-on-prompt") {
