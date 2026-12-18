@@ -181,18 +181,64 @@ test("classifyJsonRpcError maps authentication, version and handshake errors", (
   assert.ok(handshake.message.includes("[REDACTED]") || handshake.message.includes("ACP initialize failed"));
   assert.equal(handshake.message.includes("initSecretValue"), false);
 
-  const plain = classifyJsonRpcError({ code: -32601, message: "Method not found" }, { phase: "session_load", method: "session/load" });
-  assert.equal(plain.code, "protocol_error");
-  assert.equal(plain.retryable, false);
-  assert.equal(plain.details.phase, "session_load");
-  assert.equal(plain.details.method, "session/load");
-  assert.equal(plain.details.jsonrpc_code, -32601);
-  assert.equal(plain.details.agent_message, "Method not found");
+  const methodNotFound = classifyJsonRpcError(
+    { code: -32601, message: "Method not found" },
+    { phase: "session_resume", method: "session/resume" }
+  );
+  assert.equal(methodNotFound.code, "agent_error");
+  assert.equal(methodNotFound.retryable, false);
+  assert.equal(methodNotFound.details.phase, "session_resume");
+  assert.equal(methodNotFound.details.method, "session/resume");
+  assert.equal(methodNotFound.details.jsonrpc_code, -32601);
+  assert.equal(methodNotFound.details.agent_message, "Method not found");
+
+  const invalidParams = classifyJsonRpcError(
+    { code: -32602, message: "Invalid params token=" + "agentParamSecret" },
+    { phase: "turn_running", method: "session/prompt" }
+  );
+  assert.equal(invalidParams.code, "agent_error");
+  assert.equal(invalidParams.retryable, false);
+  assert.equal(invalidParams.details.phase, "turn_running");
+  assert.equal(invalidParams.details.method, "session/prompt");
+  assert.equal(invalidParams.details.jsonrpc_code, -32602);
+  assert.equal(invalidParams.details.agent_message.includes("agentParamSecret"), false);
+  assert.ok(invalidParams.details.agent_message.includes("token=[REDACTED]"));
+  assert.equal(invalidParams.message.includes("agentParamSecret"), false);
+
+  const internalError = classifyJsonRpcError(
+    { code: -32603, message: "Internal error" },
+    { phase: "session_new", method: "session/new" }
+  );
+  assert.equal(internalError.code, "agent_error");
+  assert.equal(internalError.retryable, false);
+  assert.equal(internalError.details.phase, "session_new");
+  assert.equal(internalError.details.method, "session/new");
+  assert.equal(internalError.details.jsonrpc_code, -32603);
+  assert.equal(internalError.details.agent_message, "Internal error");
+
+  const resourceNotFound = classifyJsonRpcError(
+    { code: -32002, message: "Resource not found" },
+    { phase: "session_load", method: "session/load" }
+  );
+  assert.equal(resourceNotFound.code, "agent_error");
+  assert.equal(resourceNotFound.details.jsonrpc_code, -32002);
 
   const malformed = classifyJsonRpcError("not-an-object", { phase: "turn_running", method: "session/prompt" });
   assert.equal(malformed.code, "protocol_error");
   assert.equal(malformed.details.jsonrpc_code, null);
   assert.equal(malformed.details.agent_message, null);
+
+  const malformedErrorObject = classifyJsonRpcError({ code: "oops", message: "broken" }, { phase: "turn_running", method: "session/prompt" });
+  assert.equal(malformedErrorObject.code, "protocol_error");
+  assert.equal(malformedErrorObject.details.jsonrpc_code, null);
+
+  const parseError = classifyJsonRpcError({ code: -32700, message: "Parse error" }, { phase: "turn_running", method: "session/prompt" });
+  assert.equal(parseError.code, "protocol_error");
+  assert.equal(parseError.details.jsonrpc_code, -32700);
+
+  const invalidRequest = classifyJsonRpcError({ code: -32600, message: "Invalid Request" }, { phase: "session_new", method: "session/new" });
+  assert.equal(invalidRequest.code, "protocol_error");
+  assert.equal(invalidRequest.details.jsonrpc_code, -32600);
 });
 
 test("structured errors round-trip through AcpError without leaking unexpected values", () => {

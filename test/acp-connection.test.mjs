@@ -306,6 +306,43 @@ test("launch and spawn failures map to structured errors without touching unrela
   }
 });
 
+test("invalid transport options and post-spawn construction failures do not leak child processes", () => {
+  const tempDir = createTempDir();
+  const trace = path.join(tempDir, "trace.jsonl");
+  try {
+    const baseline = getTrackedProcessCount();
+    for (const options of [{ requestTimeoutMs: 0 }, { requestTimeoutMs: "30" }, { maxLineBytes: 0 }, { maxLineBytes: 1.5 }]) {
+      assert.throws(
+        () => launchAcpConnection({ profile: makeFakeProfile(tempDir, { trace }), cwd: tempDir, ...options }),
+        (error) => error instanceof TypeError
+      );
+      assert.equal(getTrackedProcessCount(), baseline);
+    }
+    assert.equal(fs.existsSync(trace), false);
+
+    let killed = false;
+    const fakeChild = new EventEmitter();
+    fakeChild.stdin = {};
+    fakeChild.stdout = new PassThrough();
+    fakeChild.stderr = new PassThrough();
+    fakeChild.pid = 4242;
+    fakeChild.exitCode = null;
+    fakeChild.signalCode = null;
+    fakeChild.kill = () => {
+      killed = true;
+      return true;
+    };
+    assert.throws(
+      () => launchAcpConnection({ profile: makeFakeProfile(tempDir), cwd: tempDir, spawnImpl: () => fakeChild }),
+      (error) => error instanceof TypeError && error.message.includes("output must be a writable stream")
+    );
+    assert.equal(killed, true);
+    assert.equal(getTrackedProcessCount(), baseline);
+  } finally {
+    removeTempDir(tempDir);
+  }
+});
+
 test("session new, prompt, update routing, prompt validation and cancel behave through the v1 adapter", async () => {
   const tempDir = createTempDir();
   const trace = path.join(tempDir, "trace.jsonl");
@@ -668,64 +705,187 @@ test("authentication errors from session/new and session/prompt map to auth_requ
   }
 });
 
-test("JSON-RPC errors from session methods map to protocol_error with redacted agent messages", async () => {
+test("JSON-RPC errors from session methods map to agent_error with redacted agent messages", async () => {
   const tempDir = createTempDir();
   let adapter = null;
   try {
-    adapter = await connectAcpAgent({
-      profile: makeFakeProfile(tempDir, { scenario: "prompt-error" }),
-      cwd: tempDir,
-      requestTimeoutMs: 3000
-    });
-    const session = await adapter.newSession(tempDir);
-    await assert.rejects(adapter.prompt(session.sessionId, [{ type: "text", text: "hello" }]), (error) => {
-      assert.ok(error instanceof AcpError);
-      assert.equal(error.code, "protocol_error");
-      assert.equal(error.retryable, false);
-      assert.equal(error.details.phase, "turn_running");
-      assert.equal(error.details.method, "session/prompt");
-      assert.equal(error.details.jsonrpc_code, -32602);
-      assert.equal(error.details.agent_message.includes("promptSecretValue"), false);
-      assert.ok(error.details.agent_message.includes("token=[REDACTED]"));
-      assert.equal(error.message.includes("promptSecretValue"), false);
-      return true;
-    });
-    await adapter.shutdown();
+    const cases = [
+      ["prompt-error", -32602],
+      ["prompt-error-internal", -32603]
+    ];
+    for (const [scenario, jsonrpcCode] of cases) {
+      adapter = await connectAcpAgent({
+        profile: makeFakeProfile(tempDir, { scenario }),
+        cwd: tempDir,
+        requestTimeoutMs: 3000
+      });
+      const session = await adapter.newSession(tempDir);
+      await assert.rejects(adapter.prompt(session.sessionId, [{ type: "text", text: "hello" }]), (error) => {
+        assert.ok(error instanceof AcpError);
+        assert.equal(error.code, "agent_error");
+        assert.equal(error.retryable, false);
+        assert.equal(error.details.phase, "turn_running");
+        assert.equal(error.details.method, "session/prompt");
+        assert.equal(error.details.jsonrpc_code, jsonrpcCode);
+        if (jsonrpcCode === -32602) {
+          assert.equal(error.details.agent_message.includes("promptSecretValue"), false);
+          assert.ok(error.details.agent_message.includes("token=[REDACTED]"));
+          assert.equal(error.message.includes("promptSecretValue"), false);
+        } else {
+          assert.equal(error.details.agent_message, "Internal agent failure");
+        }
+        return true;
+      });
+      await adapter.shutdown();
+      adapter = null;
+    }
   } finally {
     await closeSafely(adapter);
     removeTempDir(tempDir);
   }
 });
 
-test("prompt timeouts map to request_timeout and the connection remains usable", async () => {
+test("session/prompt has no wall-clock timeout and a late stopReason still resolves", async () => {
   const tempDir = createTempDir();
   const trace = path.join(tempDir, "trace.jsonl");
   let adapter = null;
   try {
     adapter = await connectAcpAgent({
-      profile: makeFakeProfile(tempDir, { scenario: "slow-prompt", trace, delayMs: 80 }),
+      profile: makeFakeProfile(tempDir, {
+        scenario: "slow-prompt",
+        trace,
+        delayMs: 200,
+        stopReason: "refusal"
+      }),
       cwd: tempDir,
-      requestTimeoutMs: 3000
+      requestTimeoutMs: 60,
+      initializeTimeoutMs: 5000,
+      sessionSetupTimeoutMs: 5000
     });
     const session = await adapter.newSession(tempDir);
-    await assert.rejects(
-      adapter.prompt(session.sessionId, [{ type: "text", text: "slow" }], { timeoutMs: 25 }),
-      (error) => {
-        assert.ok(error instanceof AcpError);
-        assert.equal(error.code, "request_timeout");
-        assert.equal(error.retryable, false);
-        assert.equal(error.details.phase, "turn_running");
-        assert.equal(error.details.method, "session/prompt");
-        assert.equal(error.details.timeout_ms, 25);
-        assert.ok(Number.isInteger(error.details.request_id));
-        return true;
-      }
-    );
+    const started = Date.now();
+    const outcome = await adapter.prompt(session.sessionId, [{ type: "text", text: "slow turn" }]);
+    assert.deepEqual(outcome, { stop_reason: "refusal" });
+    assert.ok(Date.now() - started >= 150);
     assert.equal(adapter.connection.transport.pendingCount, 0);
-    const second = await adapter.newSession(tempDir);
-    assert.equal(second.sessionId, "fake-session-2");
     await adapter.shutdown();
     assert.equal(adapter.connection.exitInfo.code, 0);
+  } finally {
+    await closeSafely(adapter);
+    removeTempDir(tempDir);
+  }
+});
+
+test("session new, load and resume enforce the profile absolute cwd whitelist", async () => {
+  const dirA = createTempDir("bac-acp-a-");
+  const dirB = createTempDir("bac-acp-b-");
+  const trace = path.join(dirA, "trace.jsonl");
+  let adapter = null;
+  try {
+    adapter = await connectAcpAgent({
+      profile: makeFakeProfile(dirA, { trace }),
+      cwd: dirA,
+      requestTimeoutMs: 3000
+    });
+    const outsideCalls = [
+      ["newSession", () => adapter.newSession(dirB)],
+      ["loadSession", () => adapter.loadSession("sess-x", dirB)],
+      ["resumeSession", () => adapter.resumeSession("sess-x", dirB)]
+    ];
+    for (const [label, call] of outsideCalls) {
+      await assert.rejects(call(), (error) => {
+        assert.ok(error instanceof AcpError, label);
+        assert.equal(error.code, "cwd_not_allowed", label);
+        assert.equal(error.retryable, false, label);
+        assert.equal(error.details.reason, "outside_allowed_roots", label);
+        return true;
+      });
+    }
+    const relativeCalls = [
+      ["newSession", () => adapter.newSession("relative/path")],
+      ["loadSession", () => adapter.loadSession("sess-x", "relative/path")],
+      ["resumeSession", () => adapter.resumeSession("sess-x", "relative/path")]
+    ];
+    for (const [label, call] of relativeCalls) {
+      await assert.rejects(call(), (error) => {
+        assert.ok(error instanceof AcpError, label);
+        assert.equal(error.code, "cwd_not_allowed", label);
+        assert.equal(error.details.reason, "cwd_not_absolute", label);
+        return true;
+      });
+    }
+    assert.deepEqual(readTrace(trace).map((message) => message.method), ["initialize"]);
+    assert.equal(adapter.getSession("sess-x"), null);
+    await adapter.shutdown();
+  } finally {
+    await closeSafely(adapter);
+    removeTempDir(dirA);
+    removeTempDir(dirB);
+  }
+});
+
+test("session restore keeps request_timeout and process_exited instead of session_unresumable", async () => {
+  const tempDir = createTempDir();
+  let adapter = null;
+  try {
+    adapter = await connectAcpAgent({
+      profile: makeFakeProfile(tempDir, { scenario: "resume-no-response" }),
+      cwd: tempDir,
+      requestTimeoutMs: 3000,
+      sessionSetupTimeoutMs: 30
+    });
+    await assert.rejects(adapter.resumeSession("sess-resume-timeout", tempDir), (error) => {
+      assert.ok(error instanceof AcpError);
+      assert.equal(error.code, "request_timeout");
+      assert.equal(error.retryable, false);
+      assert.equal(error.details.phase, "session_resume");
+      assert.equal(error.details.method, "session/resume");
+      assert.equal(error.details.timeout_ms, 30);
+      assert.ok(Number.isInteger(error.details.request_id));
+      assert.equal(error.details.session_id, "sess-resume-timeout");
+      return true;
+    });
+    assert.equal(adapter.getSession("sess-resume-timeout"), null);
+    await adapter.shutdown();
+    adapter = null;
+
+    adapter = await connectAcpAgent({
+      profile: makeFakeProfile(tempDir, { scenario: "load-no-response" }),
+      cwd: tempDir,
+      requestTimeoutMs: 3000,
+      sessionSetupTimeoutMs: 30
+    });
+    await assert.rejects(adapter.loadSession("sess-load-timeout", tempDir), (error) => {
+      assert.ok(error instanceof AcpError);
+      assert.equal(error.code, "request_timeout");
+      assert.equal(error.retryable, false);
+      assert.equal(error.details.phase, "session_load");
+      assert.equal(error.details.method, "session/load");
+      assert.equal(error.details.timeout_ms, 30);
+      assert.ok(Number.isInteger(error.details.request_id));
+      assert.equal(error.details.session_id, "sess-load-timeout");
+      return true;
+    });
+    assert.equal(adapter.getSession("sess-load-timeout"), null);
+    await adapter.shutdown();
+    adapter = null;
+
+    adapter = await connectAcpAgent({
+      profile: makeFakeProfile(tempDir, { scenario: "resume-exit" }),
+      cwd: tempDir,
+      requestTimeoutMs: 3000,
+      sessionSetupTimeoutMs: 5000
+    });
+    await assert.rejects(adapter.resumeSession("sess-resume-exit", tempDir), (error) => {
+      assert.ok(error instanceof AcpError);
+      assert.equal(error.code, "process_exited");
+      assert.equal(error.details.phase, "session_resume");
+      assert.equal(error.details.method, "session/resume");
+      assert.equal(error.details.session_id, "sess-resume-exit");
+      return true;
+    });
+    assert.equal(adapter.getSession("sess-resume-exit"), null);
+    await adapter.shutdown();
   } finally {
     await closeSafely(adapter);
     removeTempDir(tempDir);

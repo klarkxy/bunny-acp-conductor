@@ -126,9 +126,25 @@ export function classifyJsonRpcError(rpcError, { phase = null, method = null, se
     );
   }
 
+  if (!isPlainObject(rpcError) || rpcCode === null) {
+    return createError(
+      ERROR_CODES.PROTOCOL_ERROR,
+      "External agent returned a malformed JSON-RPC error response.",
+      { retryable: false, details: baseDetails }
+    );
+  }
+
+  if (rpcCode === -32700 || rpcCode === -32600) {
+    return createError(
+      ERROR_CODES.PROTOCOL_ERROR,
+      `External agent reported a JSON-RPC protocol violation (${rpcCode}) for ${method ?? "request"}.`,
+      { retryable: false, details: baseDetails }
+    );
+  }
+
   return createError(
-    ERROR_CODES.PROTOCOL_ERROR,
-    `External agent returned JSON-RPC error ${rpcCode ?? "unknown"} for ${method ?? "request"}.`,
+    ERROR_CODES.AGENT_ERROR,
+    `External agent returned JSON-RPC error ${rpcCode} for ${method ?? "request"}.`,
     { retryable: false, details: baseDetails }
   );
 }

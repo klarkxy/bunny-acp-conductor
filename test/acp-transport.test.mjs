@@ -172,6 +172,33 @@ test("transport maps request timeout to structured request_timeout and remains u
   }
 });
 
+test("transport request with timeoutMs null stays pending beyond a 30-second default timeout", async (t) => {
+  const h = createHarness({ requestTimeoutMs: 30000 });
+  try {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let settled = false;
+    const pending = h.transport.request(
+      "session/prompt",
+      { sessionId: "s-1", prompt: [{ type: "text", text: "long turn" }] },
+      { phase: "turn_running", timeoutMs: null }
+    );
+    pending.then(
+      () => { settled = true; },
+      () => { settled = true; }
+    );
+    t.mock.timers.tick(31000);
+    await Promise.resolve();
+    assert.equal(settled, false);
+    assert.equal(h.transport.pendingCount, 1);
+    h.input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, result: { stopReason: "end_turn" } })}\n`);
+    assert.deepEqual(await pending, { stopReason: "end_turn" });
+    assert.equal(h.transport.pendingCount, 0);
+  } finally {
+    t.mock.timers.reset();
+    cleanupHarness(h);
+  }
+});
+
 test("transport maps JSON-RPC error responses into structured errors", async () => {
   const h = createHarness({ requestTimeoutMs: 1000 });
   try {

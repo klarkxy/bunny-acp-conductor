@@ -37,20 +37,12 @@ function validateSessionIdValue(sessionId) {
   return sessionId;
 }
 
-function validateCwdValue(cwd) {
-  if (typeof cwd !== "string" || cwd.trim() === "") {
-    throw invalidParams("cwd must be a non-empty string.", { reason: "invalid_cwd" });
-  }
-  return cwd;
-}
-
 export class AcpV1Adapter {
   constructor(connection, {
     clientInfo = CLIENT_INFO,
     clientCapabilities = CLIENT_CAPABILITIES,
     initializeTimeoutMs,
-    sessionSetupTimeoutMs,
-    promptTimeoutMs
+    sessionSetupTimeoutMs
   } = {}) {
     if (!(connection instanceof AcpConnection)) {
       throw new TypeError("AcpV1Adapter requires an AcpConnection instance");
@@ -60,7 +52,6 @@ export class AcpV1Adapter {
     this._clientCapabilities = { ...clientCapabilities };
     this._initializeTimeoutMs = initializeTimeoutMs;
     this._sessionSetupTimeoutMs = sessionSetupTimeoutMs;
-    this._promptTimeoutMs = promptTimeoutMs;
     this._negotiated = null;
     this._sessions = new Map();
 
@@ -190,10 +181,10 @@ export class AcpV1Adapter {
 
   async newSession(cwd) {
     this._requireInitialized();
-    validateCwdValue(cwd);
+    const sessionCwd = this._connection.resolveSessionCwd(cwd);
     const result = await this._connection.request(
       "session/new",
-      { cwd, mcpServers: [] },
+      { cwd: sessionCwd, mcpServers: [] },
       {
         phase: "session_new",
         ...(this._sessionSetupTimeoutMs !== undefined ? { timeoutMs: this._sessionSetupTimeoutMs } : {})
@@ -211,15 +202,20 @@ export class AcpV1Adapter {
         reason: "duplicate_session_id"
       });
     }
-    return this._registerSession(result.sessionId, cwd);
+    return this._registerSession(result.sessionId, sessionCwd);
   }
 
   _mapSessionResumeError(error, phase, reason, sessionId) {
     const acpError = asAcpError(error);
-    if (acpError.code === ERROR_CODES.AUTH_REQUIRED || acpError.code === ERROR_CODES.SESSION_UNRESUMABLE) {
-      return acpError;
-    }
     const causeDetails = isPlainObject(acpError.details) ? acpError.details : {};
+    if (acpError.code !== ERROR_CODES.AGENT_ERROR) {
+      const details = { ...causeDetails };
+      if (!Object.prototype.hasOwnProperty.call(details, "session_id")) details.session_id = sessionId;
+      return new AcpError(createError(acpError.code, acpError.message, {
+        retryable: acpError.retryable,
+        details
+      }));
+    }
     return new AcpError(createError(
       ERROR_CODES.SESSION_UNRESUMABLE,
       `Failed to restore the external session during ${phase}.`,
@@ -229,6 +225,7 @@ export class AcpV1Adapter {
           phase,
           reason,
           capability: null,
+          cause_code: acpError.code,
           jsonrpc_code: Number.isInteger(causeDetails.jsonrpc_code) ? causeDetails.jsonrpc_code : null,
           agent_message: causeDetails.agent_message ?? null,
           session_id: sessionId
@@ -252,7 +249,7 @@ export class AcpV1Adapter {
   async loadSession(sessionId, cwd, { onUpdate = null } = {}) {
     this._requireInitialized();
     validateSessionIdValue(sessionId);
-    validateCwdValue(cwd);
+    const sessionCwd = this._connection.resolveSessionCwd(cwd);
     if (!supportsLoadSession(this._negotiated)) {
       throw new AcpError(createError(
         ERROR_CODES.SESSION_UNRESUMABLE,
@@ -270,9 +267,9 @@ export class AcpV1Adapter {
       ));
     }
     const isNew = !this._sessions.has(sessionId);
-    const session = this._registerSession(sessionId, cwd, { replaying: true, onUpdate });
+    const session = this._registerSession(sessionId, sessionCwd, { replaying: true, onUpdate });
     try {
-      await this._callSessionRestore("session/load", "session_load", sessionId, cwd);
+      await this._callSessionRestore("session/load", "session_load", sessionId, sessionCwd);
       session._replaying = false;
       return session;
     } catch (error) {
@@ -285,7 +282,7 @@ export class AcpV1Adapter {
   async resumeSession(sessionId, cwd, { onUpdate = null } = {}) {
     this._requireInitialized();
     validateSessionIdValue(sessionId);
-    validateCwdValue(cwd);
+    const sessionCwd = this._connection.resolveSessionCwd(cwd);
     const canResume = supportsSessionResume(this._negotiated);
     const canLoad = supportsLoadSession(this._negotiated);
     if (!canResume && !canLoad) {
@@ -306,12 +303,12 @@ export class AcpV1Adapter {
       ));
     }
     if (!canResume) {
-      return this.loadSession(sessionId, cwd, { onUpdate });
+      return this.loadSession(sessionId, sessionCwd, { onUpdate });
     }
     const isNew = !this._sessions.has(sessionId);
-    this._registerSession(sessionId, cwd, { replaying: false, onUpdate });
+    this._registerSession(sessionId, sessionCwd, { replaying: false, onUpdate });
     try {
-      await this._callSessionRestore("session/resume", "session_resume", sessionId, cwd);
+      await this._callSessionRestore("session/resume", "session_resume", sessionId, sessionCwd);
       return this._sessions.get(sessionId);
     } catch (error) {
       if (isNew) this._sessions.delete(sessionId);
@@ -319,7 +316,7 @@ export class AcpV1Adapter {
       const details = isPlainObject(acpError.details) ? acpError.details : {};
       if (acpError.code === ERROR_CODES.AUTH_REQUIRED) throw acpError;
       if (details.jsonrpc_code === -32601) {
-        if (canLoad) return this.loadSession(sessionId, cwd, { onUpdate });
+        if (canLoad) return this.loadSession(sessionId, sessionCwd, { onUpdate });
         throw this._mapSessionResumeError(acpError, "session_resume", "method_not_found", sessionId);
       }
       throw this._mapSessionResumeError(acpError, "session_resume", "resume_failed", sessionId);
@@ -369,20 +366,14 @@ export class AcpV1Adapter {
     return normalized;
   }
 
-  async prompt(sessionId, blocks, options = {}) {
+  async prompt(sessionId, blocks) {
     this._requireInitialized();
     this._requireSession(sessionId);
     const prompt = this._validatePromptBlocks(blocks);
-    const requestOptions = { phase: "turn_running" };
-    if (options.timeoutMs !== undefined) {
-      requestOptions.timeoutMs = options.timeoutMs;
-    } else if (this._promptTimeoutMs !== undefined) {
-      requestOptions.timeoutMs = this._promptTimeoutMs;
-    }
     const result = await this._connection.request(
       "session/prompt",
       { sessionId, prompt },
-      requestOptions
+      { phase: "turn_running", timeoutMs: null }
     );
     if (!isPlainObject(result) || typeof result.stopReason !== "string" || result.stopReason.length === 0) {
       throw protocolError("External agent returned an invalid session/prompt result: stopReason must be a non-empty string.", {

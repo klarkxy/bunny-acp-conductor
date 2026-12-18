@@ -4,7 +4,12 @@ import { ERROR_CODES, createError, isPlainObject } from "../errors.mjs";
 import { createLogger, redactText } from "../log.mjs";
 import { prepareLaunchPlan } from "../profiles.mjs";
 import { AcpError, asAcpError } from "./errors.mjs";
-import { JsonRpcTransport } from "./jsonrpc.mjs";
+import {
+  DEFAULT_MAX_LINE_BYTES,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  JsonRpcTransport,
+  validateTransportOptions
+} from "./jsonrpc.mjs";
 import { ByteTailBuffer, truncateTextBytes } from "./text.mjs";
 
 const DEFAULT_STDERR_LIMIT_BYTES = 16384;
@@ -81,11 +86,25 @@ export class AcpConnection {
     spawnImpl = spawn,
     onDiagnostic = null
   } = {}) {
+    const normalizedRequestTimeoutMs = requestTimeoutMs === undefined ? DEFAULT_REQUEST_TIMEOUT_MS : requestTimeoutMs;
+    const normalizedMaxLineBytes = maxLineBytes === undefined ? DEFAULT_MAX_LINE_BYTES : maxLineBytes;
+    validateTransportOptions({ requestTimeoutMs: normalizedRequestTimeoutMs, maxLineBytes: normalizedMaxLineBytes });
+
     const planResult = prepareLaunchPlan(profile, { cwd, env, platform });
     if (!planResult.ok) throw asAcpError(planResult.error);
     const plan = planResult.plan;
     this.profileId = plan.profile_id;
     this._logger = logger;
+    this._launchProfile = isPlainObject(profile)
+      ? {
+        ...profile,
+        allowed_cwd_roots: Array.isArray(profile.allowed_cwd_roots)
+          ? [...profile.allowed_cwd_roots]
+          : profile.allowed_cwd_roots
+      }
+      : profile;
+    this._launchEnv = env;
+    this._launchPlatform = platform;
     this._secrets = collectSecrets(profile, env, platform, secrets);
     this._stderrTail = new ByteTailBuffer(stderrLimitBytes);
     this._gracefulShutdownMs = gracefulShutdownMs;
@@ -143,42 +162,59 @@ export class AcpConnection {
     ownedChildren.add(child);
     installExitHook();
 
-    this._transport = new JsonRpcTransport({
-      input: child.stdout,
-      output: child.stdin,
-      requestTimeoutMs,
-      maxLineBytes,
-      secrets: this._secrets,
-      profileId: plan.profile_id,
-      logger,
-      onProtocolIssue: (issue) => this._emitDiagnostic(issue),
-      onClose: (error) => this._handleStreamClosed(error)
-    });
-
-    child.stderr.on("data", (chunk) => {
-      this._stderrTail.push(chunk);
-    });
-    child.stderr.on("error", () => {});
-    child.stdout.on("error", () => {});
-    child.stdin.on("error", () => {});
-
-    child.once("spawn", () => {
-      this._spawned = true;
-      if (this._state === "spawning") this._state = "open";
-    });
-    child.once("error", (error) => {
-      this._handleChildError(error);
-    });
-    child.once("exit", (code, signal) => {
-      this._finalizeExit({
-        kind: "exit",
-        code: Number.isInteger(code) ? code : null,
-        signal: typeof signal === "string" ? signal : null,
-        errorCode: ERROR_CODES.PROCESS_EXITED,
-        message: `External ACP agent process exited (code ${code ?? "null"}, signal ${signal ?? "null"}).`,
-        reason: "process_exited"
+    try {
+      this._transport = new JsonRpcTransport({
+        input: child.stdout,
+        output: child.stdin,
+        requestTimeoutMs: normalizedRequestTimeoutMs,
+        maxLineBytes: normalizedMaxLineBytes,
+        secrets: this._secrets,
+        profileId: plan.profile_id,
+        logger,
+        onProtocolIssue: (issue) => this._emitDiagnostic(issue),
+        onClose: (error) => this._handleStreamClosed(error)
       });
-    });
+
+      child.stderr.on("data", (chunk) => {
+        this._stderrTail.push(chunk);
+      });
+      child.stderr.on("error", () => {});
+      child.stdout.on("error", () => {});
+      child.stdin.on("error", () => {});
+
+      child.once("spawn", () => {
+        this._spawned = true;
+        if (this._state === "spawning") this._state = "open";
+      });
+      child.once("error", (error) => {
+        this._handleChildError(error);
+      });
+      child.once("exit", (code, signal) => {
+        this._finalizeExit({
+          kind: "exit",
+          code: Number.isInteger(code) ? code : null,
+          signal: typeof signal === "string" ? signal : null,
+          errorCode: ERROR_CODES.PROCESS_EXITED,
+          message: `External ACP agent process exited (code ${code ?? "null"}, signal ${signal ?? "null"}).`,
+          reason: "process_exited"
+        });
+      });
+    } catch (error) {
+      ownedChildren.delete(child);
+      try {
+        if (typeof child.kill === "function") child.kill();
+      } catch {
+        // Best effort cleanup when transport construction fails after spawn.
+      }
+      for (const stream of [child.stdin, child.stdout, child.stderr]) {
+        try {
+          if (stream && typeof stream.destroy === "function") stream.destroy();
+        } catch {
+          // Stream cleanup is best effort.
+        }
+      }
+      throw error;
+    }
   }
 
   get state() {
@@ -229,6 +265,16 @@ export class AcpConnection {
 
   reportProtocolIssue(type, detail, options) {
     return this._transport.reportProtocolIssue(type, detail, options);
+  }
+
+  resolveSessionCwd(cwd) {
+    const result = prepareLaunchPlan(this._launchProfile, {
+      cwd,
+      env: this._launchEnv,
+      platform: this._launchPlatform
+    });
+    if (!result.ok) throw asAcpError(result.error);
+    return result.plan.cwd;
   }
 
   setNotificationHandler(handler) {

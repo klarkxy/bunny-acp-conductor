@@ -5,6 +5,19 @@ import { AcpError, asAcpError, classifyJsonRpcError } from "./errors.mjs";
 
 export const DEFAULT_MAX_LINE_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
+
+export function validateTransportOptions({
+  requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  maxLineBytes = DEFAULT_MAX_LINE_BYTES
+} = {}) {
+  if (!Number.isFinite(requestTimeoutMs) || requestTimeoutMs <= 0) {
+    throw new TypeError("requestTimeoutMs must be a positive number");
+  }
+  if (!Number.isInteger(maxLineBytes) || maxLineBytes < 1) {
+    throw new TypeError("maxLineBytes must be a positive integer");
+  }
+  return { requestTimeoutMs, maxLineBytes };
+}
 const MAX_DIAGNOSTIC_EXCERPT_CHARS = 256;
 const MAX_REPORTED_ISSUES = 200;
 const MAX_TRACKED_ISSUE_KEYS = 512;
@@ -44,12 +57,7 @@ export class JsonRpcTransport {
   } = {}) {
     if (!input || typeof input.on !== "function") throw new TypeError("input must be a readable stream");
     if (!output || typeof output.write !== "function") throw new TypeError("output must be a writable stream");
-    if (!Number.isFinite(requestTimeoutMs) || requestTimeoutMs <= 0) {
-      throw new TypeError("requestTimeoutMs must be a positive number");
-    }
-    if (!Number.isInteger(maxLineBytes) || maxLineBytes < 1) {
-      throw new TypeError("maxLineBytes must be a positive integer");
-    }
+    validateTransportOptions({ requestTimeoutMs, maxLineBytes });
     this._input = input;
     this._output = output;
     this._requestTimeoutMs = requestTimeoutMs;
@@ -204,7 +212,8 @@ export class JsonRpcTransport {
         )));
         return;
       }
-      const timeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : this._requestTimeoutMs;
+      const noTimeout = timeoutMs === null || timeoutMs === 0 || timeoutMs === Infinity;
+      const timeout = noTimeout ? null : (Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : this._requestTimeoutMs);
       const id = this._nextId;
       this._nextId += 1;
       const pending = {
@@ -214,25 +223,27 @@ export class JsonRpcTransport {
         reject,
         timer: null
       };
-      pending.timer = setTimeout(() => {
-        if (!this._pending.has(id)) return;
-        this._pending.delete(id);
-        reject(new AcpError(createError(
-          ERROR_CODES.REQUEST_TIMEOUT,
-          `ACP request ${method} timed out after ${timeout} ms.`,
-          {
-            retryable: false,
-            details: { phase, method, timeout_ms: timeout, request_id: id }
-          }
-        )));
-      }, timeout);
+      if (timeout !== null) {
+        pending.timer = setTimeout(() => {
+          if (!this._pending.has(id)) return;
+          this._pending.delete(id);
+          reject(new AcpError(createError(
+            ERROR_CODES.REQUEST_TIMEOUT,
+            `ACP request ${method} timed out after ${timeout} ms.`,
+            {
+              retryable: false,
+              details: { phase, method, timeout_ms: timeout, request_id: id }
+            }
+          )));
+        }, timeout);
+      }
       this._pending.set(id, pending);
       const message = { jsonrpc: "2.0", id, method };
       if (params !== undefined) message.params = params;
       try {
         this._writeFrame(message);
       } catch (error) {
-        clearTimeout(pending.timer);
+        if (pending.timer !== null) clearTimeout(pending.timer);
         this._pending.delete(id);
         reject(asAcpError(error));
       }
@@ -284,7 +295,7 @@ export class JsonRpcTransport {
     const pendingEntries = [...this._pending.entries()];
     this._pending.clear();
     for (const [id, pending] of pendingEntries) {
-      clearTimeout(pending.timer);
+      if (pending.timer !== null) clearTimeout(pending.timer);
       const details = {
         ...(isPlainObject(baseError.details) ? baseError.details : {}),
         phase: pending.phase ?? baseError.details?.phase ?? null,
@@ -418,7 +429,7 @@ export class JsonRpcTransport {
         this.reportProtocolIssue("unexpected_response", `id=${String(id)}`, { onceKey: `unexpected_response:${typeof id}:${String(id)}` });
         return;
       }
-      clearTimeout(pending.timer);
+      if (pending.timer !== null) clearTimeout(pending.timer);
       this._pending.delete(id);
       if (hasError) {
         const structured = classifyJsonRpcError(message.error, {

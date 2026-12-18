@@ -11,6 +11,7 @@ const scenario = argValue("--scenario") ?? "normal";
 const tracePath = argValue("--trace");
 const delayMs = Number(argValue("--delay-ms") ?? "0");
 const stderrBytes = Number(argValue("--stderr-bytes") ?? "0");
+const stopReason = argValue("--stop-reason") ?? "end_turn";
 
 function trace(entry) {
   if (!tracePath) return;
@@ -157,6 +158,7 @@ async function handleMessage(message) {
   }
 
   if (method === "session/load") {
+    if (scenario === "load-no-response") return;
     const sessionId = params?.sessionId;
     knownSessions.add(sessionId);
     notify("session/update", {
@@ -178,6 +180,8 @@ async function handleMessage(message) {
   }
 
   if (method === "session/resume") {
+    if (scenario === "resume-no-response") return;
+    if (scenario === "resume-exit") process.exit(7);
     if (scenario === "resume-method-not-found") {
       sendError(id, -32601, "Method not found");
       return;
@@ -200,12 +204,16 @@ async function handleMessage(message) {
       sendError(id, -32602, "Invalid params token=" + "promptSecretValue");
       return;
     }
+    if (scenario === "prompt-error-internal") {
+      sendError(id, -32603, "Internal agent failure");
+      return;
+    }
     if (scenario === "exit-on-prompt") {
       process.exit(7);
     }
     if (scenario === "slow-prompt") {
       await delay(delayMs);
-      sendResult(id, { stopReason: "end_turn" });
+      sendResult(id, { stopReason });
       return;
     }
     const sessionId = params?.sessionId;

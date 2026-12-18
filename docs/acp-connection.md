@@ -16,10 +16,9 @@
 
 ## 传输与诊断
 
-- 每条 JSON-RPC 消息序列化为单行 JSON，以 `
-` 结束；入站同时接受 `\r\n` 行尾。
+- 每条 JSON-RPC 消息序列化为单行 JSON，以 `\n` 结束；入站同时接受 `\r\n` 行尾。
 - 请求 ID 在每个连接内从 1 递增；响应按 ID 匹配，支持乱序响应与跨 chunk 的半行数据。
-- 请求超时返回 `request_timeout`，`details` 包含 `phase`、`method`、`timeout_ms` 与 `request_id`；超时只移除该待处理请求。
+- 控制面与准备阶段请求默认带超时（默认 30s，可用 `requestTimeoutMs` / `initializeTimeoutMs` / `sessionSetupTimeoutMs` 配置），超时返回 `request_timeout`，`details` 包含 `phase`、`method`、`timeout_ms` 与 `request_id`；超时只移除该待处理请求。`timeoutMs: null` 表示不设超时；`session/prompt` 固定使用该模式，按 ADR 不设 turn 墙钟上限，延迟到达的 `stopReason` 继续通过原请求进入既有状态路径。
 - stdout 出现非 JSON、结构非法、超长行（默认 4 MiB）或未知响应 ID 时，记录有界、脱敏的协议诊断事件；超长行同时关闭连接并终止本插件启动的子进程。
 - Agent 发起的请求默认返回 JSON-RPC `-32601`，同一方法只记录一次诊断；后续 Issue 可通过 `connection.setRequestHandler()` 接管 `session/request_permission` 等请求。
 - 日志沿用 `src/log.mjs` 的字段白名单与脱敏器，只记录 `profile_id`、`error_code`、`count` 等诊断字段；prompt 与 Agent 正文不进入日志。
@@ -51,15 +50,17 @@
 
 ## 会话方法封装
 
+`newSession`、`loadSession`、`resumeSession` 的 `cwd` 在发送请求前都通过 profile 的 `allowed_cwd_roots` 绝对路径白名单校验（真实路径解析，与启动校验共用 `prepareLaunchPlan`），非法时返回 `cwd_not_allowed` 且不写线协议请求；通过后发送规范化后的绝对路径。
+
 `AcpV1Adapter` 的方法与能力约束：
 
 | 方法 | 线协议 | 能力要求 | 说明 |
 | - | - | - | - |
-| `newSession(cwd)` | `session/new` 请求 | 基线必需 | 发送 `{ cwd, mcpServers: [] }`，要求返回非空 `sessionId`，注册会话对象。 |
-| `prompt(sessionId, blocks, options)` | `session/prompt` 请求 | 基线必需 | 首版只接受非空 `text` 内容块；返回 `{ stop_reason }`，未知 `stopReason` 按字符串保留。 |
+| `newSession(cwd)` | `session/new` 请求 | 基线必需 | `cwd` 经 profile 白名单校验后发送 `{ cwd, mcpServers: [] }`，要求返回非空 `sessionId`，注册会话对象。 |
+| `prompt(sessionId, blocks)` | `session/prompt` 请求 | 基线必需 | 首版只接受非空 `text` 内容块；不设运行时长超时（`timeoutMs: null`）；返回 `{ stop_reason }`，未知或迟到的 `stopReason` 按字符串保留。 |
 | `cancel(sessionId)` | `session/cancel` 通知 | 基线必需 | 立即写出通知，无响应。 |
-| `loadSession(sessionId, cwd, { onUpdate })` | `session/load` 请求 | `loadSession === true` | 请求期间到达的 `session/update` 以 `replay: true` 路由；失败归类 `session_unresumable`，认证错误保持 `auth_required`。 |
-| `resumeSession(sessionId, cwd, { onUpdate })` | `session/resume` 请求，必要时回退 `session/load` | `sessionCapabilities.resume` 或 `loadSession` | 声明了 `resume` 时优先调用；返回 `-32601` 且声明 `loadSession` 时回退到 `session/load`；两者均未声明时直接返回 `session_unresumable` 且不写线协议请求。 |
+| `loadSession(sessionId, cwd, { onUpdate })` | `session/load` 请求 | `loadSession === true` | `cwd` 经 profile 白名单校验；请求期间到达的 `session/update` 以 `replay: true` 路由；Agent 返回 JSON-RPC 错误时归类 `session_unresumable`；`request_timeout`、`process_exited`、`protocol_error` 与 `auth_required` 保持原错误码并附带 `session_id` 诊断。 |
+| `resumeSession(sessionId, cwd, { onUpdate })` | `session/resume` 请求，必要时回退 `session/load` | `sessionCapabilities.resume` 或 `loadSession` | `cwd` 经 profile 白名单校验；声明了 `resume` 时优先调用；Agent 返回 `-32601` 且声明 `loadSession` 时回退到 `session/load`；两者均未声明时直接返回 `session_unresumable` 且不写线协议请求；准备阶段 `request_timeout` / `process_exited` 保持原错误码并附带 `session_id`。 |
 | `respondPermission(requestId, outcome)` | Agent 请求的响应 | — | 校验 `selected` + `optionId` 或 `cancelled` 两种 outcome，并匹配当前待响应的 Agent 请求 ID。权限策略在 Issue #6 接入。 |
 | `shutdown()` | — | — | 调用 `connection.close()`。 |
 
@@ -72,19 +73,20 @@
 | 错误码 | 触发场景 |
 | - | - |
 | `spawn_failed` | 子进程创建抛错或 spawn 阶段收到 error 事件。 |
-| `agent_unavailable` / `cwd_not_allowed` / `invalid_params` | 启动前 profile、cwd 或参数校验失败。 |
+| `agent_unavailable` / `cwd_not_allowed` / `invalid_params` | 启动前 profile、cwd 或参数校验失败；`session/new`、`session/load`、`session/resume` 的 `cwd` 为相对路径或超出 `allowed_cwd_roots` 时返回 `cwd_not_allowed`。 |
 | `handshake_failed` | `initialize` 返回结构非法或一般 JSON-RPC 错误。 |
 | `protocol_version_unsupported` | 返回的 `protocolVersion` 非 1，或 `-32022` / 版本不匹配错误。 |
 | `auth_required` | `-32000` 认证错误（含 `session/new`、`session/load`、`session/resume`、`session/prompt`）。 |
-| `request_timeout` | 请求在超时预算内未收到响应。 |
+| `request_timeout` | 控制面或准备阶段请求（`initialize`、`session/new`、`session/load`、`session/resume` 等）在超时预算内未收到响应；保留 `phase`、`method`、`timeout_ms`、`request_id`，恢复调用另附 `session_id`。`session/prompt` 不设运行时长超时。 |
 | `process_exited` | 子进程退出、stdout 关闭、超长行关闭或显式关闭连接。 |
-| `protocol_error` | 非 `initialize` 的 JSON-RPC 错误响应、非法结果结构、未知会话 ID 或超长行。 |
-| `session_unresumable` | 能力缺失、`session/resume` 失败且无可用回退、`session/load` 失败。 |
+| `agent_error` | `initialize` 之外的 Agent JSON-RPC 错误响应（如 `-32601`、`-32602`、`-32603`、`-32002`），`details` 携带 `jsonrpc_code` 与脱敏 `agent_message`。 |
+| `protocol_error` | 真正的协议违规：非法 JSON、非法结构、超长行、非法结果结构、JSON-RPC `-32700` / `-32600`、错误对象缺少整数 `code`、或未知会话 ID 等。 |
+| `session_unresumable` | 能力缺失，或恢复阶段 Agent 返回 JSON-RPC 错误且无可用回退（`details` 保留 `cause_code: agent_error`、原 `jsonrpc_code` 与 `session_id`）。 |
 | `unsupported_content_block` | prompt 含非 `text` 内容块。 |
 
 ## 测试与验证
 
-fake ACP Agent 位于 `test/fixtures/fake-acp-agent.mjs`，由 Node 启动并通过 `--scenario` 与 `--trace` 控制行为与记录收到的线协议消息。覆盖场景包括：正常握手与会话、版本 2 拒绝、`-32000` 认证错误、`initialize` 一般错误与版本错误、非法 JSON 行、能力缺失、`session/resume` 回退 `session/load`、会话不存在、prompt 超时、prompt 期间进程退出、异常退出、stderr 洪水脱敏、Agent 发起请求 `-32601`、进程退出钩子清理。
+fake ACP Agent 位于 `test/fixtures/fake-acp-agent.mjs`，由 Node 启动并通过 `--scenario` 与 `--trace` 控制行为与记录收到的线协议消息。覆盖场景包括：正常握手与会话、版本 2 拒绝、`-32000` 认证错误、`initialize` 一般错误与版本错误、非法 JSON 行、能力缺失、`session/resume` 回退 `session/load`、会话不存在、`session/prompt` 超过默认超时与迟到 `stopReason`、`session/new` / `session/load` / `session/resume` 的 `cwd` 越界与相对路径拒绝、`session/resume` / `session/load` 无回包超时与进程退出、`-32602` / `-32603` 错误码、prompt 期间进程退出、异常退出、stderr 洪水脱敏、Agent 发起请求 `-32601`、非法 transport 选项与构造失败不泄漏子进程、进程退出钩子清理。
 
 ```powershell
 # Issue #3 定向测试
