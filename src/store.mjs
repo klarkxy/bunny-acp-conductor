@@ -17,6 +17,8 @@ import {
 } from "./store/migrations.mjs";
 import {
   CONTROL_CHARS,
+  MAX_OUTCOME_LENGTH,
+  MAX_REASON_LENGTH,
   TASK_STATUSES,
   TASK_TERMINAL_STATUSES,
   TASK_TRANSITIONS,
@@ -135,16 +137,6 @@ export function assertSafeDataDir(dataDir, {
       }
     }
   }
-}
-
-function isValidErrorObject(value) {
-  return (
-    isPlainObject(value) &&
-    typeof value.code === "string" && value.code.trim() !== "" &&
-    typeof value.message === "string" && value.message.trim() !== "" &&
-    typeof value.retryable === "boolean" &&
-    isPlainObject(value.details)
-  );
 }
 
 function parseEventLines(raw, taskId) {
@@ -1428,8 +1420,23 @@ export class ConductorStore {
     if (result.forced_cancel !== undefined && result.forced_cancel !== null && typeof result.forced_cancel !== "boolean") {
       errors.push({ path: "$.result.forced_cancel", message: "must be a boolean or null" });
     }
+    if (
+      result.outcome !== undefined &&
+      result.outcome !== null &&
+      (typeof result.outcome !== "string" || result.outcome.length > MAX_OUTCOME_LENGTH || CONTROL_CHARS.test(result.outcome))
+    ) {
+      errors.push({ path: "$.result.outcome", message: `must be a string of at most ${MAX_OUTCOME_LENGTH} characters without control characters or null` });
+    }
+    if (
+      result.reason !== undefined &&
+      result.reason !== null &&
+      (typeof result.reason !== "string" || result.reason.length > MAX_REASON_LENGTH || CONTROL_CHARS.test(result.reason))
+    ) {
+      errors.push({ path: "$.result.reason", message: `must be a string of at most ${MAX_REASON_LENGTH} characters without control characters or null` });
+    }
+    let normalizedResultError = null;
     if (result.error !== undefined && result.error !== null) {
-      normalizeErrorObject(result.error, "$.result.error", errors, { allowNull: true });
+      normalizedResultError = normalizeErrorObject(result.error, "$.result.error", errors, { allowNull: false });
     }
     if (result.finalized_at !== undefined && !validateIsoTimestamp(result.finalized_at)) {
       errors.push({ path: "$.result.finalized_at", message: "must be an ISO-8601 timestamp" });
@@ -1445,10 +1452,11 @@ export class ConductorStore {
           details: { task_id, turn_id }
         });
       }
-      const compatibility = evaluateTurnResult(turn, result);
+      const task = state.tasks[turn.task_id] ?? { status: null };
+      const compatibility = evaluateTurnResult(task, turn, result);
       if (!compatibility.ok) {
         throw validationError(
-          [{ path: "$.result", message: `is incompatible with turn phase ${turn.phase}: ${compatibility.reason}` }],
+          [{ path: "$.result", message: `is incompatible with task status ${task.status} and turn phase ${turn.phase}: ${compatibility.reason}` }],
           "Turn result input is invalid for the current turn state."
         );
       }
@@ -1473,6 +1481,7 @@ export class ConductorStore {
         prompt_delivered: compatibility.normalized.prompt_delivered,
         forced_cancel: compatibility.normalized.forced_cancel,
         stop_reason: compatibility.normalized.stop_reason,
+        error: compatibility.normalized.error ?? normalizedResultError,
         finalized_at: result.finalized_at ?? this.#now()
       };
       await atomicWriteFile(file, `${JSON.stringify(finalized, null, 2)}\n`);
@@ -1524,7 +1533,7 @@ export class ConductorStore {
             details: { task_id: task.task_id, turn_id: turn.turn_id }
           });
         }
-        const compatibility = evaluateTurnResult(turn, result);
+        const compatibility = evaluateTurnResult(task, turn, result);
         if (!compatibility.ok) {
           ignoredResults.push({
             task_id: task.task_id,
@@ -1647,13 +1656,7 @@ export class ConductorStore {
     const promptDelivered = normalized.prompt_delivered;
     const forcedCancel = normalized.forced_cancel;
     const stopReason = normalized.stop_reason;
-    const error = result.error === undefined || result.error === null ? null : clone(result.error);
-    if (error !== null && !isValidErrorObject(error)) {
-      throw new StoreError(STORE_ERROR_CODES.CORRUPT, `Result file for turn ${turn.turn_id} contains an invalid error object.`, {
-        retryable: false,
-        details: { turn_id: turn.turn_id }
-      });
-    }
+    const error = normalized.error === undefined || normalized.error === null ? null : clone(normalized.error);
     turn.phase = status;
     turn.outcome = result.outcome ?? null;
     turn.stop_reason = stopReason;

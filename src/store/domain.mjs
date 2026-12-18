@@ -6,6 +6,8 @@ export const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 export const PROFILE_ID_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
 export const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 export const PROMPT_MAX_BYTES = 256 * 1024;
+export const MAX_OUTCOME_LENGTH = 256;
+export const MAX_REASON_LENGTH = 512;
 
 export const TASK_STATUSES = Object.freeze([
   "created",
@@ -466,8 +468,12 @@ export function validateTurnTransitionInput(input) {
     pushError(errors, "$.to", `must be one of ${TURN_PHASES.join(", ")}`);
   }
   const patch = validatePatchKeys(input.patch, TURN_PATCH_KEYS, errors);
-  if (patch.outcome !== undefined && patch.outcome !== null && typeof patch.outcome !== "string") {
-    pushError(errors, "$.patch.outcome", "must be a string or null");
+  if (
+    patch.outcome !== undefined &&
+    patch.outcome !== null &&
+    (typeof patch.outcome !== "string" || patch.outcome.length > MAX_OUTCOME_LENGTH || CONTROL_CHARS.test(patch.outcome))
+  ) {
+    pushError(errors, "$.patch.outcome", `must be a string of at most ${MAX_OUTCOME_LENGTH} characters without control characters or null`);
   }
   if (patch.stop_reason !== undefined && patch.stop_reason !== null && typeof patch.stop_reason !== "string") {
     pushError(errors, "$.patch.stop_reason", "must be a string or null");
@@ -541,23 +547,21 @@ export function validateRetentionPolicyPatch(patch) {
 }
 
 
-function hasValidErrorShape(value) {
-  return (
-    isPlainObject(value) &&
-    typeof value.code === "string" && value.code.trim() !== "" &&
-    typeof value.message === "string" && value.message.trim() !== ""
-  );
+function resultTaskStatus(task) {
+  if (typeof task === "string") return task;
+  return task && typeof task === "object" ? task.status ?? null : null;
 }
 
-export function evaluateTurnResult(turn, result) {
+export function evaluateTurnResult(task, turn, result) {
   const conflict = (reason) => ({ ok: false, reason });
-  const ok = (status, promptDelivered, forcedCancel, stopReason) => ({
+  const ok = (status, promptDelivered, forcedCancel, stopReason, error) => ({
     ok: true,
     normalized: {
       status,
       prompt_delivered: promptDelivered,
       forced_cancel: forcedCancel,
-      stop_reason: stopReason
+      stop_reason: stopReason,
+      error: error ?? null
     }
   });
   if (!isPlainObject(result) || !TASK_TERMINAL_STATUSES.has(result.status)) {
@@ -574,13 +578,35 @@ export function evaluateTurnResult(turn, result) {
   if (result.stop_reason !== undefined && result.stop_reason !== null && typeof result.stop_reason !== "string") {
     return conflict("invalid_result_stop_reason");
   }
+  if (
+    result.outcome !== undefined &&
+    result.outcome !== null &&
+    (typeof result.outcome !== "string" || result.outcome.length > MAX_OUTCOME_LENGTH || CONTROL_CHARS.test(result.outcome))
+  ) {
+    return conflict("invalid_result_outcome");
+  }
+  if (
+    result.reason !== undefined &&
+    result.reason !== null &&
+    (typeof result.reason !== "string" || result.reason.length > MAX_REASON_LENGTH || CONTROL_CHARS.test(result.reason))
+  ) {
+    return conflict("invalid_result_reason");
+  }
+  let normalizedError = null;
   const hasError = result.error !== undefined && result.error !== null;
-  if (hasError && !hasValidErrorShape(result.error)) return conflict("invalid_result_error");
+  if (hasError) {
+    const errorErrors = [];
+    normalizedError = normalizeErrorObject(result.error, "$.result.error", errorErrors, { allowNull: false });
+    if (errorErrors.length > 0 || normalizedError === null) return conflict("invalid_result_error");
+  }
 
   const status = result.status;
   const phase = turn.phase;
+  const taskStatus = resultTaskStatus(task);
+
   if (TURN_TERMINAL_PHASES.has(phase)) {
     if (phase !== status) return conflict("turn_terminal_status_mismatch");
+    if (taskStatus !== phase) return conflict("task_status_terminal_mismatch");
     if (result.prompt_delivered !== undefined && result.prompt_delivered !== turn.prompt_delivered) {
       return conflict("result_prompt_delivered_mismatch");
     }
@@ -590,31 +616,44 @@ export function evaluateTurnResult(turn, result) {
     if (result.stop_reason !== undefined && (result.stop_reason ?? null) !== (turn.stop_reason ?? null)) {
       return conflict("result_stop_reason_mismatch");
     }
-    return ok(status, turn.prompt_delivered, turn.forced_cancel ?? null, turn.stop_reason ?? null);
+    return ok(
+      status,
+      turn.prompt_delivered,
+      turn.forced_cancel ?? null,
+      turn.stop_reason ?? null,
+      hasError ? normalizedError : (turn.error ? structuredClone(turn.error) : null)
+    );
   }
 
   if (phase === "prepared") {
     if (status === "failed") {
+      if (!["created", "starting"].includes(taskStatus)) {
+        return conflict("prepared_failed_incompatible_with_task_status");
+      }
       if (!hasError) return conflict("failed_result_requires_error");
       if (result.prompt_delivered !== undefined && result.prompt_delivered !== false) {
         return conflict("prepared_turn_cannot_report_prompt_delivered");
       }
       if (result.forced_cancel !== undefined && result.forced_cancel !== null) return conflict("result_forced_cancel_mismatch");
       if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
-      return ok("failed", false, null, null);
+      return ok("failed", false, null, null, normalizedError);
     }
     if (status === "cancelled") {
+      if (taskStatus !== "cancelling") return conflict("prepared_cancelled_requires_cancelling_task");
       if (result.forced_cancel !== true) return conflict("pre_dispatch_cancel_result_requires_forced_cancel");
       if (result.prompt_delivered !== undefined && result.prompt_delivered !== false) {
         return conflict("prepared_turn_cannot_report_prompt_delivered");
       }
       if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
-      return ok("cancelled", false, true, null);
+      return ok("cancelled", false, true, null, normalizedError);
     }
     return conflict("result_status_incompatible_with_prepared_turn");
   }
 
   if (phase === "dispatching") {
+    if (!["starting", "running", "cancelling"].includes(taskStatus)) {
+      return conflict("dispatching_result_incompatible_with_task_status");
+    }
     if (status !== "unknown" && status !== "interrupted") {
       return conflict("result_status_incompatible_with_dispatching_turn");
     }
@@ -623,10 +662,13 @@ export function evaluateTurnResult(turn, result) {
     }
     if (result.forced_cancel !== undefined && result.forced_cancel !== null) return conflict("result_forced_cancel_mismatch");
     if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
-    return ok(status, "unknown", null, null);
+    return ok(status, "unknown", null, null, normalizedError);
   }
 
   if (phase === "dispatched") {
+    if (!["running", "cancelling"].includes(taskStatus)) {
+      return conflict("dispatched_result_incompatible_with_task_status");
+    }
     if (status === "completed") {
       if (!VALID_STOP_REASONS.includes(result.stop_reason)) return conflict("completed_result_requires_valid_stop_reason");
       if (result.prompt_delivered !== undefined && result.prompt_delivered !== true) {
@@ -634,7 +676,7 @@ export function evaluateTurnResult(turn, result) {
       }
       if (result.forced_cancel !== undefined && result.forced_cancel !== null) return conflict("result_forced_cancel_mismatch");
       if (hasError) return conflict("completed_result_must_not_have_error");
-      return ok("completed", true, null, result.stop_reason);
+      return ok("completed", true, null, result.stop_reason, null);
     }
     if (status === "cancelled") {
       if (typeof result.forced_cancel !== "boolean") return conflict("cancelled_result_requires_forced_cancel");
@@ -643,13 +685,14 @@ export function evaluateTurnResult(turn, result) {
           return conflict("confirmed_cancel_requires_prompt_delivered_true");
         }
         if (result.stop_reason !== "cancelled") return conflict("confirmed_cancel_requires_cancelled_stop_reason");
-        return ok("cancelled", true, false, "cancelled");
+        return ok("cancelled", true, false, "cancelled", normalizedError);
       }
+      if (taskStatus !== "cancelling") return conflict("dispatched_forced_cancel_requires_cancelling_task");
       if (result.prompt_delivered !== undefined && result.prompt_delivered !== "unknown") {
         return conflict("forced_cancel_requires_unknown_prompt_delivery");
       }
       if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
-      return ok("cancelled", "unknown", true, null);
+      return ok("cancelled", "unknown", true, null, normalizedError);
     }
     if (status === "failed") {
       if (!hasError) return conflict("failed_result_requires_error");
@@ -658,7 +701,7 @@ export function evaluateTurnResult(turn, result) {
       }
       if (result.forced_cancel !== undefined && result.forced_cancel !== null) return conflict("result_forced_cancel_mismatch");
       if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
-      return ok("failed", true, null, null);
+      return ok("failed", true, null, null, normalizedError);
     }
     if (status === "unknown" || status === "interrupted") {
       if (result.prompt_delivered !== undefined && result.prompt_delivered !== "unknown") {
@@ -666,7 +709,7 @@ export function evaluateTurnResult(turn, result) {
       }
       if (result.forced_cancel !== undefined && result.forced_cancel !== null) return conflict("result_forced_cancel_mismatch");
       if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
-      return ok(status, "unknown", null, null);
+      return ok(status, "unknown", null, null, normalizedError);
     }
     return conflict("result_status_incompatible_with_dispatched_turn");
   }

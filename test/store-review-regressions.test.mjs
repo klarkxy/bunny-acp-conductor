@@ -659,3 +659,391 @@ test("event retention rewrite stays ordered with superseded task cleanup", async
   }).task_id, current.task.task_id);
   assert.ok(indexKey.length > 0);
 });
+
+test("API-written results with compact error objects recover across repeated restarts without store_corrupt", async (t) => {
+  const compactError = { code: "agent_error", message: "boom" };
+  const normalizedError = { code: "agent_error", message: "boom", retryable: false, details: {} };
+  const spawnError = { code: "spawn_failed", message: "no spawn" };
+  const normalizedSpawnError = { code: "spawn_failed", message: "no spawn", retryable: false, details: {} };
+
+  // dispatched + failed crash window
+  const dirDispatched = tempDir(t);
+  const storeA = await openStore({ dataDir: dirDispatched, now: makeClock() });
+  const dispatched = await storeA.createTask(makeInput({ bunny_task_id: "task-compact-dispatched", idempotency_key: "idem-compact-dispatched" }));
+  await storeA.transitionTask({ task_id: dispatched.task.task_id, to: "starting" });
+  await storeA.bindSession({ task_id: dispatched.task.task_id, external_session_id: "sess-compact-dispatched" });
+  await storeA.transitionTurn({ turn_id: dispatched.turn.turn_id, to: "dispatching" });
+  await storeA.transitionTurn({ turn_id: dispatched.turn.turn_id, to: "dispatched" });
+  const writtenA = await storeA.writeTurnResult({
+    task_id: dispatched.task.task_id,
+    turn_id: dispatched.turn.turn_id,
+    result: { status: "failed", error: compactError }
+  });
+  assert.deepEqual(writtenA.error, normalizedError);
+  assert.equal(writtenA.prompt_delivered, true);
+  const storedA = JSON.parse(fs.readFileSync(storeA.paths.resultFile(dispatched.turn.turn_id), "utf8"));
+  assert.deepEqual(storedA.error, normalizedError);
+  await storeA.close();
+
+  const inspectA = await openStore({ dataDir: dirDispatched, now: makeClock(), recoverOnOpen: false });
+  const reportA = await inspectA.recoverOnStartup();
+  assert.deepEqual(reportA.ignored_results, []);
+  assert.equal(reportA.recovered.find((entry) => entry.turn_id === dispatched.turn.turn_id).action, "recovered_from_result");
+  assert.equal(inspectA.getTurn(dispatched.turn.turn_id).phase, "failed");
+  assert.equal(inspectA.getTurn(dispatched.turn.turn_id).prompt_delivered, true);
+  assert.deepEqual(inspectA.getTurn(dispatched.turn.turn_id).error, normalizedError);
+  assert.equal(inspectA.getTask(dispatched.task.task_id).status, "failed");
+  assert.deepEqual(inspectA.getTask(dispatched.task.task_id).last_error, normalizedError);
+  assert.deepEqual(inspectA.readTurnResult(dispatched.turn.turn_id).error, normalizedError);
+  await inspectA.close();
+  for (let restart = 0; restart < 2; restart += 1) {
+    const reopened = await openStore({ dataDir: dirDispatched, now: makeClock() });
+    assert.equal(reopened.getTurn(dispatched.turn.turn_id).phase, "failed");
+    assert.equal(reopened.getTask(dispatched.task.task_id).status, "failed");
+    await reopened.close();
+  }
+
+  // prepared + failed crash window
+  const dirPrepared = tempDir(t);
+  const storeB = await openStore({ dataDir: dirPrepared, now: makeClock() });
+  const prepared = await storeB.createTask(makeInput({ bunny_task_id: "task-compact-prepared", idempotency_key: "idem-compact-prepared" }));
+  await storeB.transitionTask({ task_id: prepared.task.task_id, to: "starting" });
+  const writtenB = await storeB.writeTurnResult({
+    task_id: prepared.task.task_id,
+    turn_id: prepared.turn.turn_id,
+    result: { status: "failed", error: spawnError }
+  });
+  assert.deepEqual(writtenB.error, normalizedSpawnError);
+  assert.equal(writtenB.prompt_delivered, false);
+  assert.equal(writtenB.forced_cancel, null);
+  const storedB = JSON.parse(fs.readFileSync(storeB.paths.resultFile(prepared.turn.turn_id), "utf8"));
+  assert.deepEqual(storedB.error, normalizedSpawnError);
+  await storeB.close();
+
+  const inspectB = await openStore({ dataDir: dirPrepared, now: makeClock(), recoverOnOpen: false });
+  const reportB = await inspectB.recoverOnStartup();
+  assert.deepEqual(reportB.ignored_results, []);
+  assert.equal(reportB.recovered.find((entry) => entry.turn_id === prepared.turn.turn_id).action, "recovered_from_result");
+  assert.equal(inspectB.getTurn(prepared.turn.turn_id).phase, "failed");
+  assert.equal(inspectB.getTurn(prepared.turn.turn_id).prompt_delivered, false);
+  assert.deepEqual(inspectB.getTurn(prepared.turn.turn_id).error, normalizedSpawnError);
+  assert.equal(inspectB.getTask(prepared.task.task_id).status, "failed");
+  assert.equal(inspectB.getTask(prepared.task.task_id).prompt_delivered, false);
+  assert.deepEqual(inspectB.getTask(prepared.task.task_id).last_error, normalizedSpawnError);
+  await inspectB.close();
+  for (let restart = 0; restart < 2; restart += 1) {
+    const reopened = await openStore({ dataDir: dirPrepared, now: makeClock() });
+    assert.equal(reopened.getTurn(prepared.turn.turn_id).phase, "failed");
+    assert.equal(reopened.getTask(prepared.task.task_id).status, "failed");
+    await reopened.close();
+  }
+
+  // hand-planted result file with a compact error object is normalized during recovery as well
+  const dirHandPlanted = tempDir(t);
+  const storeC = await openStore({ dataDir: dirHandPlanted, now: makeClock() });
+  const handPlanted = await storeC.createTask(makeInput({ bunny_task_id: "task-compact-hand", idempotency_key: "idem-compact-hand" }));
+  await storeC.transitionTask({ task_id: handPlanted.task.task_id, to: "starting" });
+  await storeC.bindSession({ task_id: handPlanted.task.task_id, external_session_id: "sess-compact-hand" });
+  await storeC.transitionTurn({ turn_id: handPlanted.turn.turn_id, to: "dispatching" });
+  await storeC.transitionTurn({ turn_id: handPlanted.turn.turn_id, to: "dispatched" });
+  fs.writeFileSync(storeC.paths.resultFile(handPlanted.turn.turn_id), JSON.stringify({
+    schemaVersion: 1,
+    task_id: handPlanted.task.task_id,
+    turn_id: handPlanted.turn.turn_id,
+    status: "failed",
+    error: compactError,
+    finalized_at: "2026-12-19T06:10:00.000Z"
+  }, null, 2) + "\n");
+  await storeC.close();
+  const reopenedC = await openStore({ dataDir: dirHandPlanted, now: makeClock(), recoverOnOpen: false });
+  const reportC = await reopenedC.recoverOnStartup();
+  assert.deepEqual(reportC.ignored_results, []);
+  assert.equal(reopenedC.getTurn(handPlanted.turn.turn_id).phase, "failed");
+  assert.deepEqual(reopenedC.getTurn(handPlanted.turn.turn_id).error, normalizedError);
+  assert.deepEqual(reopenedC.getTask(handPlanted.task.task_id).last_error, normalizedError);
+  await reopenedC.close();
+  const restartedC = await openStore({ dataDir: dirHandPlanted, now: makeClock() });
+  assert.equal(restartedC.getTask(handPlanted.task.task_id).status, "failed");
+  await restartedC.close();
+});
+
+test("result compatibility enforces task status for prepared and dispatched turns", async (t) => {
+  const store = await openStore({ dataDir: tempDir(t), now: makeClock() });
+  t.after(() => store.close());
+
+  // API write rejection: cancelling + prepared cannot accept a failed result
+  const cancelling = await store.createTask(makeInput({ bunny_task_id: "task-api-cancelling-prepared", idempotency_key: "idem-api-cancelling-prepared" }));
+  await store.transitionTask({ task_id: cancelling.task.task_id, to: "starting" });
+  await store.bindSession({ task_id: cancelling.task.task_id, external_session_id: "sess-api-cancelling-prepared" });
+  await store.transitionTask({ task_id: cancelling.task.task_id, to: "cancelling" });
+  const cancellingFailed = await expectCode(
+    store.writeTurnResult({
+      task_id: cancelling.task.task_id,
+      turn_id: cancelling.turn.turn_id,
+      result: { status: "failed", error: sampleError({ code: "spawn_failed", message: "late failure" }) }
+    }),
+    STORE_ERROR_CODES.VALIDATION_FAILED
+  );
+  assert.match(cancellingFailed.details.errors[0].message, /prepared_failed_incompatible_with_task_status/);
+  assert.equal(fs.existsSync(store.paths.resultFile(cancelling.turn.turn_id)), false);
+  assert.equal(store.getTurn(cancelling.turn.turn_id).phase, "prepared");
+  assert.equal(store.getTask(cancelling.task.task_id).status, "cancelling");
+
+  // API write rejection: starting/created + prepared cannot accept a pre-dispatch cancelled result
+  const starting = await store.createTask(makeInput({ bunny_task_id: "task-api-starting-prepared", idempotency_key: "idem-api-starting-prepared" }));
+  await store.transitionTask({ task_id: starting.task.task_id, to: "starting" });
+  const startingCancelled = await expectCode(
+    store.writeTurnResult({
+      task_id: starting.task.task_id,
+      turn_id: starting.turn.turn_id,
+      result: { status: "cancelled", forced_cancel: true, prompt_delivered: false, stop_reason: null }
+    }),
+    STORE_ERROR_CODES.VALIDATION_FAILED
+  );
+  assert.match(startingCancelled.details.errors[0].message, /prepared_cancelled_requires_cancelling_task/);
+  assert.equal(fs.existsSync(store.paths.resultFile(starting.turn.turn_id)), false);
+
+  // API write rejection: running + dispatched cannot accept forced_cancel=true
+  const running = await store.createTask(makeInput({ bunny_task_id: "task-api-running-dispatched", idempotency_key: "idem-api-running-dispatched" }));
+  await store.transitionTask({ task_id: running.task.task_id, to: "starting" });
+  await store.bindSession({ task_id: running.task.task_id, external_session_id: "sess-api-running-dispatched" });
+  await store.transitionTurn({ turn_id: running.turn.turn_id, to: "dispatching" });
+  await store.transitionTurn({ turn_id: running.turn.turn_id, to: "dispatched" });
+  const forcedCancelRejected = await expectCode(
+    store.writeTurnResult({
+      task_id: running.task.task_id,
+      turn_id: running.turn.turn_id,
+      result: { status: "cancelled", forced_cancel: true, prompt_delivered: "unknown", stop_reason: null }
+    }),
+    STORE_ERROR_CODES.VALIDATION_FAILED
+  );
+  assert.match(forcedCancelRejected.details.errors[0].message, /dispatched_forced_cancel_requires_cancelling_task/);
+  assert.equal(fs.existsSync(store.paths.resultFile(running.turn.turn_id)), false);
+  assert.equal(store.getTask(running.task.task_id).status, "running");
+  assert.equal(store.getTurn(running.turn.turn_id).phase, "dispatched");
+
+  // Legal agent-confirmed cancellation while running stays accepted
+  const confirmed = await store.createTask(makeInput({ bunny_task_id: "task-api-confirmed-running", idempotency_key: "idem-api-confirmed-running" }));
+  await store.transitionTask({ task_id: confirmed.task.task_id, to: "starting" });
+  await store.bindSession({ task_id: confirmed.task.task_id, external_session_id: "sess-api-confirmed-running" });
+  await store.transitionTurn({ turn_id: confirmed.turn.turn_id, to: "dispatching" });
+  await store.transitionTurn({ turn_id: confirmed.turn.turn_id, to: "dispatched" });
+  const confirmedResult = await store.writeTurnResult({
+    task_id: confirmed.task.task_id,
+    turn_id: confirmed.turn.turn_id,
+    result: { status: "cancelled", forced_cancel: false, prompt_delivered: true, stop_reason: "cancelled" }
+  });
+  assert.equal(confirmedResult.forced_cancel, false);
+  assert.equal(confirmedResult.prompt_delivered, true);
+
+  // Hand-planted cancelling + prepared failed result is ignored and normal recovery restores pre-dispatch cancellation.
+  const dirCancel = tempDir(t);
+  const cancelStore = await openStore({ dataDir: dirCancel, now: makeClock() });
+  const cancellingTask = await cancelStore.createTask(makeInput({ bunny_task_id: "task-hand-cancelling-prepared", idempotency_key: "idem-hand-cancelling-prepared" }));
+  await cancelStore.transitionTask({ task_id: cancellingTask.task.task_id, to: "starting" });
+  await cancelStore.bindSession({ task_id: cancellingTask.task.task_id, external_session_id: "sess-hand-cancelling-prepared" });
+  await cancelStore.transitionTask({ task_id: cancellingTask.task.task_id, to: "cancelling" });
+  fs.writeFileSync(cancelStore.paths.resultFile(cancellingTask.turn.turn_id), JSON.stringify({
+    schemaVersion: 1,
+    task_id: cancellingTask.task.task_id,
+    turn_id: cancellingTask.turn.turn_id,
+    status: "failed",
+    error: sampleError({ code: "spawn_failed", message: "late failure" }),
+    finalized_at: "2026-12-19T06:10:00.000Z"
+  }, null, 2) + "\n");
+  await cancelStore.close();
+  const cancelReopened = await openStore({ dataDir: dirCancel, now: makeClock(), recoverOnOpen: false });
+  t.after(() => cancelReopened.close());
+  const cancelReport = await cancelReopened.recoverOnStartup();
+  assert.equal(cancelReport.ignored_results.length, 1);
+  assert.equal(cancelReport.ignored_results[0].reason, "prepared_failed_incompatible_with_task_status");
+  const cancelAction = cancelReport.recovered.find((entry) => entry.turn_id === cancellingTask.turn.turn_id);
+  assert.equal(cancelAction.action, "recovered_pre_dispatch_cancel");
+  assert.equal(cancelAction.status, "cancelled");
+  assert.equal(cancelAction.reason, "conductor_restarted_during_cancel");
+  const cancelledTurn = cancelReopened.getTurn(cancellingTask.turn.turn_id);
+  const cancelledTask = cancelReopened.getTask(cancellingTask.task.task_id);
+  assert.equal(cancelledTurn.phase, "cancelled");
+  assert.equal(cancelledTurn.forced_cancel, true);
+  assert.equal(cancelledTurn.prompt_delivered, false);
+  assert.equal(cancelledTurn.stop_reason, null);
+  assert.equal(cancelledTurn.error, null);
+  assert.equal(cancelledTask.status, "cancelled");
+  assert.equal(cancelledTask.prompt_delivered, false);
+  assert.ok(cancelReopened.getBinding(cancellingTask.task.task_id));
+  const follow = await cancelReopened.followUp({
+    task_id: cancellingTask.task.task_id,
+    idempotency_key: "follow-after-cancelled-recovery",
+    prompt_sha256: sha("follow-after-cancelled-recovery"),
+    prompt_bytes: 5,
+    prompt_summary: "next"
+  });
+  assert.equal(follow.reused, false);
+  assert.equal(follow.turn.seq, 2);
+
+  // Hand-planted starting + prepared cancelled result is ignored; normal recovery fails the task before dispatch.
+  const dirStarting = tempDir(t);
+  const startingStore = await openStore({ dataDir: dirStarting, now: makeClock() });
+  const startingTask = await startingStore.createTask(makeInput({ bunny_task_id: "task-hand-starting-prepared", idempotency_key: "idem-hand-starting-prepared" }));
+  await startingStore.transitionTask({ task_id: startingTask.task.task_id, to: "starting" });
+  fs.writeFileSync(startingStore.paths.resultFile(startingTask.turn.turn_id), JSON.stringify({
+    schemaVersion: 1,
+    task_id: startingTask.task.task_id,
+    turn_id: startingTask.turn.turn_id,
+    status: "cancelled",
+    forced_cancel: true,
+    prompt_delivered: false,
+    stop_reason: null,
+    finalized_at: "2026-12-19T06:10:00.000Z"
+  }, null, 2) + "\n");
+  await startingStore.close();
+  const startingReopened = await openStore({ dataDir: dirStarting, now: makeClock(), recoverOnOpen: false });
+  t.after(() => startingReopened.close());
+  const startingReport = await startingReopened.recoverOnStartup();
+  assert.equal(startingReport.ignored_results.length, 1);
+  assert.equal(startingReport.ignored_results[0].reason, "prepared_cancelled_requires_cancelling_task");
+  assert.equal(startingReopened.getTurn(startingTask.turn.turn_id).phase, "failed");
+  assert.equal(startingReopened.getTurn(startingTask.turn.turn_id).prompt_delivered, false);
+  assert.equal(startingReopened.getTurn(startingTask.turn.turn_id).forced_cancel, null);
+  assert.equal(startingReopened.getTurn(startingTask.turn.turn_id).reason, "conductor_restarted_before_dispatch");
+  assert.equal(startingReopened.getTask(startingTask.task.task_id).status, "failed");
+
+  // Hand-planted running + dispatched forced-cancel result is ignored; normal recovery converges to interrupted.
+  const dirRunning = tempDir(t);
+  const runningStore = await openStore({ dataDir: dirRunning, now: makeClock() });
+  const runningTask = await runningStore.createTask(makeInput({ bunny_task_id: "task-hand-running-dispatched", idempotency_key: "idem-hand-running-dispatched" }));
+  await runningStore.transitionTask({ task_id: runningTask.task.task_id, to: "starting" });
+  await runningStore.bindSession({ task_id: runningTask.task.task_id, external_session_id: "sess-hand-running-dispatched" });
+  await runningStore.transitionTurn({ turn_id: runningTask.turn.turn_id, to: "dispatching" });
+  await runningStore.transitionTurn({ turn_id: runningTask.turn.turn_id, to: "dispatched" });
+  fs.writeFileSync(runningStore.paths.resultFile(runningTask.turn.turn_id), JSON.stringify({
+    schemaVersion: 1,
+    task_id: runningTask.task.task_id,
+    turn_id: runningTask.turn.turn_id,
+    status: "cancelled",
+    forced_cancel: true,
+    prompt_delivered: "unknown",
+    stop_reason: null,
+    finalized_at: "2026-12-19T06:10:00.000Z"
+  }, null, 2) + "\n");
+  await runningStore.close();
+  const runningReopened = await openStore({ dataDir: dirRunning, now: makeClock(), recoverOnOpen: false });
+  t.after(() => runningReopened.close());
+  const runningReport = await runningReopened.recoverOnStartup();
+  assert.equal(runningReport.ignored_results.length, 1);
+  assert.equal(runningReport.ignored_results[0].reason, "dispatched_forced_cancel_requires_cancelling_task");
+  assert.equal(runningReopened.getTurn(runningTask.turn.turn_id).phase, "interrupted");
+  assert.equal(runningReopened.getTurn(runningTask.turn.turn_id).prompt_delivered, "unknown");
+  assert.equal(runningReopened.getTurn(runningTask.turn.turn_id).reason, "conductor_restarted_while_running");
+  assert.equal(runningReopened.getTask(runningTask.task.task_id).status, "interrupted");
+
+  // Legal cancelling + dispatched forced-cancel result written through the API is still recovered.
+  const dirForced = tempDir(t);
+  const forcedStore = await openStore({ dataDir: dirForced, now: makeClock() });
+  const forcedTask = await forcedStore.createTask(makeInput({ bunny_task_id: "task-legal-cancelling-dispatched", idempotency_key: "idem-legal-cancelling-dispatched" }));
+  await forcedStore.transitionTask({ task_id: forcedTask.task.task_id, to: "starting" });
+  await forcedStore.bindSession({ task_id: forcedTask.task.task_id, external_session_id: "sess-legal-cancelling-dispatched" });
+  await forcedStore.transitionTurn({ turn_id: forcedTask.turn.turn_id, to: "dispatching" });
+  await forcedStore.transitionTurn({ turn_id: forcedTask.turn.turn_id, to: "dispatched" });
+  await forcedStore.transitionTask({ task_id: forcedTask.task.task_id, to: "cancelling" });
+  const forcedWritten = await forcedStore.writeTurnResult({
+    task_id: forcedTask.task.task_id,
+    turn_id: forcedTask.turn.turn_id,
+    result: { status: "cancelled", forced_cancel: true, prompt_delivered: "unknown", stop_reason: null }
+  });
+  assert.equal(forcedWritten.forced_cancel, true);
+  assert.equal(forcedWritten.prompt_delivered, "unknown");
+  await forcedStore.close();
+  const forcedReopened = await openStore({ dataDir: dirForced, now: makeClock(), recoverOnOpen: false });
+  t.after(() => forcedReopened.close());
+  const forcedReport = await forcedReopened.recoverOnStartup();
+  assert.deepEqual(forcedReport.ignored_results, []);
+  assert.equal(forcedReopened.getTurn(forcedTask.turn.turn_id).phase, "cancelled");
+  assert.equal(forcedReopened.getTurn(forcedTask.turn.turn_id).forced_cancel, true);
+  assert.equal(forcedReopened.getTurn(forcedTask.turn.turn_id).prompt_delivered, "unknown");
+  assert.equal(forcedReopened.getTask(forcedTask.task.task_id).status, "cancelled");
+});
+
+test("result outcome and reason types and lengths share the schema boundary", async (t) => {
+  const store = await openStore({ dataDir: tempDir(t), now: makeClock() });
+  t.after(() => store.close());
+  const created = await store.createTask(makeInput({ bunny_task_id: "task-result-schema", idempotency_key: "idem-result-schema" }));
+  await store.transitionTask({ task_id: created.task.task_id, to: "starting" });
+  await store.bindSession({ task_id: created.task.task_id, external_session_id: "sess-result-schema" });
+  await store.transitionTurn({ turn_id: created.turn.turn_id, to: "dispatching" });
+  await store.transitionTurn({ turn_id: created.turn.turn_id, to: "dispatched" });
+
+  for (const [field, badValue] of [
+    ["outcome", "x".repeat(257)],
+    ["outcome", "line\nbreak"],
+    ["outcome", 7],
+    ["reason", "x".repeat(513)],
+    ["reason", "tab\there"],
+    ["reason", false]
+  ]) {
+    const error = await expectCode(
+      store.writeTurnResult({
+        task_id: created.task.task_id,
+        turn_id: created.turn.turn_id,
+        result: { status: "completed", stop_reason: "end_turn", prompt_delivered: true, [field]: badValue }
+      }),
+      STORE_ERROR_CODES.VALIDATION_FAILED
+    );
+    assert.equal(error.details.errors[0].path, `$.result.${field}`);
+  }
+  assert.equal(fs.existsSync(store.paths.resultFile(created.turn.turn_id)), false);
+
+  const transitionError = await expectCode(
+    store.transitionTurn({
+      turn_id: created.turn.turn_id,
+      to: "completed",
+      patch: { stop_reason: "end_turn", outcome: "x".repeat(257) }
+    }),
+    STORE_ERROR_CODES.VALIDATION_FAILED
+  );
+  assert.equal(transitionError.details.errors[0].path, "$.patch.outcome");
+  assert.equal(store.getTurn(created.turn.turn_id).phase, "dispatched");
+
+  const maxLengthsAccepted = await store.writeTurnResult({
+    task_id: created.task.task_id,
+    turn_id: created.turn.turn_id,
+    result: {
+      status: "completed",
+      stop_reason: "end_turn",
+      prompt_delivered: true,
+      outcome: "o".repeat(256),
+      reason: "r".repeat(512)
+    }
+  });
+  assert.equal(maxLengthsAccepted.outcome.length, 256);
+  assert.equal(maxLengthsAccepted.reason.length, 512);
+
+  // Hand-planted result files with invalid outcome/reason are ignored during recovery, then normal recovery applies.
+  const dir = tempDir(t);
+  const handStore = await openStore({ dataDir: dir, now: makeClock() });
+  const hand = await handStore.createTask(makeInput({ bunny_task_id: "task-hand-result-schema", idempotency_key: "idem-hand-result-schema" }));
+  await handStore.transitionTask({ task_id: hand.task.task_id, to: "starting" });
+  await handStore.bindSession({ task_id: hand.task.task_id, external_session_id: "sess-hand-result-schema" });
+  await handStore.transitionTurn({ turn_id: hand.turn.turn_id, to: "dispatching" });
+  await handStore.transitionTurn({ turn_id: hand.turn.turn_id, to: "dispatched" });
+  fs.writeFileSync(handStore.paths.resultFile(hand.turn.turn_id), JSON.stringify({
+    schemaVersion: 1,
+    task_id: hand.task.task_id,
+    turn_id: hand.turn.turn_id,
+    status: "completed",
+    stop_reason: "end_turn",
+    prompt_delivered: true,
+    outcome: "x".repeat(300),
+    reason: "bad\nreason",
+    finalized_at: "2026-12-19T06:10:00.000Z"
+  }, null, 2) + "\n");
+  await handStore.close();
+  const handReopened = await openStore({ dataDir: dir, now: makeClock(), recoverOnOpen: false });
+  t.after(() => handReopened.close());
+  const report = await handReopened.recoverOnStartup();
+  assert.equal(report.ignored_results.length, 1);
+  assert.equal(report.ignored_results[0].reason, "invalid_result_outcome");
+  assert.equal(handReopened.getTurn(hand.turn.turn_id).phase, "interrupted");
+  assert.equal(handReopened.getTurn(hand.turn.turn_id).prompt_delivered, "unknown");
+  assert.equal(handReopened.getTask(hand.task.task_id).status, "interrupted");
+});
