@@ -102,14 +102,14 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 6. **Agent-Bridge 最新版的幂等说明与其实现不一致**：最新 Fei-Craft 代码将 `request_id` 绑定持久化到 `state.json`，而 MCP 工具说明仍称重启丢失；旧快照 klarkxy/Agent-Bridge 的绑定确实只在内存。本项目以自身持久化幂等键契约为准，不以 Agent-Bridge 文档或实现作为幂等保证。
 7. **本地插件 MCP server 的运行环境细节**：官方文档说明 stdio `command` 取 PATH、`args` 相对包内脚本、`timeout` 毫秒；未明确说明 MCP 子进程的默认 cwd、是否注入插件数据目录环境变量、Node 最低版本。首版按“相对 `args` 以包根解析、数据目录由 `BUNNY_ACP_DATA_DIR` 或默认目录确定”设计，并要求实现 Issue #2 在本机实测并记录。
 8. **官方离线校验命令**：官方提交指南描述服务端脚本校验，本机 `mcode plugin` 只提供安装/启停/列表/市场子命令；本地自动扫描的诊断信息与自检脚本需在实现阶段补充记录。
-9. **ACP 官方站点的 `skills.md` 页面为空**：Skill 规范以插件提交指南第 4 节与本机 `local-plugin-v1.md` 为准。
+9. **MiniMax Code 官方文档的 `skills.md` 页面为空**（<https://agent.minimax.io/docs/code/agents/skills.md> 仅标题、无正文）：Skill 规范以插件提交指南第 4 节与本机 `local-plugin-v1.md` 为准。
 
 ## 3. 首版范围与非目标
 
 ### 3.1 首版范围（In scope）
 
 - ACP v1 连接层：按 profile 启动/复用外部 Agent 子进程，JSON-RPC 2.0 over stdio 成帧，`initialize`、能力协商、`session/new`、`session/load`、`session/resume`、`session/prompt`、`session/update`、`session/cancel`、`session/request_permission`、错误与超时映射。
-- Agent profile 配置模型与启动前校验：命令、参数、环境变量白名单、允许的 cwd 根、权限 allowlist、取消宽限期、请求超时、并发上限。
+- Agent profile 配置模型与启动前校验：命令、参数、环境变量白名单、允许的 cwd 根、权限 allowlist、取消宽限期、准备阶段总时限、并发上限。
 - 领域模型、持久化映射、幂等键、单任务单 in-flight turn、崩溃恢复、事件流与终态结果固化。
 - MCP stdio 工具面（10 个工具）、统一响应/错误结构、通用 Skill。
 - fail-closed 权限策略与 allowlist、最小 `clientCapabilities`、未支持方法的明确协议错误。
@@ -126,7 +126,7 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 - **向外部 Agent 注入 MCP servers**：`session/new`、`load`、`resume` 的 `mcpServers` 固定传空数组 `[]`。
 - **外部 Agent 原生任务、记忆、内部状态的同步或读取**：不解析其配置、数据库、会话文件、日志或私有协议。
 - **自动路由、自动切换 Agent、自动重试/自动重放 prompt、自动验收/质量评分**：均归 Bunny 决策或后续版本。
-- **turn 级停滞/墙钟超时自动取消**：首版不启用（Issue #9 的可选项按本 ADR 裁定为首版不做）；只保留取消宽限期与 setup/取消请求超时。
+- **turn 级停滞/墙钟超时自动取消**：首版不启用（Issue #9 的可选项按本 ADR 裁定为首版不做）；只保留准备阶段总时限 `setup_timeout_ms`、取消宽限期 `cancel_grace_ms` 与固定强制终止时限。
 - **凭据存储与认证流程**：插件不保存、不注入凭据，不调用 `authenticate`；需要认证时返回可读错误。
 - **安装/启用插件、修改 MiniMax Code 配置、发布 Release 或上架**：属于后续人工/发布步骤，Issue #1 不执行。
 
@@ -152,11 +152,11 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 | 实体 | 主键与关系 | 关键字段 | 说明 |
 | - | - | - | - |
 | **BunnyRef** | 逻辑引用；`bunny_item_id` + `bunny_task_id` | 两个不透明非空字符串（各 ≤ 128 字符，禁止控制字符） | 由 Bunny 提供；插件不解析、不生成、不映射到文件路径。 |
-| **AgentProfile** | `profile_id`（配置内唯一） | `display_name`、`command`、`args[]`、`env_passthrough[]`、`env{}`、`allowed_cwd_roots[]`、`permission`、`cancel_grace_ms`、`request_timeout_ms`、`max_concurrent_turns` | 用户维护在 `config.json`，随插件包提供示例；启动前整体校验。凭据不写入 profile。 |
-| **ConductorTask** | `task_id` 主键；唯一约束 `(bunny_item_id, bunny_task_id, idempotency_key)` | `bunny_item_id`、`bunny_task_id`、`agent_profile_id`、`cwd`、`idempotency_key`、`request_fingerprint`、`status`、`current_turn_id`、`last_event_seq`、`cancel_requested_at`、`created_at`、`updated_at`、`last_error` | 一个 conductor task 绑定一个外部会话，可顺序执行多个 turn。 |
+| **AgentProfile** | `profile_id`（配置内唯一） | `display_name`、`command`、`args[]`、`env_passthrough[]`、`env{}`、`allowed_cwd_roots[]`、`permission`、`cancel_grace_ms`、`setup_timeout_ms`、`max_concurrent_turns` | 用户维护在 `config.json`，随插件包提供示例；启动前整体校验。凭据不写入 profile。 |
+| **ConductorTask** | `task_id` 主键；唯一约束 `(bunny_item_id, bunny_task_id, idempotency_key)` | `bunny_item_id`、`bunny_task_id`、`agent_profile_id`、`cwd`、`idempotency_key`、`request_fingerprint`、`status`、`current_turn_id`、`last_event_seq`、`cancel_requested_at`、`created_at`、`updated_at`、`last_error`、`superseded_by_task_id` | 一个 conductor task 绑定一个外部会话，可顺序执行多个 turn；`superseded_by_task_id` 仅用于预派发失败的创建重试替代关系。 |
 | **ExternalBinding** | `task_id` 主键且外键 1:1 | `external_session_id`、`agent_profile_id`、`cwd`、`protocol_version`（恒为 1）、`agent_info`、`capabilities_snapshot`（`load_session`、`session_resume`、`prompt_capabilities`）、`last_turn_seq`、`created_at` | 外部会话 ID 只来自 `session/new` 响应；恢复能力来自最近一次 `initialize` 能力位。 |
-| **Turn** | `turn_id` 主键；`(task_id, seq)` 唯一 | `task_id`、`seq`（从 1 递增）、`external_session_id`、`idempotency_key`（同 task 内唯一）、`jsonrpc_request_id`（仅当前连接有效）、`prompt_sha256`、`prompt_bytes`、`prompt_summary`（脱敏限长）、`phase`（`prepared` / `dispatched` / 终态）、`outcome`、`stop_reason`、`prompt_delivered`（`false` / `true` / `unknown`）、`error`、`started_at`、`dispatched_at`、`finished_at`、`forced_cancel` | prompt 在发送前必须已持久化为 `prepared`；写入传输层后标记 `dispatched`。 |
-| **Event** | `(task_id, seq)` 单调递增 | `seq`、`ts`、`turn_id`（可为空）、`type`、`payload`、`replay`（是否为 `session/load` 重放）、`truncated`、`unknown` | 游标即 `seq`；未知 `sessionUpdate` 以 `unknown_update` 原样存档（限长）。 |
+| **Turn** | `turn_id` 主键；`(task_id, seq)` 唯一 | `task_id`、`seq`（从 1 递增）、`external_session_id`、`idempotency_key`（同 task 内唯一）、`jsonrpc_request_id`（仅当前连接有效）、`prompt_sha256`、`prompt_bytes`、`prompt_summary`（脱敏限长）、`phase`（`prepared` / `dispatching` / `dispatched` / 终态）、`outcome`、`stop_reason`、`prompt_delivered`（`false` / `true` / `unknown`）、`error`、`started_at`、`dispatching_at`、`dispatched_at`、`finished_at`、`forced_cancel` | prompt 在发送前先持久化 `prepared`；写入任何字节前先持久化 `dispatching`（不可逆提交点）；写入 stdin 完成后持久化 `dispatched`。`forced_cancel=true` 表示 Agent 未以 stopReason `cancelled` 确认、由插件终止自有子进程（含 `starting` 预派发取消与 `running` 宽限期超时），`false` 表示 Agent 明确确认取消。 |
+| **Event** | `(task_id, seq)` 单调递增 | `seq`、`ts`、`turn_id`（可为空）、`type`、`payload`、`replay`（是否为 `session/load` 重放）、`late`（是否 turn 终态后到达）、`truncated`、`unknown` | 游标即 `seq`；未知 `sessionUpdate` 以 `unknown_update` 原样存档（限长）；迟到事件 `turn_id=null`、`late=true`。 |
 | **TurnResult** | `(task_id, turn_id)` 1:1 | `outcome`、`stop_reason`、`output_text`、`tool_calls[]`（ID、名称/类型、状态、涉及路径摘要）、`usage`、`duration_ms`、`diagnostics`、`finalized_at` | 仅在 turn 终态固化、此后不可变；重复读取结果一致。 |
 | **PermissionAudit** | 记录为事件 | 请求摘要（`toolCallId`、`kind`、限长 `title`、`locations` 前缀）、命中规则 ID 或 `default_deny`、决策（选中 `optionId`/`kind` 或 `cancelled`）、task/turn、时间 | 不记录完整命令与敏感内容；用于审计与结果诊断。 |
 
@@ -174,11 +174,11 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 | `env` | 对象（字符串→字符串），可选 | 仅放非敏感常量（如代理地址）；所有值注册进脱敏表；禁止放密钥。 |
 | `allowed_cwd_roots` | 非空绝对路径数组 | 会话 `cwd` 经规范化（解析符号链接）后必须位于其中任一目录内。 |
 | `permission` | `{ "default": "deny", "allow": [rule...] }` | `default` 首版只接受 `"deny"`；每条 rule 见第 8 节。 |
-| `cancel_grace_ms` | 整数，1,000–300,000 | 默认 10,000；发送 `session/cancel` 后等待 Agent 确认的上限。 |
-| `request_timeout_ms` | 整数，1,000–600,000 | 默认 30,000；用于 `initialize`、`session/new`、`session/load`、`session/resume`、取消请求等待等控制面调用；不用于 `session/prompt` 的运行时长。 |
+| `cancel_grace_ms` | 整数，1,000–300,000 | 默认 10,000；取消被接受后后台等待 Agent 以 `cancelled` stopReason 确认的上限；不阻塞 `acp_cancel_task` 返回。 |
+| `setup_timeout_ms` | 整数，1,000–90,000 | 默认 30,000；单次 `acp_create_task`/`acp_follow_up` 准备阶段的总墙钟预算（进程启动 + `initialize` + `session/new`/`session/load`/`session/resume` + prompt 写入前准备）。预算耗尽且 turn 尚未进入 `dispatching` → `failed`（`prompt_delivered=false`）；进入 `dispatching` 后不再受该预算约束，也不限制 `session/prompt` 运行时长。上限 90,000ms 保证同步工具调用落在 MCP 120,000ms 超时内。 |
 | `max_concurrent_turns` | 整数，1–64 | 默认 4；同一 profile 下并行 in-flight turn 上限。 |
 
-全局 `settings` 可覆盖：`stderr_tail_bytes`（默认 16,384）、`max_event_bytes`（默认 65,536，单事件载荷上限）、`max_events_per_task`（默认 20,000，超出后保留首尾并标记截断）、`result_page_default_chars`（默认 30,000）、`result_page_max_chars`（上限 60,000）、`transcript_page_default`（默认 100）、`transcript_page_max`（上限 500）、`log_max_bytes`（默认 5 MiB，滚动保留 3 个文件）。
+全局 `settings` 可覆盖：`stderr_tail_bytes`（默认 16,384）、`max_event_bytes`（默认 65,536，单事件载荷上限）、`max_events_per_task`（默认 20,000；超出后裁剪最早的连续前缀并推进 `earliest_available_seq`，保留后缀连续无空洞，被裁前缀通过 gap 元数据显式报告，见第 9.5 节）、`result_page_default_chars`（默认 30,000）、`result_page_max_chars`（上限 60,000）、`transcript_page_default`（默认 100）、`transcript_page_max`（上限 500）、`log_max_bytes`（默认 5 MiB，滚动保留 3 个文件）。
 
 ## 6. 状态机与不确定终态
 
@@ -189,41 +189,45 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 | 状态 | 类别 | 含义 | 允许 `acp_follow_up` |
 | - | - | - | - |
 | `created` | 进行前 | conductor task 已持久化，尚未开始会话准备/派发。 | 否 |
-| `starting` | 进行中 | 正在拉起 Agent 进程、握手与准备会话（`session/new` 或恢复 `load/resume`），尚未写入 `session/prompt`。 | 否 |
-| `running` | 进行中 | 当前 turn 的 `session/prompt` 已写入传输层，等待终态响应；流式 `session/update` 持续写入事件流。 | 否 |
-| `cancelling` | 进行中 | 已接受取消请求，已发送 `session/cancel`，等待 Agent 以 `cancelled` stopReason 响应，或等待宽限期后强制收尾。 | 否 |
+| `starting` | 进行中 | 正在拉起 Agent 进程、握手与准备会话（`session/new` 或恢复 `load/resume`）；当前 turn 处于 `prepared`（确定未写入）或 `dispatching`（写入中，投递不确定）。 | 否 |
+| `running` | 进行中 | 当前 turn 已持久化 `dispatched`，`session/prompt` 请求帧写入完成并等待终态响应；流式 `session/update` 持续写入事件流。 | 否 |
+| `cancelling` | 进行中 | 已接受取消请求，后台按阶段收尾：`starting` 预派发阶段不发送 `session/cancel`，直接终止自有子进程；`dispatching`/`running` 阶段发送 `session/cancel` 并等待 Agent 以 `cancelled` stopReason 响应，或宽限期后强制收尾。 | 否 |
 | `completed` | 明确终态 | 当前 turn 收到合法 `session/prompt` 结果，stopReason 为 `end_turn`、`max_tokens`、`max_turn_requests` 或 `refusal`。 | **是** |
-| `cancelled` | 明确终态 | 取消完成：`forced_cancel=false`（Agent 确认 `cancelled`）或 `forced_cancel=true`（宽限期后终止本插件拥有的子进程树并确认退出）。 | 仅 `forced_cancel=false` 时允许 |
-| `failed` | 明确终态 | 有确定结论的失败：准备阶段/派发前失败（`prompt_delivered=false`），或派发后收到明确 JSON-RPC 错误响应（`prompt_delivered=true`）。 | 否 |
-| `interrupted` | 不确定终态 | 插件进程退出/重启恢复时，发现已持久化且 `dispatched` 但没有终态的 turn。 | 否 |
-| `unknown` | 不确定终态 | 进程存活期间派发后失去可观测结果：子进程异常退出、连接中断、响应不可解析、取消强制终止无法确认退出等。 | 否 |
+| `cancelled` | 明确终态 | 取消完成：`forced_cancel=false`（Agent 返回 stopReason `cancelled` 确认，`prompt_delivered=true`）；或 `forced_cancel=true`（Agent 未确认、由插件终止自有子进程：`starting` 预派发取消时 `prompt_delivered=false`；`running` 宽限期后强制终止时 `prompt_delivered=unknown`）。 | 存在 ExternalBinding 且（`forced_cancel=false` 或预派发取消 `prompt_delivered=false`）时允许；其余不允许 |
+| `failed` | 明确终态 | 有确定结论的失败：准备阶段/派发前失败（`prompt_delivered=false`），包括续派 `session_unresumable` 与恢复检出的无 turn 不完整状态；或派发后收到明确 JSON-RPC 错误响应（`prompt_delivered=true`）。 | 否 |
+| `interrupted` | 不确定终态 | 插件进程退出/重启恢复时，发现 turn 已处于 `dispatching` 或 `dispatched` 但没有终态（`prompt_delivered=unknown`）。 | 否 |
+| `unknown` | 不确定终态 | 进程存活期间在 `dispatching` 之后无法确认投递或失去可观测结果：写 stdin 失败/部分写入、子进程异常退出、连接中断、响应不可解析、取消强制终止无法确认退出等。 | 否 |
 
 ### 6.2 状态转换
 
 | 从 | 到 | 触发条件 | 说明 |
 | - | - | - | - |
-| （新建） | `created` | `acp_create_task` 校验通过并按幂等键新建 | task 记录先落盘。 |
-| `created` | `starting` | 开始准备进程/连接/会话，或 `acp_follow_up` 从允许终态进入下一 turn | 每个 turn 开始前先持久化 turn 记录（`prepared`）。 |
-| `created` / `starting` | `failed` | 进程启动、`initialize`、版本协商、会话 setup 失败，或 prompt 在写入前被拒绝/校验失败 | `prompt_delivered=false`，确定未投递。 |
-| `starting` | `running` | `session/prompt` 请求帧已写入子进程 stdin，turn 标记 `dispatched` | 写入后任何无终态响应的失败都进入不确定态。 |
+| （新建） | `created` | `acp_create_task` 校验通过并按幂等键新建 | 单次原子状态提交同时落盘 task 与首个 turn（`prepared`，`seq=1`）；不存在已持久化但无 turn 的 `created`/`starting` task。 |
+| `created` | `starting` | 开始准备进程/连接/会话，或 `acp_follow_up` 从允许终态进入下一 turn | 开始准备前 turn 已为 `prepared`；`acp_follow_up` 在同一原子提交中创建新 turn（`prepared`）并将 task 置 `starting`。 |
+| `created` / `starting` | `failed` | 进程启动、`initialize`、版本协商、会话 setup/恢复失败（含 `session_unresumable`），或 prompt 在进入 `dispatching` 前被拒绝/校验失败/超过 `setup_timeout_ms` | `prompt_delivered=false`；turn 终态 `failed`，task `failed`，释放 in-flight 槽位与自有进程；不新建会话、不改绑定。 |
+| `starting` | `unknown` | turn 已持久化 `dispatching` 后，写 stdin 失败/部分写入或持久化 `dispatched` 失败 | `prompt_delivered=unknown`、`retry_safe=false`；按不确定终态收尾，不重发。 |
+| `starting` | `running` | `session/prompt` 请求帧完整写入 stdin 并 flush 后，turn 持久化 `dispatched` | 写入前必须先持久化 `dispatching`；从 `dispatching` 起任何无终态响应的失败都进入不确定终态。 |
 | `running` | `completed` | 收到 `session/prompt` 合法结果，stopReason ∈ {`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`} | `prompt_delivered=true`；保留原始 stopReason。 |
-| `running` | `cancelled` | 收到 `session/prompt` 结果 stopReason=`cancelled`（或取消后对应 `-32800`） | `forced_cancel=false`。 |
+| `running` | `cancelled` | 收到 `session/prompt` 结果 stopReason=`cancelled`（或取消后对应 `-32800`） | `forced_cancel=false`、`prompt_delivered=true`。 |
 | `running` | `failed` | 收到 `session/prompt` 的 JSON-RPC 错误响应 | `prompt_delivered=true`；记录 ACP 错误码与失败阶段。 |
-| `running` | `unknown` | 派发后子进程退出、连接断开、stdout 非法/不可解析、写入中断等 | `prompt_delivered=unknown`；不重放。 |
-| `running` / `starting` | `cancelling` | `acp_cancel_task` 首次被调用 | `starting` 阶段尚未派发 prompt，发送取消后无需等待 Agent 确认，可直接终止本插件子进程并转 `cancelled`（`prompt_delivered=false`）。 |
-| `cancelling` | `cancelled` | 收到 prompt 响应 stopReason=`cancelled`；或宽限期到期后终止本插件拥有的子进程树并确认退出（`forced_cancel=true`） | 强制取消记录 `stop_reason=null`、`forced=true` 与诊断。 |
-| `cancelling` | `unknown` | 宽限期强制终止无法确认退出，或等待取消期间进程/连接丢失且无终态响应 | 记录诊断；不重放。 |
-| 任意进行中（`created`/`starting`/`running`/`cancelling`） | `interrupted` | 插件重启恢复时发现已 `dispatched` 的未完成 turn | 若已有固化结果文件则按结果恢复为对应终态；否则 `interrupted`。 |
-| `created` / `starting` | `failed` | 插件重启恢复时发现尚未派发（`prepared`）的 turn | `prompt_delivered=false`，原因 `conductor_restarted_before_dispatch`。 |
-| `completed` / `cancelled`（仅 `forced_cancel=false`） | `starting` | 合法的 `acp_follow_up`（同 task 下一个 turn） | 再次走准备与会话恢复流程；失败/不确定状态不允许续派。 |
+| `running` | `unknown` | 派发后子进程退出、连接断开、stdout 非法/不可解析等 | `prompt_delivered=unknown`；不重放。 |
+| `created` / `running` / `starting`（含 `prepared`、`dispatching`） | `cancelling` | `acp_cancel_task` 首次被调用并被接受 | 工具立即返回 `cancelling`；后台按本节“取消执行细节”处理。 |
+| `cancelling`（预派发） | `cancelled` | `starting`/`created` 且 turn 未进入 `dispatching`：无进程或终止本插件拥有的子进程并确认退出 | 不发送 `session/cancel`；`forced_cancel=true`、`prompt_delivered=false`、`stop_reason=null`；仅当已有 ExternalBinding 时允许后续 follow-up。 |
+| `cancelling`（已派发/写入中） | `cancelled` | 收到 prompt 响应 stopReason=`cancelled`（`forced_cancel=false`）；或宽限期到期后终止自有子进程树并确认退出（`forced_cancel=true`） | Agent 确认时 `prompt_delivered=true`；宽限强制终止时 `prompt_delivered=unknown`、`stop_reason=null`、`retry_safe=false`，不允许后续 follow-up。 |
+| `cancelling` | `unknown` | 强制终止无法确认退出，或等待取消期间进程/连接丢失且无终态响应 | 记录诊断；不重放。 |
+| 任意进行中（`created`/`starting`/`running`/`cancelling`） | `interrupted` | 插件重启恢复时发现 turn 处于 `dispatching` 或 `dispatched` 且没有终态 | 若已有固化结果文件则按结果恢复为对应终态；否则 `interrupted`、`prompt_delivered=unknown`、`retry_safe=false`，原因 `conductor_restarted_during_dispatch` 或 `conductor_restarted_while_running`。 |
+| `created` / `starting` | `failed` | 插件重启恢复时发现 turn 处于 `prepared`（从未进入 `dispatching`） | 确定未写入，`prompt_delivered=false`，原因 `conductor_restarted_before_dispatch`；释放槽位。 |
+| `created` / `starting` | `failed` | 插件重启恢复时发现 task 没有可对应的 turn（防御性处理不完整状态） | `error.code=conductor_state_incomplete`、`prompt_delivered=false`、`retry_safe=true`；不生成外部会话，释放槽位；同幂等键同指纹的创建重试按第 9.3 节安全重试。 |
+| `completed` / 符合续派资格的 `cancelled` | `starting` | 合法的 `acp_follow_up`（同 task 下一个 turn） | 同原子提交创建新 turn（`prepared`）并置 `starting`；失败/不确定终态与不满足资格的取消不允许续派。 |
 
 补充规则：
 
-- **终态不可改写**：turn 一旦到达明确或不确定终态，状态与 `TurnResult` 固化，后续迟到的 `session/update` 不再进入该 turn 的结果或状态，只作为 task 级迟到事件记录（`turn_id=null`，标记 `late=true`）。
-- **投递确定性**：只有 prompt 请求帧在写入前失败才记 `prompt_delivered=false`；请求帧写入后，只有收到明确的 `session/prompt` 结果或 JSON-RPC 错误响应才记 `prompt_delivered=true`；其余一律 `unknown`。不把“连接断开”“进程退出”推断为未投递。
+- **终态不可改写**：turn 一旦到达明确或不确定终态，状态与 `TurnResult` 固化，后续迟到的 `session/update` 不再进入该 turn 的结果或状态，只作为 task 级迟到事件记录（`turn_id=null`、`late=true`，Event 实体与 `acp_list_events` 均返回该字段）。
+- **投递确定性**：仅当 turn 停留在 `prepared`（`dispatching` 尚未落盘）时失败，才记 `prompt_delivered=false`（`failed`）。`dispatching` 一旦持久化即为不可逆提交点：此后无论实际是否写入 stdin、写入多少，只要没有收到明确的 `session/prompt` 结果或 JSON-RPC 错误响应，一律记 `prompt_delivered=unknown`（运行期为 `unknown`，重启恢复为 `interrupted`），不推断为未投递。只有收到明确结果或错误响应才记 `prompt_delivered=true`。
 - **不自动重放**：任何失败、超时、崩溃、重启路径都不自动重发 `session/prompt`，也不自动换 Agent、自动新建会话、自动重新投递。
-- **续派资格**：只有 `completed` 与已确认取消（`cancelled, forced_cancel=false`）可以 `acp_follow_up`；其他终态返回 `task_not_followable`，由 Bunny 决定是否新建新的 conductor task。
-- **turn 超时**：首版不设墙钟/停滞超时自动取消；只有 `cancel_grace_ms` 与 `request_timeout_ms` 两类计时。
+- **续派资格**：只有 `completed` 与满足以下条件的 `cancelled` 可以 `acp_follow_up`：存在 ExternalBinding，且（Agent 明确确认取消 `forced_cancel=false` 或预派发取消 `prompt_delivered=false`）。`running` 宽限期强制终止（`forced_cancel=true`、`prompt_delivered=unknown`）、`failed`、`interrupted`、`unknown` 与无 ExternalBinding 的任务返回 `task_not_followable`；预派发失败的创建重试走第 9.3 节创建幂等路径，不走 follow-up。
+- **取消执行细节（异步）**：`acp_cancel_task` 接受后立即返回 `status="cancelling"`，由插件后台取消协调器完成收尾。`starting` 且 turn 未进入 `dispatching`（含 `created`）时：不发送 `session/cancel`，直接终止本插件拥有的子进程（如有）并等待退出确认（固定预算 5,000ms）；确认退出或无进程可终止 → `cancelled`（`forced_cancel=true`、`prompt_delivered=false`、`stop_reason=null`，原因 `cancelled_before_dispatch`）；终止无法确认 → `unknown`。`dispatching` 或 `running` 时：发送 `session/cancel`，把当前 turn 未完成 tool call 预标记为 `cancelled`，对所有待处理 `session/request_permission` 回 `cancelled`，在后台等待 `session/prompt` 响应至多 `cancel_grace_ms`：收到 stopReason `cancelled`（或 `-32800`）→ `cancelled`（`forced_cancel=false`、`prompt_delivered=true`、`stop_reason=cancelled`）；宽限期满 → 终止自有子进程树并等待 5,000ms 退出确认，确认退出 → `cancelled`（`forced_cancel=true`、`prompt_delivered=unknown`、`stop_reason=null`、`retry_safe=false`），无法确认 → `unknown`；等待期间进程/连接丢失且无终态响应 → `unknown`。
+- **turn 超时**：首版不设墙钟/停滞超时自动取消；只有 `setup_timeout_ms`、`cancel_grace_ms` 与强制终止确认固定 5,000ms 三类计时。
 
 ## 7. ACP v1 协议边界与外部 Agent 适配
 
@@ -278,8 +282,8 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 - **同一 task 的后续 turn（进程已不在）**：重新拉起子进程并完成 `initialize` 后按能力恢复：
   1. 若 `sessionCapabilities.resume` 存在，优先 `session/resume { sessionId, cwd, mcpServers: [] }`；
   2. 若 `session/resume` 不存在，或返回 `-32601`（Method not found）且 `loadSession === true`，调用 `session/load { sessionId, cwd, mcpServers: [] }`；
-  3. 否则返回 `session_unresumable` 错误，任务保持原状态（不转为 running），**不新建会话**、不修改 `external_session_id`。
-- **恢复失败**（`-32002` 会话不存在、能力缺失、恢复调用错误）：返回 `session_unresumable`，details 记录原因、已探测能力与错误码；不静默 `session/new`。
+  3. 否则本次 follow-up 在准备阶段失败：返回 `session_unresumable`，本次 turn 终态 `failed`（`prompt_delivered=false`，诊断 `phase=session_resume/session_load`），task 转为 `failed`，释放 in-flight 槽位与自有进程；**不新建会话**、不修改 `external_session_id` 与 ExternalBinding；同一幂等键重试返回该失败 turn（`reused:true`），新幂等键的 follow-up 返回 `task_not_followable`，需由 Bunny 新建 conductor task。
+- **恢复失败**（`-32002` 会话不存在、能力缺失、恢复调用错误）：按第 3 项同样处理——本次 turn 与 task 进入 `failed`、释放槽位、保留原绑定；返回 `session_unresumable`，details 记录原因、已探测能力、错误码、`task_id`、`turn_id` 与 `status:"failed"`；不静默 `session/new`。整个准备阶段受 `setup_timeout_ms` 约束，超时同样转 `failed`（`prompt_delivered=false`，错误码 `request_timeout`）。
 - **`session/load` 重放**：重放期间的 `session/update` 标记 `replay=true` 并写入事件流，但不计入新 turn 的用户/助手输出与结果；`session/load` 响应成功后才派发新的 `session/prompt`。
 - **并发**：同一 conductor task 同时只允许一个 in-flight turn；同 profile 并行 in-flight turn 不超过 `max_concurrent_turns`；不同 task 各自启动独立子进程，互不共享会话。
 
@@ -364,9 +368,9 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
   .owner.lock                  # 单活实例锁：pid、进程创建时间、启动时间
 ```
 
-- **写入协议**：状态更新采用“写临时文件 → fsync → 原子重命名”；状态文件读写与幂等检查在文件锁 + 进程内互斥锁内完成。事件日志每条追加写入并在 turn 终态时 flush/fsync；启动时丢弃文件末尾不完整的一行。结果文件在对外暴露终态前写入并 fsync；恢复时若发现某 turn 已有固化结果但状态尚未更新，则以结果文件为准补齐终态。
+- **写入协议**：状态更新采用“写临时文件 → fsync → 原子重命名”；状态文件读写与幂等检查在文件锁 + 进程内互斥锁内完成。事件日志每条追加写入并在 turn 终态时 flush/fsync；启动时丢弃文件末尾不完整的一行。turn 的 `prepared`、`dispatching` 两次持久化都先于对应的外部动作（`dispatching` 落盘后才允许向 stdin 写任何字节）；写入 stdin 并 flush 后再持久化 `dispatched`。结果文件在对外暴露终态前写入并 fsync；恢复时若发现某 turn 已有固化结果但状态尚未更新，则以结果文件为准补齐终态。
 - **schema 版本与迁移**：`config.json` 与 `state.json` 均带 `schemaVersion: 1`；启动时按版本顺序执行迁移并备份旧文件，遇到更高版本拒绝写入并返回可读错误。事件与结果文件按 turn/task 独立，新增字段通过 `state.json` 迁移扩展。
-- **单活实例锁**：MCP server 启动时尝试获取数据目录独占锁；若锁被另一存活实例持有，本实例保持运行但除 `acp_health`/`acp_list_agents` 外的业务工具返回 `conductor_instance_locked`（details 含持有者 pid 与启动时间）。原持有者退出后留存的锁视为陈旧锁，校验 PID 与创建时间后接管；接管时执行启动恢复：已 `dispatched` 且无终态结果的 turn → `interrupted`；仅 `prepared` 的 turn → `failed`（`prompt_delivered=false`）；清理本插件自有记录中仍存活的遗留子进程树（PID+创建时间校验）。
+- **单活实例锁与启动恢复**：MCP server 启动时尝试获取数据目录独占锁；若锁被另一存活实例持有，本实例保持运行但除 `acp_health`/`acp_list_agents` 外的业务工具返回 `conductor_instance_locked`（details 含持有者 pid 与启动时间）。原持有者退出后留存的锁视为陈旧锁，校验 PID 与创建时间后接管；接管时执行启动恢复：① 若 turn 已有固化结果文件，按结果补齐对应终态；② turn 为 `dispatching` 或 `dispatched` 且无终态 → `interrupted`（`prompt_delivered=unknown`、`retry_safe=false`，原因 `conductor_restarted_during_dispatch` / `conductor_restarted_while_running`）；③ turn 仅为 `prepared`（从未进入 `dispatching`）→ `failed`（`prompt_delivered=false`，原因 `conductor_restarted_before_dispatch`）；④ 检出 task 为 `created`/`starting` 却无对应 turn 的防御性残留 → `failed`（`error.code=conductor_state_incomplete`、`prompt_delivered=false`、`retry_safe=true`），释放其幂等/并发占用；⑤ 清理本插件自有记录中仍存活的遗留子进程树（PID+创建时间校验）。所有恢复路径都不重放 prompt；`dispatching`/`dispatched` 的恢复结果绝不记为 `failed`/`prompt_delivered=false`。
 
 ### 9.2 并发规则
 
@@ -374,25 +378,34 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 - 同一 profile：并行 in-flight turn 数不超过 `max_concurrent_turns`；达到上限时 `acp_create_task`/`acp_follow_up` 返回 `profile_concurrency_limit`（`retryable: true`，按当前状态稍后重试；不排队、不自动重试）。
 - 同一 Bunny task：允许关联多个 conductor task（不同 profile 或尝试）；唯一约束按幂等键区分，不会把不同 profile 的创建误判为重复。
 - 不同 task：各自独立子进程与会话，可并行；进程内与跨请求状态更新都由状态存储锁串行化。
+- **槽位释放**：task 进入任意终态（`completed`/`cancelled`/`failed`/`interrupted`/`unknown`）即释放该 task 的 in-flight 占用与 profile 并发槽位；`starting` 准备失败、`session_unresumable`、预派发取消与强制取消终态同样立即释放，不残留 `starting` 占用。
 
 ### 9.3 幂等键与投递语义
 
 - `idempotency_key`：调用方生成的不透明字符串（建议 UUID，1–128 字符，不含敏感信息），随请求持久化。
-- `acp_create_task`：唯一键 `(bunny_item_id, bunny_task_id, idempotency_key)`。同键 + 相同规范化请求指纹（profile、cwd、prompt 哈希等）→ 返回既有 task 与当前状态（`reused: true`），不新建会话、不重发 prompt；同键 + 不同请求 → `idempotency_conflict`。并发同键创建由锁保证只创建一次。
-- `acp_follow_up`：唯一键 `(task_id, idempotency_key)`。同键 + 相同 prompt 哈希 → 返回既有 turn 与当前状态（`reused: true`），不重发；同键 + 不同 prompt → `idempotency_conflict`；新键且当前无 in-flight turn 且任务处于允许终态 → 新建 turn。
-- `acp_cancel_task`：对 `task_id` 幂等；首次调用触发取消，重复调用返回当前状态；对终态任务是无副作用 no-op（`already_terminal: true`）；未知 task 或 bunny 映射不匹配返回错误。
-- **投递边界**：turn 记录在写入 `session/prompt` 之前以 `prepared` 持久化；一旦写入 stdin 即持久化 `dispatched`。写入前失败可确定未投递（`failed`）；写入后无明确响应一律不确定终态，不自动重发。幂等重试只返回已记录状态，不重新投递。
+- `acp_create_task`：幂等键映射唯一键 `(bunny_item_id, bunny_task_id, idempotency_key)`；task 与首个 turn（`prepared`）在单次原子状态提交中一起落盘，不存在“task 已落盘但 turn 缺失”的正常状态。同键 + 不同规范化请求指纹（profile、cwd、prompt 哈希等）→ `idempotency_conflict`。同键 + 相同指纹：① 既有 task 处于进行中、已有 ExternalBinding、或其任意 turn 曾进入 `dispatching`/`dispatched` → 返回既有 task 与当前状态（`reused: true`），不新建会话、不重发 prompt；② 既有 task 为终态 `failed`、`prompt_delivered=false`、无 ExternalBinding，且所有 turn 从未进入 `dispatching`（确定无外部副作用的预派发失败，含恢复检出的无 turn 残留）→ 视为安全重试：以新 `task_id` 创建新 task，将同键索引指向新 task，旧 task 保留并标记 `superseded_by_task_id`，返回新 task（`reused:false`、`reattempt:true`、`previous_task_id`），被替代的旧 task 保留为历史记录、不占并发槽位并可由保留策略清理；③ 并发同键创建由锁保证只有一个成功建出新 task。
+- `acp_follow_up`：唯一键 `(task_id, idempotency_key)`。同键 + 相同 prompt 哈希 → 返回既有 turn 与当前状态（`reused: true`，无论既有 turn 进行中、已完成或 `failed`），不重发；同键 + 不同 prompt → `idempotency_conflict`；新键要求当前无 in-flight turn 且 task 处于第 6 节允许续派的终态，校验通过后在单次原子提交中创建新 turn（`prepared`）并置 task 为 `starting`。准备阶段失败（含 `session_unresumable`）时该新 turn 终态 `failed`、task `failed`、释放槽位并保留幂等记录（同键返回失败 turn；新键返回 `task_not_followable`）。
+- `acp_cancel_task`：对 `task_id` 幂等；首次调用接受取消后立即返回当前状态（通常为 `cancelling`），后台按第 6 节补充规则完成等待/强制终止与终态固化；重复调用返回当前状态；对终态任务是无副作用 no-op（`already_terminal: true`）；未知 task 或 bunny 映射不匹配返回错误。
+- **投递边界**：状态顺序固定为 `prepared` →（持久化并 fsync `dispatching`）→ 写 stdin 并 flush →（持久化 `dispatched`）→ 等待响应。`dispatching` 落盘前失败可确定未投递（`failed`、`prompt_delivered=false`）；`dispatching` 一旦落盘即为不可逆提交点，此后即使写 stdin 抛错或在崩溃窗口内来不及落盘 `dispatched`，一律按不确定处理（运行期 `unknown`，重启恢复 `interrupted`，`prompt_delivered=unknown`），绝不记 `failed`/`prompt_delivered=false`，也不自动重发。幂等重试只返回已记录状态（或第 9.3 节的预派发安全重试），不重新投递。
 
 ### 9.4 存储接口（Issue #4 直接实现）
 
 - 创建/读取/更新 task；按 `task_id` 查询；按 `(bunny_item_id, bunny_task_id)` 列出关联 conductor task；按 `external_session_id` 查询绑定；按 `(task_id, idempotency_key)` 查询 turn。
-- 幂等创建/续派的事务接口（锁内完成查重、冲突判定、写入）；单 session 单 in-flight turn 冲突检测；状态转换校验（非法转换拒绝并记录错误）；启动恢复接口；迁移接口；保留与清理接口（按 `max_events_per_task` 等配置裁剪事件，终态结果按需保留）。
+- 幂等创建/续派的事务接口（锁内完成查重、冲突判定、写入，task 与 turn 原子落盘）；单 session 单 in-flight turn 冲突检测；状态转换校验（非法转换拒绝并记录错误）；启动恢复接口；迁移接口；保留与清理接口（事件按第 9.5 节裁剪；终态结果按需保留）。
+
+### 9.5 事件保留与游标契约
+
+- 每个 task 的事件 `seq` 从 1 单调递增且永不复用；`last_event_seq` 保存已分配的最大序号，`earliest_available_seq` 保存保留窗口的起始序号并随状态持久化。
+- `max_event_bytes` 只截断单个事件的 `payload` 并置 `truncated=true`，事件本身保留原 `seq`；迟到事件保留原事件并以 `turn_id=null`、`late=true` 记录。
+- `max_events_per_task` 超限时，保留策略删除**最早的连续前缀**，使保留集合始终是 `[earliest_available_seq, last_event_seq]` 的连续后缀；不删除中间事件、不制造中间空洞。
+- 游标契约（`acp_list_events` 与 `acp_get_transcript` 共用事件 `seq` 坐标）：给定 `after_cursor`，返回保留窗口内所有 `seq > after_cursor` 的事件/条目，按 `seq` 升序、单页有界（`limit`）、不重不漏；`next_cursor` 为已返回的最后 `seq`（无返回则保持 `after_cursor`），`has_more` 表示保留窗口内仍有更大 `seq`。若 `after_cursor < earliest_available_seq - 1`，说明调用方游标落在已裁剪前缀：响应置 `gap=true`、`trimmed_before=true`，返回 `earliest_cursor=earliest_available_seq`，并从 `earliest_available_seq` 开始返回（被裁事件无法恢复，但绝不静默跳过）。
+- 事件裁剪通过原子重写该任务事件文件完成，并在对外可读前持久化新的 `earliest_available_seq`。同一任务快照下，相同游标与 `limit` 在裁剪发生前返回相同页；裁剪使 `earliest_available_seq` 前移后，落入已裁剪前缀的旧游标按上述 gap 规则确定性返回。终态 `TurnResult` 独立固化，`turns/<turn_id>.request.json` 独立保留，不受事件裁剪影响，保证每个 turn 的 prompt 与终态边界仍可读取。
 
 ## 10. MCP 工具面契约
 
 ### 10.1 插件形态与通用响应
 
-- 本地 MiniMax Code 插件包：`.minimax-plugin/plugin.json`、`bunny-acp-conductor.mcp.json`（`type: "stdio"`、`command: "node"`、`args: ["./server.mjs"]`、`timeout: 60000`）、`skills/acp-conductor/SKILL.md`、图标与示例 `config.example.json`。Skill 只写通用方法（工具选择、创建/续派/查询/等待/取消流程），不写项目专属内容；运行时名称为 `bunny-acp-conductor:acp-conductor`。
+- 本地 MiniMax Code 插件包：`.minimax-plugin/plugin.json`、`bunny-acp-conductor.mcp.json`（`type: "stdio"`、`command: "node"`、`args: ["./server.mjs"]`、`timeout: 120000`）、`skills/acp-conductor/SKILL.md`、图标与示例 `config.example.json`。Skill 只写通用方法（工具选择、创建/续派/查询/等待/取消流程），不写项目专属内容；运行时名称为 `bunny-acp-conductor:acp-conductor`。
 - 所有工具返回 JSON 对象：成功为 `{ "ok": true, ... }`；失败为 `{ "ok": false, "error": { "code": "<机器可读错误码>", "message": "<可读说明>", "retryable": <bool>, "details": { ... } } }`。`retryable=true` 仅表示“以相同参数/幂等键重试不会造成重复副作用”（如并发上限、状态读取类）；投递结果不确定一律 `retryable=false` 且在诊断中标注不可安全重放。
 
 **统一错误码（草案）**：
@@ -415,7 +428,8 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 | `handshake_failed` / `session_setup_failed` | 握手/会话建立失败 | false |
 | `agent_error` | Agent 返回 JSON-RPC 错误响应 | false |
 | `protocol_error` / `process_exited` | 非法协议消息、连接中断或子进程退出 | false |
-| `request_timeout` | 控制面请求超时 | 投递前可按诊断决定新建 task；false |
+| `request_timeout` | 准备阶段超过 `setup_timeout_ms` 或控制面请求超时 | 投递前可按诊断决定新建 task；false |
+| `conductor_state_incomplete` | 恢复时发现 task 缺少对应 turn（不完整状态，确定未投递） | false（同键创建重试按第 9.3 节安全替代） |
 | `conductor_instance_locked` | 另一实例持有数据目录锁 | true（稍后） |
 | `result_not_ready` | 结果尚未固化（如非终态） | true |
 
@@ -424,20 +438,20 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 | 工具 | 用途 | 关键入参 | 关键返回 | 幂等语义 |
 | - | - | - | - | - |
 | `acp_list_agents` | 列出可用 agent profile | 无（可选 `include_capabilities` 默认 true） | `profiles[]`：`profile_id`、`display_name`、`permission_policy`（摘要）、`allowed_cwd_roots` 数量、`max_concurrent_turns`、缓存的能力快照（若曾握手）；不返回环境变量值或密钥 | 只读、幂等；默认不启动子进程。 |
-| `acp_create_task` | 创建 conductor task，完成握手、`session/new` 并派发首个 prompt | `bunny_item_id`、`bunny_task_id`、`agent_profile_id`、`cwd`、`prompt`（text 块数组）、`idempotency_key`（必需） | `task_id`、`external_session_id`、`turn_id`、`status`、`reused` | 按 `(bunny_item_id,bunny_task_id,idempotency_key)` 幂等；同键同请求返回既有 task 且不重复创建会话/发送 prompt；同键不同请求冲突。返回发生在 prompt 写入后，不等待 turn 完成。 |
-| `acp_follow_up` | 在同一外部会话续派新 turn | `task_id`、`prompt`、`idempotency_key`（必需）；可选 `bunny_item_id`/`bunny_task_id` 用于映射校验 | `task_id`、`external_session_id`、`turn_id`、`status`、`reused` | 按 `(task_id,idempotency_key)` 幂等；同键同 prompt 返回既有 turn/状态且不重发；同键不同 prompt 冲突；有 in-flight turn 返回 `turn_in_progress`；任务不在允许终态返回 `task_not_followable`；恢复失败返回 `session_unresumable`，不新建会话。 |
-| `acp_get_status` | 查询任务摘要 | `task_id`；可选 `bunny_item_id`/`bunny_task_id` 校验 | `task_id`、Bunny 标识、`agent_profile_id`、`cwd`、`status`、`current_turn`（`turn_id`/`seq`/`phase`/`stop_reason`/`prompt_delivered`）、`external_session_id`、`last_event_seq`、`last_event_at`、`last_error`（`code`/`message`/`retryable`）、`cancel_requested_at`、时间戳 | 只读、幂等、无副作用。 |
+| `acp_create_task` | 创建 conductor task，完成握手、`session/new` 并派发首个 prompt | `bunny_item_id`、`bunny_task_id`、`agent_profile_id`、`cwd`、`prompt`（text 块数组）、`idempotency_key`（必需） | `task_id`、`external_session_id`、`turn_id`、`status`、`reused`、`reattempt`（可选）、`previous_task_id`（可选） | 按 `(bunny_item_id,bunny_task_id,idempotency_key)` 幂等；同键同指纹返回既有 task 且不重复创建会话/发送 prompt；确定无外部副作用的预派发失败（无 ExternalBinding、无 turn 进入过 `dispatching`）按第 9.3 节以同键安全重试新 task（`reused:false`、`reattempt:true`）；同键不同指纹 `idempotency_conflict`。同步阻塞仅到 prompt 写入完成，受 `setup_timeout_ms` 约束，不等待 turn 完成。 |
+| `acp_follow_up` | 在同一外部会话续派新 turn | `task_id`、`prompt`、`idempotency_key`（必需）；可选 `bunny_item_id`/`bunny_task_id` 用于映射校验 | `task_id`、`external_session_id`、`turn_id`、`status`、`reused` | 按 `(task_id,idempotency_key)` 幂等；同键同 prompt 返回既有 turn/状态且不重发；同键不同 prompt 冲突；有 in-flight turn 返回 `turn_in_progress`；不在允许终态返回 `task_not_followable`；准备阶段失败（含 `session_unresumable`）将本次 turn 与 task 置 `failed`、释放槽位并保留原绑定与幂等记录（错误 details 含 `task_id`/`turn_id`/`status`），不新建会话。同步阻塞仅到 prompt 写入完成，受 `setup_timeout_ms` 约束。 |
+| `acp_get_status` | 查询任务摘要 | `task_id`；可选 `bunny_item_id`/`bunny_task_id` 校验 | `task_id`、Bunny 标识、`agent_profile_id`、`cwd`、`status`、`current_turn`（`turn_id`/`seq`/`phase`/`stop_reason`/`prompt_delivered`）、`external_session_id`、`last_event_seq`、`earliest_cursor`、`last_event_at`、`last_error`（`code`/`message`/`retryable`）、`cancel_requested_at`、时间戳 | 只读、幂等、无副作用。 |
 | `acp_wait` | 有界等待状态变化或新事件 | `task_id`、`after_cursor`（可选，默认取调用时 `last_event_seq`）、`timeout_ms`（默认 15,000，范围 0–30,000）；可选 bunny 校验 | `timed_out`、`changed`、`cursor`、`status` 与任务摘要 | 只读、幂等；不消费游标，超时不是失败；重复调用安全。 |
-| `acp_list_events` | 按游标增量读取归一化事件 | `task_id`、`after_cursor`（默认 0）、`limit`（默认 100，最大 500）；可选 bunny 校验 | `events[]`（含 `seq`、`ts`、`turn_id`、`type`、`payload`、`replay`、`truncated`、`unknown`）、`next_cursor`、`has_more` | 只读、幂等；按 `seq` 单调分页，不丢不重。 |
+| `acp_list_events` | 按游标增量读取归一化事件 | `task_id`、`after_cursor`（默认 0）、`limit`（默认 100，最大 500）；可选 bunny 校验 | `events[]`（含 `seq`、`ts`、`turn_id`、`type`、`payload`、`replay`、`late`、`truncated`、`unknown`）、`next_cursor`、`has_more`、`earliest_cursor`、`trimmed_before`、`gap` | 只读、幂等；保留窗口内按 `seq` 单调分页、不重不漏；已裁剪前缀通过 `gap`/`trimmed_before`/`earliest_cursor` 显式报告（第 9.5 节），不静默丢失。 |
 | `acp_get_result` | 读取终态固化结果与诊断 | `task_id`、可选 `turn_id`（默认最新终态 turn）、`cursor`（默认 `"0"`）、`max_chars`（默认 30,000，最大 60,000）；可选 bunny 校验 | `final`（bool）、`status`、`turn_id`、`outcome`、`stop_reason`、`output_text` 分页、`tool_calls` 摘要、`usage`、`duration_ms`、`diagnostics`（`phase`、`error_class`、`prompt_delivered`、`retry_safe`、退出码、限长 stderr 摘要）、`cursor`、`next_cursor`、`has_more` | 只读、幂等；非终态返回 `final=false` 与当前状态；终态后结果不可变，重复/分页读取一致，不被迟到事件改写。 |
-| `acp_get_transcript` | 分页读取归一化消息/事件记录 | `task_id`、可选 `turn_id`、`cursor`（默认 `"0"`）、`limit`（默认 100，最大 500）；可选 bunny 校验 | `items[]`（归一化后的 prompt/消息/工具/事件摘要，截断与脱敏标记）、`cursor`、`next_cursor`、`has_more` | 只读、幂等；同游标同页。 |
-| `acp_cancel_task` | 取消任务当前 turn 或准备阶段 | `task_id`、可选 `reason`（简短描述，不记录敏感内容）、可选 bunny 校验 | `task_id`、`status`（通常为 `cancelled`）、`forced_cancel`、`already_terminal`、`cancel_grace_ms`、诊断摘要 | 按 `task_id` 幂等；首次触发取消并等待宽限期（期间 `cancelling`）；重复调用返回当前状态；终态调用为 no-op 返回 `already_terminal=true`；未知/映射不符返回错误；不自动重试或换 Agent。 |
+| `acp_get_transcript` | 分页读取归一化消息/事件记录 | `task_id`、可选 `turn_id`、`cursor`（默认 `"0"`，事件 `seq` 坐标）、`limit`（默认 100，最大 500）；可选 bunny 校验 | `items[]`（归一化后的 prompt/消息/工具/事件摘要，含截断、脱敏、`late` 标记）、`cursor`、`next_cursor`、`has_more`、`earliest_cursor`、`trimmed_before`、`gap` | 只读、幂等；保留窗口内同游标同页；裁剪使游标落入已裁剪前缀时按第 9.5 节返回 gap 元数据并定位到 `earliest_cursor`。 |
+| `acp_cancel_task` | 取消任务当前 turn 或准备阶段（异步入口） | `task_id`、可选 `reason`（简短描述，不记录敏感内容）、可选 bunny 校验 | `task_id`、`accepted`、`status`（`cancelling` 或既有终态）、`already_terminal`、`cancel_requested_at`、`cancel_grace_ms`；终态与 `forced_cancel` 通过 `acp_get_status`/`acp_wait`/`acp_get_result` 读取 | 按 `task_id` 幂等；首次调用接受取消后立即返回（不阻塞等待宽限期），后台按第 6 节补充规则完成 Agent 确认或强制终止并固化终态；重复调用返回当前状态；终态调用为 no-op 返回 `already_terminal=true`；未知/映射不符返回错误；不自动重试或换 Agent。 |
 | `acp_health` | 健康检查 | 无 | 插件版本、协议基线（1）、数据目录可写性、锁持有者状态、`schemaVersion`、profile 数量、活跃子进程数、无密钥 | 只读、幂等；锁被其他实例持有时仍可调用。 |
 
 说明：
 
 - **task 级工具与 Bunny 标识**：`task_id` 是更新/读取/取消的定位键；`bunny_item_id`/`bunny_task_id` 在创建时必填，在其他 task 级工具中作为可选的映射校验字段（同时提供时必须与持久化映射完全一致，否则返回 `task_mapping_mismatch`）。原因：一个 Bunny task 可对应多个 conductor task，仅凭 Bunny 标识无法无歧义定位单个 conductor task。
-- **`acp_wait` 与 MCP 时长**：插件 `bunny-acp-conductor.mcp.json` 设 `timeout: 60000`（毫秒，单次工具调用），`acp_wait` 自身最多等待 30 秒，留出宿主开销余量；超时只返回当前状态与游标，不等于失败。
+- **MCP 时长与内部超时预算**：插件 `bunny-acp-conductor.mcp.json` 设 `timeout: 120000`（毫秒，单次工具调用）。`acp_create_task`/`acp_follow_up` 在准备阶段最多阻塞 `setup_timeout_ms`（上限 90,000ms），写入 prompt 后立即返回；`acp_wait` 最多等待 30,000ms；`acp_cancel_task` 只做异步接受并立即返回，后台宽限期 `cancel_grace_ms` 上限 300,000ms、强制终止确认固定 5,000ms，均不占用工具调用时长。所有同步工具的阻塞上限严格小于 MCP 120,000ms；`acp_wait` 超时只返回当前状态与游标，不等于失败。
 - **只读工具有界输出**：所有分页接口的 `payload`/`items`/`output_text` 受单页字符与单事件字节上限约束，超出用 `truncated: true` 标记。
 
 ## 11. 日志、诊断与脱敏
@@ -483,7 +497,7 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
       "command": "node",
       "args": ["./server.mjs"],
       "description": "Local ACP client tools for Bunny",
-      "timeout": 60000
+      "timeout": 120000
     }
   }
 }
@@ -505,7 +519,7 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 | #6 权限请求与未支持 Client 能力处理 | 第 8 节 fail-closed、allowlist 维度、仅 `allow_once`、拒绝顺序、取消时回 `cancelled`、审计事件、未支持方法 `-32601`。 |
 | #7 状态回传与事件流查询 | 第 6.1 节 9 个状态（无 `needs_input`）；第 7.6 节事件归一化；第 10 节 `acp_get_status`/`acp_list_events`/`acp_wait` 语义与游标。 |
 | #8 结果回收与诊断信息 | 第 6.1–6.2 节终态映射；第 10 节 `acp_get_result`/`acp_get_transcript`；第 11 节诊断字段、`retry_safe`、不确定终态不伪造结论。 |
-| #9 取消、超时与进程收尾 | 第 6.2 节取消转换与 `forced_cancel` 规则；第 8.2 节取消时权限回 `cancelled`；第 9.1 节自有进程清理；首版不做 turn 停滞/墙钟超时自动取消。 |
+| #9 取消、超时与进程收尾 | 第 6.2 节取消转换、`forced_cancel` 与预派发取消规则；第 8.2 节取消时权限回 `cancelled`；第 9.1 节自有进程清理；第 10.2 节异步取消与时长预算；首版不做 turn 停滞/墙钟超时自动取消。 |
 | #10 自动化测试与真实 ACP Agent 联调 | 第 3.2 节兼容矩阵定位；第 7 节行为边界；第 2.5 节已知歧义作为联调检查项。 |
 | #11 使用文档、打包与发布准备 | 第 2.4/12 节 Manifest、包体、安全限制与校验方式记录。 |
 
@@ -513,13 +527,16 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 
 | 决策 | 选择 | 理由与被否方案 |
 | - | - | - |
+| 投递提交点 | `prepared` → 持久化 `dispatching` → 写 stdin → 持久化 `dispatched` | 若先写 stdin 再落盘 `dispatched`，崩溃窗口会把已投递 prompt 误判为 `prompt_delivered=false` 并诱发重复派发；在写入任何字节前持久化 `dispatching`，使 `prepared` 严格等价于确定未写，`dispatching`/`dispatched` 恢复只能进入 `interrupted`（`prompt_delivered=unknown`）。 |
+| 创建原子性与预派发重试 | task 与首个 turn 原子落盘；确定无外部副作用的预派发失败允许同幂等键替代重试（新 task，旧 task 标记 `superseded_by_task_id`） | 避免 `created` 无 turn 的永久卡死，同时保持已派发/已绑定任务的严格不重发；旧任务终态不可改写，重试仅限无 ExternalBinding 且从未进入 `dispatching` 的情况。 |
+| 事件保留 | 按 `max_events_per_task` 裁剪最早连续前缀，保留后缀连续 | “保留首尾”会制造中间空洞，无法定义单调游标；前缀裁剪配合 `earliest_cursor`/`trimmed_before`/`gap` 使分页契约确定且不静默丢事件。 |
 | 协议范围 | 只实现 ACP v1，拒绝非 1 版本，预留适配器 | v1 为当前稳定基线，v2 处于 Preview 且语义大改（prompt 响应/state_update、load 移除、能力重组）；同时支持两版会扩大首版验证面。Agent-Bridge 接受 1–2 的做法说明多版本需长期维护两套 handler。 |
 | 外部 Agent 状态 | 只用 ACP 暴露信息，不读原生状态 | ACP 是稳定契约；原生文件/数据库格式随 Agent 版本变化且属私有实现，无法作为跨 Agent 边界。 |
 | 权限默认 | fail-closed 默认拒绝 + 仅 `allow_once` 的 allowlist | 无人值守代理不应默认授予执行/修改权限；Agent-Bridge 默认 `allow_once` 依赖用户对 worker 的信任，xiaohuzai 把权限转交 UI，而首版没有 UI。只选 `allow_once` 避免在外部 Agent 内留下持久授权。 |
 | 会话恢复失败 | 明确 `session_unresumable`，不静默 `session/new` | 静默新建会悄悄丢失上下文并破坏“一个 conductor task 绑定一个外部会话”；Agent-Bridge 的新建回退会发警告但上下文已丢。 |
 | 状态集合 | 9 个状态，不设 `needs_input` | v1 权限请求全部立即决策，没有等待人工的中间态；认证问题以 `auth_required` 明确失败返回。 |
 | 不确定终态 | `interrupted`（插件重启发现未完成已派发 turn）与 `unknown`（运行期失去可观测结果）分开，均为终态且禁止续派/重放 | 区分“我方停止观察”与“运行期结果不可观测”，便于诊断；统称为不确定会让恢复路径含糊。二者都不能安全重投 prompt，保持保守。 |
-| 取消宽限超时 | 终止本插件拥有的子进程树并记为 `cancelled, forced_cancel=true`；终止无法确认则 `unknown` | 明确区分“已确认取消”“强制终止成功”“强制终止失败”三种事实，保留诊断且不伪装为 Agent 确认取消。 |
+| 取消与时长预算 | `acp_cancel_task` 异步接受并立即返回；后台等待 `cancel_grace_ms`（上限 300s）后在宽限期超时终止自有子进程树并记为 `cancelled, forced_cancel=true`；`starting` 预派发取消不发送 `session/cancel`、确认终止后记为 `cancelled, forced_cancel=true, prompt_delivered=false` 且仅在有 ExternalBinding 时允许后续 follow-up；MCP 工具超时统一 120s，`setup_timeout_ms` 上限 90s | 同步阻塞超过宿主工具超时会导致宿主先截断、拿不到终态；异步取消让合法宽限期不受工具超时限制，并通过 status/wait 读取终态。明确区分“Agent 确认取消”“预派发取消”“派发后强制终止成功/失败”四种事实，保留诊断且不伪装为 Agent 确认。 |
 | 存储选型 | 原子 JSON 快照 + JSONL 事件 + 终态结果文件，单活实例锁 | 零第三方依赖、跨平台、无需原生二进制或安装脚本，符合插件包限制；SQLite 需要 Node 内置 `node:sqlite` 或原生模块（后者被包规则禁止），增加运行时版本门槛。单桌面用户单活实例足够，跨进程并发由锁与持久化幂等键兜底。 |
 | 幂等 | 幂等键持久化在状态快照中，按创建/续派唯一约束去重，从不重发 prompt | Agent-Bridge 旧快照仅内存去重、最新代码与其文档不一致；本项目需要重启后仍可识别重复调用。ACP v1 的 `session/prompt` 没有幂等键（该字段属 v2），因此由 conductor 层保证。 |
 | 运行时 | Node.js（PATH `node`，LTS ≥ 20），零第三方运行时依赖 | 插件包拒绝平台专属原生二进制与安装脚本；Node 可跨 Windows/macOS/Linux 运行，符合官方 stdio `command` 规则。 |
