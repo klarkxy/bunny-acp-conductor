@@ -1,459 +1,292 @@
 # MCP 工具参考（v0.1.0）
 
-本文是 Bunny ACP Conductor 暴露给 MCP Client 的九个工具的参考文档。参数与约束来自 `src/tool-schemas.mjs` 与 `src/tools.mjs`，返回字段、错误码与失败语义来自 `src/conductor/runtime.mjs`、`src/errors.mjs` 与 `src/store/errors.mjs`。使用流程与配置方法见 [README](../README.md)，权限策略见 [permissions.md](./permissions.md)，存储与保留见 [storage.md](./storage.md)。
+本文是 Bunny ACP Conductor 暴露给 MCP Client 的五个 v2 工具的参考文档。参数与约束来自 `src/tool-schemas.mjs` 与 `src/tools.mjs`，返回字段与失败语义来自 `src/conductor/runtime.mjs`、`src/discovery.mjs`、`src/drivers/`、`src/permissions.mjs` 与 `src/errors.mjs`。快速上手与可选配置见 [README](../README.md)，双轨兼容矩阵见 [agent-matrix.md](./agent-matrix.md)，v2 架构契约见 [ADR 0002](./adr/0002-v2-thin-substrate.md)。
 
 ## 调用约定
 
 - 传输：`server.mjs` 以 stdio JSON-RPC 2.0 运行，每行一条 JSON 消息。MCP 声明见 `bunny-acp-conductor.mcp.json`：`command: "node"`、`args: ["./server.mjs"]`、`timeout: 120000`。
 - 协议版本：`initialize` 支持 `2025-11-25`（最新）、`2025-06-18`、`2025-03-26`、`2024-11-05`；请求的版本不在列表时返回最新版本。`serverInfo` 为 `{ "name": "bunny-acp-conductor", "version": "0.1.0" }`。
-- `tools/list` 返回九个工具的完整 `inputSchema`。每个 schema 都设置 `type: "object"` 与 `additionalProperties: false`，未知字段返回 `invalid_params`。
+- `tools/list` 返回以下五个工具的完整 `inputSchema`：`acp_discover_agents`、`acp_dispatch`、`acp_inspect`、`acp_respond_permission`、`acp_cancel`。每个 schema 都设置 `type: "object"` 与 `additionalProperties: false`，未知字段返回 `invalid_params`。
 - `tools/call` 先做 schema 与语义校验，再调用业务处理函数。成功与失败都返回统一对象，MCP 响应带三部分：
   - `content[0].text`：结果对象的 JSON 文本。
   - `structuredContent`：同一个结果对象。
   - `isError`：`ok` 为 `false` 时为 `true`。
-
-成功：`{ "ok": true, ... }`。失败：
-
-```json
-{
-  "ok": false,
-  "error": {
-    "code": "invalid_params",
-    "message": "Invalid arguments for acp_create_task.",
-    "retryable": false,
-    "details": { "errors": [{ "path": "$.extra", "message": "is not allowed" }] }
+- 成功：`{ "ok": true, ... }`。请求级失败：
+  ```json
+  {
+    "ok": false,
+    "error": {
+      "code": "invalid_params",
+      "message": "Invalid arguments for acp_dispatch.",
+      "retryable": false,
+      "details": { "errors": [{ "path": "$.extra", "message": "is not allowed" }] }
+    }
   }
-}
-```
-
-- 未知工具名返回 `invalid_params`（`details.tool`）。
-- 参数校验在业务处理之前完成，校验失败时不创建任务、不读取配置、不启动子进程。
+  ```
+- 未知工具名返回 `invalid_params`（`details.tool`）。参数校验在业务处理之前完成，校验失败时不创建任务、不读取配置、不启动子进程。
 - 请求在 MCP 会话初始化之前发送时返回 JSON-RPC 错误 `-32002`；非法 JSON 返回 `-32700`；未知方法返回 `-32601`。
 
 ### 通用参数规则
 
 | 参数 | 约束 |
 | - | - |
-| `bunny_item_id`、`bunny_task_id` | 1 到 128 字符，禁止控制字符。用于任务映射与创建幂等键。 |
-| `task_id` | 1 到 256 字符，禁止控制字符。由 `acp_create_task` 返回，格式为 `ct_<uuid>`。 |
-| `turn_id` | 1 到 256 字符，禁止控制字符。由创建或续派返回，格式为 `trn_<uuid>`。 |
-| `prompt` | 至少一个内容块，每个块为 `{ "type": "text", "text": "<string>" }`（`additionalProperties: false`）。至少一个块的 `text` 去掉空白后非空。所有块文本合并后的 UTF-8 字节数上限为 262,144（256 KiB）。非 `text` 类型返回 `unsupported_content_block`，超限返回 `prompt_too_large`。 |
-| `idempotency_key` | 1 到 128 字符，禁止控制字符，由调用方生成（推荐 UUID）。同一键必须对应同一请求内容，且只写入非敏感的不透明标识。 |
-| `cwd` | 1 到 4096 字符，必须是绝对路径、已存在目录，并在真实路径解析后位于 profile 的 `allowed_cwd_roots` 内。 |
-| `after_cursor` | 非负整数，返回 `seq` 严格大于该值的事件。 |
-| `cursor`（分页） | 十进制数字字符串，默认 `"0"`。`acp_get_result` 使用 `output_text` 的 Unicode 字符偏移；`acp_get_transcript` 使用事件 `seq` 坐标。 |
-| Bunny 映射校验 | 任务级工具（`acp_follow_up`、`acp_get_status`、`acp_wait`、`acp_list_events`、`acp_get_result`、`acp_get_transcript`、`acp_cancel_task`）接受可选的 `bunny_item_id` 与 `bunny_task_id`。提供后与持久化映射比对，不一致返回 `task_mapping_mismatch`。 |
+| `task_id` | 1 到 256 字符，禁止控制字符。新任务由 `acp_dispatch` 返回，格式为 `task_<uuid>`。 |
+| `prompt` | 非空字符串，或非空内容块数组。字符串去除首尾空白后不能为空；数组每项为对象且含 `type`，支持 `text`、`image`、`resource_link`、`resource`（`additionalProperties: false`）。字符串或所有 `text` 块合并后的 UTF-8 字节数上限为 262,144（256 KiB）。空值返回 `invalid_params`，超限返回 `prompt_too_large`，不支持的块类型或结构返回 `unsupported_prompt_block`。Codex 驱动只接受 `text` 与 `resource_link`，`image` 与 `resource` 返回 `unsupported_prompt_block`；ACP 驱动按 Agent 协商的 `promptCapabilities` 放行 `image` 与 `resource`。 |
+| `cwd` | 1 到 4096 字符，无控制字符。解析真实路径后必须存在、为目录且可访问，否则返回 `invalid_cwd`。新建任务省略时取插件进程当前工作目录；续派省略时沿用任务记录 `cwd`，显式传入时必须与任务记录 `cwd` 相同。 |
+| `metadata` | 可选对象，仅允许 `bunny_item_id`、`bunny_task_id`、`idempotency_key` 三个键；值均为 1 到 128 字符的非空字符串（可选或 `null`）。`bunny_item_id` / `bunny_task_id` 存入任务记录，`idempotency_key` 仅用于当前进程内的内存幂等命中，不写入任务文件固定字段。 |
+| `wait_ms` | 整数毫秒，0 到 90000。越界或非整数返回 `invalid_params`；等待窗口到期返回当前快照并置 `timed_out: true`（`acp_inspect`）或直接返回运行中快照，不视为错误。 |
+| `max_chars` | 1 到 60000，默认 `32000`。控制内联返回的 `output_text` 最大字符数。 |
+| `permission_mode` | `readonly`、`workspace-write`、`full-auto` 或 `on-request`。新建默认 `workspace-write`；续派省略时沿用任务当前值，显式传入则覆盖并落盘。 |
+| `driver` | `acp` 或 `codex`。 |
+| `model` / `mode` | 可选字符串或 `null`，最长 256 字符。`model` 通过 ACP `session/set_config_option` 传递，`mode` 通过 `session/set_mode` 传递；Codex 记录 `diagnostics.mode_ignored`。 |
 
 ## 工具索引
 
-| 工具 | 用途 | v0.1.0 状态 |
-| - | - | - |
-| `acp_list_agents` | 列出配置的 Agent profile 与能力快照 | schema 已声明；业务处理函数尚未实现，调用返回 `not_implemented` |
-| `acp_create_task` | 创建 conductor task，准备外部 ACP 会话并派发首个 turn | 已实现 |
-| `acp_follow_up` | 在同一外部 ACP 会话续派新 turn | 已实现 |
-| `acp_get_status` | 读取任务摘要、当前 turn 与最后错误 | 已实现 |
-| `acp_wait` | 有界等待状态变化或新事件 | 已实现 |
-| `acp_list_events` | 按游标增量读取归一化事件 | 已实现 |
-| `acp_get_result` | 读取终态结果、诊断与分页输出 | 已实现 |
-| `acp_get_transcript` | 分页读取事件摘要与 turn 请求记录 | 已实现 |
-| `acp_cancel_task` | 异步接受取消请求 | 已实现 |
+| 工具 | 用途 |
+| - | - |
+| `acp_discover_agents` | 自动发现本机 ACP 与 Codex Agent，或现场探测自定义命令。 |
+| `acp_dispatch` | 新建任务并派发 turn，或对既有 `task_id` 续派新 turn。 |
+| `acp_inspect` | 查看任务摘要、挂起权限、事件与分页结果，或列出历史任务。 |
+| `acp_respond_permission` | 响应挂起中的权限审批请求。 |
+| `acp_cancel` | 异步请求取消任务并结算挂起权限。 |
 
-profile 的 `profile_id` 当前从数据目录的 `config.json` 读取。`acp_list_agents` 返回的 `not_implemented` 是当前版本的实际行为，调用方应直接使用配置或项目权威文档提供的 `agent_profile_id`。
+## acp_discover_agents
 
-## acp_list_agents
-
-列出配置的 ACP Agent profile。只读、幂等，设计上不启动子进程，也不返回环境变量值。
+探测本机可用的 ACP 与 Codex CLI Agent，写入或读取 `<data-dir>/discovery-cache.json`。内置探针表包含 `opencode`、`claude-agent-acp`、`gemini`、`kimi` 与 `codex`。
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | - | - | - | - | - |
-| `include_capabilities` | boolean | 否 | `true` | 设计为在可用时包含缓存的能力快照。 |
-
-**v0.1.0 行为**：schema 校验通过后，默认处理函数返回：
-
-```json
-{
-  "ok": false,
-  "error": {
-    "code": "not_implemented",
-    "message": "Tool acp_list_agents is defined but its business handler is not implemented yet.",
-    "retryable": false,
-    "details": { "tool": "acp_list_agents" }
-  }
-}
-```
-
-ADR 0001 第 10.2 节为这个工具预留的返回字段是 `profiles[]`（`profile_id`、`display_name`、`permission_policy` 摘要、`allowed_cwd_roots` 数量、`max_concurrent_turns` 与缓存能力快照）。当前版本请直接读取 `<data-dir>/config.json`。
-
-## acp_create_task
-
-为 Bunny 事项与任务映射创建 conductor task：校验 profile 与工作目录，启动外部 ACP Agent，完成 `initialize`（ACP v1 严格协商）与 `session/new`，绑定外部会话，并派发首个 `session/prompt`。调用在 turn 持久化到 `dispatched` 或提前进入终态后返回，等待 turn 完成需要配合 `acp_wait`、`acp_get_status` 或 `acp_get_result`。整个准备与派发过程受 profile 的 `setup_timeout_ms` 约束。
-
-| 参数 | 类型 | 必填 | 说明 |
-| - | - | - | - |
-| `bunny_item_id` | string | 是 | 来源事项 ID，参与幂等键。 |
-| `bunny_task_id` | string | 是 | 来源任务 ID，参与幂等键。 |
-| `agent_profile_id` | string | 是 | profile 标识，匹配 `^[a-z][a-z0-9._-]{0,63}$`。 |
-| `cwd` | string | 是 | 外部会话的绝对工作目录。 |
-| `prompt` | array | 是 | 首个 turn 的文本块数组。 |
-| `idempotency_key` | string | 是 | 创建幂等键。 |
+| `refresh` | boolean | 否 | `false` | 为 `true` 时忽略缓存，强制重新探测全部候选项并原子重写缓存。 |
+| `custom_agent` | object | 否 | 无 | 现场探测自定义命令：`{ id?, name?, driver?, command, args?, env? }`。`command` 必填非空；`id` 缺省由命令 basename 去扩展名清洗得到；`driver` 缺省 `acp`；`args` 缺省 `[]`；`env` 只允许非敏感字符串常量。 |
 
 **成功返回**
 
 | 字段 | 说明 |
 | - | - |
-| `task_id` | conductor task ID。 |
-| `external_session_id` | 外部 ACP 会话 ID。 |
-| `turn_id` | 首个 turn ID。 |
-| `status` | 调用返回时的任务状态，通常为 `running`。 |
-| `prompt_delivered` | task 级投递投影。返回时为 `"unknown"`，随 turn 终态更新。 |
-| `reused` | 同键同指纹命中既有任务时为 `true`，此时不新建会话、不重发 prompt。 |
-| `reattempt` | 同键安全重试并新建任务时为 `true`。 |
-| `previous_task_id` | 安全重试时指向被替代的旧任务；其他情况为 `null` 或省略。 |
+| `discovered_at` | 本次发现时间（ISO-8601 UTC）。 |
+| `from_cache` | 直接命中未过期缓存时为 `true`。 |
+| `available_ids` | `available === true` 的 Agent ID 列表。 |
+| `agents[]` | 探测快照数组，字段固定为下表。 |
 
-**幂等与重试**
+| `agents[]` 字段 | 说明 |
+| - | - |
+| `id`、`name`、`driver`、`command`、`args` | 候选项标识与启动定义。 |
+| `resolved_path` | 解析到的可执行文件或脚本路径；未安装时为 `null`。 |
+| `installed`、`available` | 是否找到可执行入口、是否通过探测。 |
+| `reason` | `null`、`executable_not_found` 或 `probe_failed`。 |
+| `version` | ACP `agentInfo.version` 或 Codex `--version` 输出；未知时为 `null`。 |
+| `capabilities` | 能力快照（ACP 为握手协商结果；Codex 为固定 `{ loadSession: true, promptCapabilities: { image: false, embeddedContext: false }, supportsResume: true }`）。 |
+| `auth_status` | `ready`、`auth_required` 或 `unknown`。探测提示，不是权威登录校验。 |
+| `auth_methods` | Agent 声明的登录方式 ID 或名称数组。 |
+| `source` | `builtin`、`config` 或 `custom`。 |
+| `error_message` | 探测失败的限长脱敏说明或 `null`。 |
 
-- 唯一键为 `(bunny_item_id, bunny_task_id, idempotency_key)`，请求指纹由 `agent_profile_id`、规范化后的真实 `cwd` 与 `prompt` 的 SHA-256 组成。
-- 同键同指纹且既有任务处于进行中、已有外部会话绑定，或任一 turn 曾进入 `dispatching` / `dispatched`：返回既有任务与当前状态（`reused: true`），重复调用安全的只读取既有状态。
-- 同键同指纹且既有任务属于“确定无外部副作用的预派发终止”（终态 `failed` 或预派发 `cancelled`、`prompt_delivered: false`、无会话绑定、所有 turn 都未进入派发）：在同一事务中新建任务并把幂等索引指向新任务，返回 `reused: false`、`reattempt: true`、`previous_task_id`；旧任务保留终态并写入 `superseded_by_task_id`。
-- 同键不同指纹返回 `idempotency_conflict`。其他不可安全重试的状态返回 `create_retry_not_allowed`（`details` 含 `existing_task_id`、`status`、`prompt_delivered`、`has_binding`）。
-- 准备阶段失败或超时返回对应错误码，`details` 附加 `task_id`、`turn_id`、`status: "failed"` 与 `prompt_delivered: false`；这些错误属于可安全同键重试的预派发失败。
-- 同一 profile 的并行非终态 turn 数达到 `max_concurrent_turns` 时返回 `profile_concurrency_limit`（`retryable: true`）。
+**行为要点**
+
+- 缓存有效期默认 600000ms（10 分钟）；损坏的缓存文件视为过期并重新探测，不导致插件启动失败。
+- 未找到命令时对应条目标记 `installed: false`、`available: false`、`reason: "executable_not_found"`；握手失败或超时标记 `installed: true`、`available: false`、`reason: "probe_failed"`，不返回工具级错误。
+- 可选 `config.json` 存在时，同名 `profile_id` 覆盖内置项，新 ID 追加为候选项；文件存在但 JSON 或 schema 非法时返回 `config_invalid`。`custom_agent` 结构非法返回 `invalid_params` 或 `invalid_command`；探测成功结果写入缓存，后续可在 `acp_dispatch` 中按 `agent_id` 引用。
+
+## acp_dispatch
+
+新建任务并派发首个 turn，或通过 `task_id` 在同一外部会话续派新 turn。调用在 turn 进入终态、进入 `waiting_permission` 或等待达到 `wait_ms` 后返回；未结束的任务在后台继续运行。
+
+| 参数 | 类型 | 必填 | 默认值 | 说明 |
+| - | - | - | - | - |
+| `task_id` | string | 否 | 无 | 传入表示续派既有任务；与 `agent_id`、`command`、`args`、`driver`、`resume_session_id` 互斥，同时出现返回 `invalid_params`。 |
+| `agent_id` | string | 否 | 无 | 新建时引用内置探针、`config.json` 覆盖或缓存中的 Agent。缓存缺失或未命中会触发自动发现；仍未找到或不可用时返回 `agent_not_available`（`details.available_ids`）。 |
+| `command` | string | 否 | 无 | 新建时直接指定启动命令；不能与 `task_id` 同时出现。 |
+| `args` | string[] | 否 | `[]` | 配合 `command` 的参数。 |
+| `driver` | string | 否 | 取 `agent_id` 对应探测记录的 driver；直接 `command` 时缺省 `acp` | `acp` 或 `codex`。 |
+| `resume_session_id` | string | 否 | 无 | 仅新建可用：以已知外部 `session_id` / `thread_id` 附着恢复，不创建新外部会话。 |
+| `force_resume` | boolean | 否 | `false` | 仅续派有效，且单独传 `force_resume: true` 而没有 `task_id` 会返回 `invalid_params`。允许在 `interrupted`、`unknown` 或 `forced_cancel === true` 时显式复用原 `external_session_id`。 |
+| `cwd` | string | 否 | 新建取进程当前目录；续派沿用任务记录 | 见通用参数规则。 |
+| `prompt` | string \| array | 是 | 无 | 新 turn 的提示词或内容块数组。 |
+| `permission_mode` | string | 否 | 新建 `workspace-write`；续派沿用任务值 | 四档权限模式之一。 |
+| `model` | string \| null | 否 | 新建 `null`；续派省略沿用，传值覆盖 | 可选模型覆盖。 |
+| `mode` | string \| null | 否 | 新建 `null`；续派省略沿用，传值覆盖 | 可选会话模式覆盖。 |
+| `mcp_servers` | array | 否 | 无 | 透传给标准 ACP 会话的 `mcpServers`；Codex 不消费。 |
+| `wait_ms` | integer | 否 | `25000` | 0 到 90000；为 `0` 时派发起始后立即返回。 |
+| `max_chars` | integer | 否 | `32000` | 1 到 60000；终态内联 `output_text` 的最大字符数。 |
+| `metadata` | object | 否 | 无 | 见通用参数规则。 |
+
+**成功返回**
+
+公共字段固定为：`ok`、`task_id`、`turn_id`、`external_session_id`（新会话尚未建立时可为 `null`）、`state`、`pending_permissions`（无挂起时为 `[]`）与 `next_cursor`（当前内存事件游标整数）。
+
+| `state` 类别 | 额外返回字段 |
+| - | - |
+| `starting`、`running`、`cancelling`（含等待超时） | `partial_output_text`：当前已拼接的文本，未产生输出时为 `""`。 |
+| `waiting_permission` | `pending_permissions[]`（条目字段见下文）与 `partial_output_text`。 |
+| 终态：`completed`、`cancelled`、`failed`、`interrupted`、`unknown` | `stop_reason`、`output_text`、`truncated`、`next_result_cursor`、`tool_calls_summary`、`usage`、`diagnostics`、`error`。`output_text` 按 `max_chars` 内联；超出时 `truncated: true`，用 `next_result_cursor` 作为 `acp_inspect.result_cursor` 续读。 |
+
+运行期失败（如 `auth_required`、`agent_error`、`agent_process_exited`、`session_resume_unsupported`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`）同样以 `ok: true` 返回终态字段，错误位于 `error` 与 `diagnostics`，不使用工具失败信封。
+
+**续派规则**
+
+- 任务不存在返回 `task_not_found`。任务处于 `starting`、`running`、`waiting_permission` 或 `cancelling` 时返回 `task_busy`（`retryable: true`），`details` 附 `task_id`、`turn_id` 与 `pending_permissions`。
+- 拥有非空 `external_session_id` 且状态为 `completed`、`failed` 或未强制取消的 `cancelled` 时可直接续派。
+- 状态为 `interrupted`、`unknown` 或 `cancelled` 且 `forced_cancel === true` 时，未传 `force_resume: true` 返回 `task_resume_confirmation_required`；`details` 固定包含 `task_id`、`external_session_id`、`lifecycle_state`、`forced_cancel` 与 `last_turn_summary`。传 `force_resume: true` 后复用原外部会话；需要恢复但没有 `external_session_id` 时返回 `external_session_id_missing`。
+- 每轮 turn 重新拉起独立子进程，并以任务记录的 `external_session_id` 恢复会话：ACP 走 `session/load`，Codex 走 `resume <thread_id>`。不存在跨 turn 复用的存活子进程。
+- 同一进程内传入相同的 `metadata.idempotency_key` 再次派发时，命中内存幂等表并返回既有任务快照（新建）或既有 turn 快照（续派）。
 
 **示例**
 
 ```json
 {
-  "name": "acp_create_task",
+  "name": "acp_dispatch",
   "arguments": {
-    "bunny_item_id": "item-42",
-    "bunny_task_id": "task-7",
-    "agent_profile_id": "opencode",
+    "agent_id": "codex",
     "cwd": "/absolute/path/to/workspace",
-    "prompt": [{ "type": "text", "text": "Run the test suite and summarize failures." }],
-    "idempotency_key": "8d1f6b1e-6a1e-4f0e-9d5c-2f3a4b5c6d7e"
+    "prompt": "Review the change and list any failing tests.",
+    "permission_mode": "readonly",
+    "wait_ms": 25000,
+    "metadata": { "bunny_item_id": "item-42", "bunny_task_id": "task-7" }
   }
 }
 ```
 
-```json
-{
-  "ok": true,
-  "task_id": "ct_00000000-0000-4000-8000-000000000001",
-  "external_session_id": "ses_abc123",
-  "turn_id": "trn_00000000-0000-4000-8000-000000000002",
-  "status": "running",
-  "prompt_delivered": "unknown",
-  "reused": false,
-  "reattempt": false
-}
-```
+## acp_inspect
 
-## acp_follow_up
+查看单个任务详情或历史任务列表。只读，不改变任务状态。
 
-在任务已绑定的同一个外部 ACP 会话中派发新 turn。调用在 turn 持久化到 `dispatched` 或提前进入终态后返回。
+| 参数 | 类型 | 必填 | 默认值 | 说明 |
+| - | - | - | - | - |
+| `task_id` | string | 否 | 无 | 不传时进入历史列表模式；传 `list_history: true` 时即使同时传 `task_id` 也走列表模式。 |
+| `list_history` | boolean | 否 | `false` | 为 `true` 时返回最近任务摘要列表。 |
+| `limit` | integer | 否 | `20` | 1 到 100；历史列表条数或事件单页条数上限。 |
+| `wait_ms` | integer | 否 | `0` | 0 到 90000；任务非终态且 `wait_ms > 0` 时等待状态变化、事件变化、挂起权限变化、进入终态或 `waiting_permission`。列表模式忽略。 |
+| `include_events` | boolean | 否 | `false` | 为 `true` 时附带内存事件缓冲中 `cursor > after_cursor` 的事件。 |
+| `after_cursor` | integer | 否 | `0` | 事件游标，非负整数。 |
+| `include_result` | boolean | 否 | `true` | 为 `true` 时附带最新轮次的结果或部分输出分页对象。 |
+| `result_cursor` | string | 否 | `"0"` | 结果字符偏移，十进制数字字符串，取自上次返回的 `next_result_cursor`；非法格式返回 `invalid_params`。 |
+| `max_chars` | integer | 否 | `32000` | 1 到 60000；单页 `output_text` 最大字符数。 |
+
+**列表模式返回**：`{ "ok": true, "tasks": [TaskSummary...] }`，按 `updated_at` 倒序，最多 `limit` 条；损坏的任务文件记录 stderr 告警并跳过。
+
+**详情模式返回**
+
+| 字段 | 说明 |
+| - | - |
+| `timed_out` | 等待到期且未发生目标变化时为 `true`。 |
+| `task` | `TaskSummary`，字段见下表。 |
+| `pending_permissions` | 始终返回；无挂起时为 `[]`。 |
+| `events` | 仅 `include_events: true` 时出现：`{ events: [{ cursor, turn_id, seq, kind, payload, created_at }], next_cursor, has_more }`。 |
+| `result` | 仅 `include_result: true` 时出现：`{ final, turn_id, state, stop_reason, output_text, result_cursor, next_result_cursor, has_more, truncated, tool_calls_summary, usage, diagnostics, error }`。非终态时 `final: false`，`output_text` 为当前部分输出并按 `max_chars` 分页；终态时 `final: true`，从任务记录的 `output_text` 按 `result_cursor` / `max_chars` 切片。 |
+
+`TaskSummary` 字段：`task_id`、`agent_id`、`profile_id`、`driver`、`launch`（`{ command, args }`）、`cwd`、`external_session_id`、`state`、`permission_mode`、`model`、`mode`、`metadata`（固定含 `bunny_item_id`、`bunny_task_id`）、`active_child`（`{ pid, started_at, command }` 或 `null`）、`active_turn_id`、`latest_turn_id`、`forced_cancel`、`last_error`、`created_at`、`updated_at`、`turns[]`（每项含 `turn_id`、`turn_index`、`state`、`stop_reason`、`error`、`diagnostics`、`forced_cancel`、`started_at`、`completed_at`）。
+
+**错误**：任务不存在返回 `task_not_found`；`result_cursor` 非法或参数越界返回 `invalid_params`。
+
+## acp_respond_permission
+
+响应 `pending_permissions[]` 中的一条挂起权限请求，并可选等待任务继续推进。负责审批的入口是 `on-request` 模式的 ACP 任务；Codex 不产生挂起请求。
+
+| 参数 | 类型 | 必填 | 约束与说明 |
+| - | - | - | - |
+| `task_id` | string | 是 | 目标任务 ID。 |
+| `request_id` | string | 是 | 取自 `pending_permissions[].request_id`。 |
+| `decision` | string | 是 | `allow_once`、`allow_always`、`reject_once`、`reject_always` 或 `cancel`。 |
+| `wait_ms` | integer | 否 | 默认 `25000`，0 到 90000；下发决策后顺带等待任务继续推进。 |
+
+**选项匹配与回退**
+
+- 优先查找与 `decision` 同 `kind` 的选项；仅 `allow_always` 无匹配时可回退 `allow_once`，仅 `reject_always` 无匹配时可回退 `reject_once`。
+- `allow_once` 与 `reject_once` 只做精确匹配，不向 `always` 反向回退；`cancel`、无匹配或回退后仍无匹配时返回 `{ "outcome": { "outcome": "cancelled" } }`。
+- 定位成功后立即从挂起表移除、清理兜底定时器并唤醒等待者；若该任务已无挂起项且原状态为 `waiting_permission`，状态恢复为 `running`。重复调用同一 `request_id`、请求已取消、任务已终态或驱动不支持挂起审批时返回 `permission_request_not_found`。
+
+**成功返回**
+
+`ok`、`task_id`、`request_id`、`applied: true`、`state`、`timed_out`、`pending_permissions`、`next_cursor`。终态时内联与 `acp_dispatch` 相同的终态结果字段（`stop_reason`、`output_text`、`truncated`、`next_result_cursor`、`tool_calls_summary`、`usage`、`diagnostics`、`error`）；非终态时附 `partial_output_text`。`wait_ms` 等待在任务完结或触发下一个待审批请求时提前返回，超时返回当前快照且不视为错误。
+
+挂起项默认 300000ms 未响应时按 `reject_once` 结算（无该选项时返回 `cancelled` outcome）。`acp_cancel` 会先将该任务所有挂起请求以 `cancelled` 结算并清理定时器。
+
+**挂起权限条目字段**
+
+`request_id`、`task_id`、`turn_id`、`tool_call_id`、`kind`、`title`、`locations`、`available_decisions`（每项 `{ option_id, kind, name }`）、`created_at`。
+
+## acp_cancel
+
+请求异步取消任务的活跃 turn 或准备阶段，立即返回当前状态，不阻塞等待宽限期。详见 [cancellation.md](./cancellation.md)。
 
 | 参数 | 类型 | 必填 | 说明 |
 | - | - | - | - |
 | `task_id` | string | 是 | 目标任务。 |
-| `prompt` | array | 是 | 新 turn 的文本块数组。 |
-| `idempotency_key` | string | 是 | 同一任务内唯一的新 turn 幂等键。 |
-| `bunny_item_id`、`bunny_task_id` | string | 否 | 映射校验。 |
+| `reason` | string | 否 | 简短非敏感原因，最多 512 字符；写入前脱敏并压成单行、限 256 字符。 |
 
-**成功返回**：`task_id`、`external_session_id`、`turn_id`（新 turn）、`status`（通常为 `running`）、`prompt_delivered`（`"unknown"`）、`reused`。
-
-**行为与错误**
-
-- 同 `(task_id, idempotency_key)` 且 prompt 哈希相同：返回既有 turn 与当前任务状态（`reused: true`），不重发。同键不同 prompt 返回 `idempotency_conflict`。
-- 新键要求任务当前可续派且没有进行中的 turn：允许的状态为 `completed`，或 `cancelled` 且满足以下之一：`forced_cancel: false`（Agent 确认取消），或预派发取消（`prompt_delivered: false`）。任务处于 `failed`、`interrupted`、`unknown`、强制取消（`forced_cancel: true` 且 `prompt_delivered: "unknown"`）或被替代的旧终态时返回 `task_not_followable`。
-- 当前 turn 仍在进行时返回 `turn_in_progress`（`retryable: true`）。
-- 会话恢复：runtime 内该任务的连接仍存活且会话一致时直接复用子进程。否则重新启动子进程并 `initialize`，按 Agent 能力优先 `session/resume`；`resume` 返回 `-32601` 且声明 `loadSession`，或只声明 `loadSession` 时调用 `session/load`。两者都不可用或恢复失败时返回 `session_unresumable`，本次 turn 与任务落库 `failed`，保留原绑定。插件不会静默新建会话。
-- 准备阶段失败时返回的错误 `details` 附加 `task_id`、`turn_id`、`status: "failed"`、`prompt_delivered: false`；同键重试返回该失败 turn，新键返回 `task_not_followable`。
-
-**示例**
-
-```json
-{
-  "name": "acp_follow_up",
-  "arguments": {
-    "task_id": "ct_00000000-0000-4000-8000-000000000001",
-    "prompt": [{ "type": "text", "text": "Fix the failing tests." }],
-    "idempotency_key": "9e2a7c2f-7b2f-4a1f-8e6d-3a4b5c6d7e8f",
-    "bunny_item_id": "item-42",
-    "bunny_task_id": "task-7"
-  }
-}
-```
-
-```json
-{
-  "ok": true,
-  "task_id": "ct_00000000-0000-4000-8000-000000000001",
-  "external_session_id": "ses_abc123",
-  "turn_id": "trn_00000000-0000-4000-8000-000000000003",
-  "status": "running",
-  "prompt_delivered": "unknown",
-  "reused": false
-}
-```
-
-## acp_get_status
-
-只读、幂等、无副作用地读取任务摘要。`task_id` 必填，可选 Bunny 映射校验。
-
-**返回字段**
+**返回**
 
 | 字段 | 说明 |
 | - | - |
-| `task_id`、`bunny_item_id`、`bunny_task_id`、`agent_profile_id`、`cwd` | 任务映射与配置摘要。 |
-| `status` | 任务状态：`created`、`starting`、`running`、`cancelling`、`completed`、`cancelled`、`failed`、`interrupted`、`unknown`。 |
-| `prompt_delivered` | task 级投递投影：`false`、`true` 或 `"unknown"`。 |
-| `current_turn` | 当前 turn：`turn_id`、`seq`、`phase`、`stop_reason`、`prompt_delivered`、`outcome`、`forced_cancel`、`reason`、`started_at`、`finished_at`、`error`（只含 `code`、`message`、`retryable`）。 |
-| `external_session_id` | 已绑定的外部会话 ID；绑定前为 `null`。 |
-| `last_event_seq`、`earliest_cursor`、`last_event_at` | 最近事件序号、事件保留窗口起点与最近事件时间。 |
-| `last_error` | 任务最后错误（`code`、`message`、`retryable`）或 `null`。 |
-| `blocking_reason` | 仅 `failed`、`unknown`、`interrupted` 给出阻塞原因：取 `last_error.code`、turn 的 `reason` 或状态名；其他状态为 `null`。 |
-| `cancel_requested_at` | 取消接受时间，未取消为 `null`。 |
-| `superseded_by_task_id` | 旧任务被安全替代时指向新任务，否则为 `null`。 |
-| `created_at`、`updated_at` | 任务时间戳（ISO-8601 UTC，毫秒精度）。 |
+| `task_id` | 目标任务。 |
+| `accepted` | 首次接受、仍在 `cancelling` 的重复调用，以及无可取消活跃运行的任务为 `true`；终态任务为 `false`。 |
+| `already_terminal` | 任务在调用前已是终态时为 `true`。 |
+| `state` | 返回时的任务状态：活跃任务首次取消为 `cancelling`；重复取消仍为 `cancelling`；无活跃运行收尾时可为 `cancelled`；终态任务返回既有终态。 |
 
-**示例**
+**后续跟踪**：使用 `acp_inspect` 读取终态、`forced_cancel`、`stop_reason`、`error` 与 `diagnostics`。Agent 以 `stop_reason: "cancelled"` 确认时终态 `cancelled` 且 `forced_cancel: false`；宽限期届满或驱动强制回收进程树时终态 `cancelled` 且 `forced_cancel: true`；进程退出无法确认时终态 `unknown`。任务不存在返回 `task_not_found`。
 
-```json
-{
-  "name": "acp_get_status",
-  "arguments": { "task_id": "ct_00000000-0000-4000-8000-000000000001" }
-}
-```
+## 状态、权限模式与恢复
 
-```json
-{
-  "ok": true,
-  "task_id": "ct_00000000-0000-4000-8000-000000000001",
-  "bunny_item_id": "item-42",
-  "bunny_task_id": "task-7",
-  "agent_profile_id": "opencode",
-  "cwd": "/absolute/path/to/workspace",
-  "status": "completed",
-  "prompt_delivered": true,
-  "current_turn": {
-    "turn_id": "trn_00000000-0000-4000-8000-000000000002",
-    "seq": 1,
-    "phase": "completed",
-    "stop_reason": "end_turn",
-    "prompt_delivered": true,
-    "outcome": null,
-    "forced_cancel": null,
-    "reason": null,
-    "started_at": "2026-01-01T00:00:00.000Z",
-    "finished_at": "2026-01-01T00:00:05.000Z",
-    "error": null
-  },
-  "external_session_id": "ses_abc123",
-  "last_event_seq": 6,
-  "earliest_cursor": 1,
-  "last_event_at": "2026-01-01T00:00:05.000Z",
-  "last_error": null,
-  "blocking_reason": null,
-  "cancel_requested_at": null,
-  "superseded_by_task_id": null,
-  "created_at": "2026-01-01T00:00:00.000Z",
-  "updated_at": "2026-01-01T00:00:05.000Z"
-}
-```
-
-## acp_wait
-
-只读、幂等、有界等待。等待任务状态、当前 turn 或 `prompt_delivered` 相对调用时发生变化，或出现 `seq > after_cursor` 的事件。
-
-| 参数 | 类型 | 必填 | 默认值 | 说明 |
-| - | - | - | - | - |
-| `task_id` | string | 是 | | 目标任务。 |
-| `after_cursor` | integer | 否 | 调用时的 `last_event_seq` | 只把 `seq` 大于该值的事件视为新事件；调用时已存在的积压事件同样触发返回。 |
-| `timeout_ms` | integer | 否 | `15000` | 等待上限，0 到 30000。 |
-| `bunny_item_id`、`bunny_task_id` | string | 否 | | 映射校验。 |
-
-**返回**：`acp_get_status` 的全部摘要字段，加上 `timed_out`、`changed` 与 `cursor`（返回时的 `last_event_seq`，用于继续调用 `acp_list_events`）。
-
-- 状态或事件满足条件时立即返回 `timed_out: false`、`changed: true`。
-- 达到 `timeout_ms` 仍无变化时返回 `timed_out: true`、`changed: false`，这是正常结果。继续等待时重新调用并带入最新游标。
-- runtime 关闭时唤醒等待者并返回 `internal_error`，`details.reason: "runtime_closing"`。
-
-## acp_list_events
-
-按游标增量读取归一化任务事件。只读、幂等。
-
-| 参数 | 类型 | 必填 | 默认值 | 说明 |
-| - | - | - | - | - |
-| `task_id` | string | 是 | | 目标任务。 |
-| `after_cursor` | integer | 否 | `0` | 返回 `seq` 大于该值的事件。 |
-| `limit` | integer | 否 | `100` | 单页事件上限，1 到 500。 |
-| `bunny_item_id`、`bunny_task_id` | string | 否 | | 映射校验。 |
-
-**返回**：`task_id`、`events[]`（按 `seq` 升序）、`next_cursor`（已返回最后一个事件的 `seq`；空页保持 `after_cursor`）、`has_more`、`earliest_cursor`、`trimmed_before`、`gap`。
-
-- 游标落在已裁剪前缀（`after_cursor < earliest_cursor - 1`）时返回 `gap: true`、`trimmed_before: true`，并从 `earliest_cursor` 开始返回。调用方重置续读位置即可连续读取保留窗口。
-- 事件字段固定为 `seq`、`ts`、`turn_id`（可为 `null`）、`type`、`payload`、`replay`、`late`、`truncated`、`unknown`。
-- 事件保留上限由 `config.json` 的 `settings.max_event_bytes` 与 `settings.max_events_per_task` 控制，见 [安全与运维说明](./security-and-operations.md)。
-
-**事件类型**
-
-| 来源 | `type` | 说明 |
-| - | - | - |
-| `session/update` 文本与消息类 | `agent_message_chunk`、`agent_thought_chunk`、`user_message_chunk`、`subagent_update`、`session_message`、`session_message_chunk`、`compaction_summary_chunk` | 保留更新字段（含 `content` 文本），逐字段脱敏。 |
-| 工具调用 | `tool_call`、`tool_call_update` | 摘要字段 `toolCallId`、`kind`、`status`、`title`、`locations`（最多 50 条）；`tool_call_update` 在 `status: "failed"` 时附 `output_summary`（最多 2048 字符）。权限缓存由同一调用链上的权限控制器维护。 |
-| 计划与状态 | `plan`、`plan_update`、`plan_removed`、`available_commands_update`、`current_mode_update`、`config_option_update`、`session_info_update`、`usage_update`、`notice`、`compaction_update` | 保留更新字段并脱敏。 |
-| 未知更新或缺少工具调用 ID 的工具更新 | `unknown_update` | 保存脱敏后的原始更新，`unknown: true`。适配器在边界拒绝非对象 `update` 并记录诊断，事件流由归一化函数支持该输入。 |
-| 权限审计 | `permission_decision` | 每个权限请求在响应写出后记录决策、命中规则、原因、`option`、`delivered` 与摘要字段，详见 [permissions.md](./permissions.md)。 |
-| 未支持 Client 请求 | `unsupported_client_request` | 每个任务内每个方法只记录一次，跨连接与重启持久去重。 |
-| 取消 | `cancel_requested`、`cancel_diagnostics`、`tool_call_update`（`premarked: true`） | 取消接受、取消收尾结论与强制终止诊断，详见 [cancellation.md](./cancellation.md)。 |
-
-- `replay: true`：`session/load` 重放期间的更新，不计入当前 turn 结果。
-- `late: true` 且 `turn_id: null`：任务或当前 turn 已终态、prompt 响应已到达，或取消协调器开始强制终止后到达的更新，不改变终态或结果。
-- `truncated: true`：整条事件行超过 `max_event_bytes`，`payload` 被替换为 `{ "truncated": true }`。
-
-## acp_get_result
-
-读取终态结果、诊断与分页输出。只读、幂等。
-
-| 参数 | 类型 | 必填 | 默认值 | 说明 |
-| - | - | - | - | - |
-| `task_id` | string | 是 | | 目标任务。 |
-| `turn_id` | string | 否 | 最新的终态 turn | 指定时读取该 turn；不存在返回 `task_not_found`，属于其他任务返回 `task_mapping_mismatch`。 |
-| `cursor` | string | 否 | `"0"` | `output_text` 的 Unicode 字符偏移。 |
-| `max_chars` | integer | 否 | `settings.result_page_default_chars`（30000） | 单页 `output_text` 最大字符数，1 到 `min(result_page_max_chars, 60000)`。 |
-| `bunny_item_id`、`bunny_task_id` | string | 否 | | 映射校验。 |
-
-**非终态返回**：`ok: true`、`final: false`，带 `task_id`、`turn_id`、`status`、`turn_phase`、`output_text: ""`、`output_chars: 0`、`has_more: false`、`cursor`、`next_cursor`、`diagnostics: null` 等字段。结果尚未固化时返回 `result_not_ready`（`retryable: true`）。
-
-**终态返回**（`final: true`）
-
-| 字段 | 说明 |
-| - | - |
-| `task_id`、`turn_id` | 结果归属。 |
-| `status`、`outcome` | 终态：`completed`、`cancelled`、`failed`、`interrupted`、`unknown`。`outcome` 当前与 `status` 相同。 |
-| `stop_reason` | `end_turn`、`max_tokens`、`max_turn_requests`、`refusal`；Agent 明确确认取消为 `cancelled`；其他情况为 `null`。 |
-| `prompt_delivered`、`forced_cancel`、`reason` | 投递确定性、强制取消标记与原因。 |
-| `output_text` | 当前页的 Agent 文本输出（只聚合当前 turn 的非重放、非迟到 `agent_message_chunk`）。 |
-| `output_chars`、`output_truncated` | 已固化输出总字符数与截断标记；存储上限 1,000,000 字符。 |
-| `tool_calls`、`tool_calls_truncated` | 工具调用摘要数组（`tool_call_id`、`name`、`kind`、`status`、`title`、`locations`、`output_summary`），最多 500 条。 |
-| `usage` | 最近一次 `usage_update` 的脱敏载荷，缺失为 `null`。 |
-| `duration_ms`、`started_at`、`finished_at`、`finalized_at` | 耗时与时间戳。 |
-| `cursor`、`next_cursor`、`has_more` | 分页游标。`next_cursor` 为下一页起点；游标超出已存长度时返回空页且 `has_more: false`。 |
-| `diagnostics` | 诊断对象，见下表。 |
-| `error` | 终态错误对象（`code`、`message`、`retryable`、`details`），脱敏后保存；正常完成为 `null`。 |
-
-**`diagnostics` 字段**
-
-| 字段 | 说明 |
-| - | - |
-| `phase` | `spawn`、`initialize`、`session_new`、`session_resume`、`session_load`、`prompt_validate`、`prompt_dispatch`、`turn_running`、`cancel`、`restart_recovery`；正常完成为 `null`。 |
-| `error_class` | 优先取 `error.code`，其次取 turn 的 `reason`；正常完成为 `null`。 |
-| `error_code`、`error_message` | 终态错误码与脱敏后的说明。 |
-| `acp_error` | 存在 JSON-RPC 错误响应时为 `{ jsonrpc_code, method, agent_message, reason }`；否则为 `null`。 |
-| `prompt_delivered` | `false`、`true` 或 `"unknown"`。 |
-| `retry_safe` | 仅当确定未投递（`prompt_delivered: false`）时为 `true`；已投递或投递不确定时为 `false`。 |
-| `uncertain` | `unknown` 与 `interrupted` 为 `true`，其他为 `false`。 |
-| `reason`、`forced_cancel` | 与结果同名字段一致。 |
-| `exit_code`、`signal` | 子进程退出码与信号；进程仍存活或不可得时为 `null`。 |
-| `stderr_summary` | 脱敏并限长（默认 16 KiB）的尾部摘要：`text`、`bytes`、`max_bytes`、`truncated`、`retained_bytes`、`total_bytes`。 |
-| `cancel_diagnostics` | 最近一次 `cancel_diagnostics` 事件摘要：`outcome`、`forced_cancel`、`prompt_delivered`、`reason`、`grace_ms` 与 `termination`（`confirmed`、`method`、`pid`、`exit_code`、`signal`、`process_alive`、`taskkill_code`、`signal_sent`）。 |
-
-终态结果在 turn 达到终态时固化到 `store/results/<turn_id>.json`，写入后只读，重复读取与分页读取返回同一份内容。迟到事件只进入事件流，不改变结果。
-
-## acp_get_transcript
-
-分页读取归一化事件摘要与指定 turn 的请求记录。只读、幂等。
-
-| 参数 | 类型 | 必填 | 默认值 | 说明 |
-| - | - | - | - | - |
-| `task_id` | string | 是 | | 目标任务。 |
-| `turn_id` | string | 否 | 全部事件 | 指定时只返回该 turn 的事件，并在 `prompt` 返回该 turn 的请求记录摘要。 |
-| `cursor` | string | 否 | `"0"` | 事件 `seq` 坐标，与 `acp_list_events` 共用。 |
-| `limit` | integer | 否 | `settings.transcript_page_default`（100） | 单页条目上限，1 到 `min(settings.transcript_page_max, 500)`。 |
-| `bunny_item_id`、`bunny_task_id` | string | 否 | | 映射校验。 |
-
-**返回**：`task_id`、`turn_id`（未指定时 `null`）、`items[]`、`prompt`（未指定 turn 时为 `null`）、`cursor`、`next_cursor`、`has_more`、`earliest_cursor`、`trimmed_before`、`gap`。
-
-- `items[]` 每项字段：`seq`、`ts`、`turn_id`、`type`、`role`（`user`、`agent`、`tool`、`system`）、`replay`、`late`、`truncated`、`unknown`、`text`、`payload`。
-- 消息类事件的文本提取到 `text`；`payload` 经结构化脱敏。单条摘要上限 2,048 字符，超长文本截断并置 `truncated: true`，超长 `payload` 替换为 `{ "truncated": true, "preview": "..." }`。
-- `prompt` 字段：`turn_id`、`seq`、`prompt_summary`、`prompt_sha256`、`prompt_bytes`、`truncated` 与脱敏后的 `prompt` 块数组。
-
-## acp_cancel_task
-
-接受对当前 turn 或准备阶段的异步取消请求，立即返回当前状态，不等待宽限期。按 `task_id` 幂等，详见 [cancellation.md](./cancellation.md)。
-
-| 参数 | 类型 | 必填 | 说明 |
-| - | - | - | - |
-| `task_id` | string | 是 | 目标任务。 |
-| `reason` | string | 否 | 简短原因，最多 512 字符。写入事件前脱敏、压成单行并限 256 字符，只写非敏感描述。 |
-| `bunny_item_id`、`bunny_task_id` | string | 否 | 映射校验。 |
-
-**返回**：`task_id`、`accepted`（首次接受与仍在 `cancelling` 的重复调用为 `true`，终态无副作用调用为 `false`）、`status`（通常为 `cancelling`，并发收敛后可能是终态）、`already_terminal`、`cancel_requested_at`、`cancel_grace_ms`（profile 的取消宽限期；配置不可用时为 `null`，后台按 10,000 ms 处理）。
-
-**后续跟踪**：使用 `acp_get_status`、`acp_wait` 或 `acp_get_result` 读取终态、`forced_cancel`、`reason` 与诊断。已通过显式取消拒绝的 Agent 返回 `cancelled`、`forced_cancel: false`、`stop_reason: "cancelled"`、`prompt_delivered: true`，任务可继续 `acp_follow_up`。宽限期届满强制终止并确认退出返回 `cancelled`、`forced_cancel: true`、`prompt_delivered: "unknown"`、`reason: "cancel_grace_expired"`，任务不可续派。
-
-## 状态与终态
+### 任务状态
 
 | 类别 | 状态 |
 | - | - |
-| 非终态 | `created`、`starting`、`running`、`cancelling` |
+| 进行中 | `starting`、`running`、`waiting_permission`、`cancelling` |
 | 终态 | `completed`、`cancelled`、`failed`、`interrupted`、`unknown` |
 
-- `interrupted`：插件重启时 turn 已进入 `dispatching` 或 `dispatched` 且无终态结果，`prompt_delivered: "unknown"`，原因 `conductor_restarted_during_dispatch` 或 `conductor_restarted_while_running`。
-- `unknown`：运行期失去可观测结果（派发后进程退出、连接中断、响应无法解析、取消期间连接丢失或强制终止未确认等），`prompt_delivered: "unknown"`。
-- `interrupted`、`unknown`、`failed` 任务不可续派；`unknown` 与 `interrupted` 不自动重试，也不重放 prompt。
-- `completed` 与可续派的 `cancelled` 任务可继续 `acp_follow_up`。
-- 首版无人值守，权限请求即时决策，状态集合中没有 `needs_input`。
+- `interrupted`：宿主重启或异常退出后启动恢复检出未完成任务，清理登记的 `active_child` 并保留 `external_session_id` 与已有输出，诊断含 `interrupted_reason: "host_restarted"`。
+- `unknown`：运行期失去可观测结果（如取消期间连接丢失或强制终止未确认），结果不确定。
+- `completed`、`failed` 或未强制取消的 `cancelled` 任务可用 `task_id` 直接续派；`interrupted`、`unknown` 或曾 `forced_cancel` 的任务必须显式传 `force_resume: true`，否则返回 `task_resume_confirmation_required`。
 
-## 错误码
+### 四档 `permission_mode`
 
-工具失败统一返回 `{ "ok": false, "error": { "code", "message", "retryable", "details" } }`。`retryable` 为 `true` 表示可以用相同参数与相同幂等键稍后重试。
+| 模式 | 只读类（`read`、`search`、`think`） | 文件变更类（`edit`、`delete`、`move`） | 命令执行（`execute`） | 其他（`fetch`、`other`、缺失 `kind`） |
+| - | - | - | - | - |
+| `readonly` | 自动允许 | 自动拒绝 | 自动拒绝 | 自动拒绝 |
+| `workspace-write`（默认） | 自动允许，除非涉及系统凭据敏感目录外泄禁区 | `locations` 非空且全部位于 `cwd` 内时自动允许，否则自动拒绝 | 自动允许，明显越界破坏性命令（如递归删除根目录）除外 | 携 `locations` 且存在越出 `cwd` 的路径时自动拒绝，否则自动允许 |
+| `full-auto` | 自动允许 | 自动允许 | 自动允许 | 自动允许 |
+| `on-request` | `cwd` 内自动允许；任一 `location` 越出 `cwd` 时挂起 | `edit` 的 `locations` 非空且全部位于 `cwd` 内时自动允许，否则挂起；`delete`、`move` 一律挂起 | 一律挂起等待审批 | 一律挂起等待审批（缺失 `locations` 的文件变更同样挂起） |
+
+- 自动允许时优先选择 `allow_once`，仅当 Agent 未提供 `allow_once` 时选择 `allow_always`。
+- 自动拒绝时选择 `reject_once`；Agent 未提供 `reject_once` 时直接返回 `cancelled` outcome，不反向回退 `reject_always`。
+- 判定基于 Agent 通过 ACP 上报的 `kind`、`locations` 与 `cwd` 真实路径；挂起状态通过 `waiting_permission` 与 `pending_permissions` 暴露。
+- **Codex 限制**：`codex exec` 为非交互模式，无法挂起审批；`on-request` 自动回退为 `workspace-write`，并在 `diagnostics.permission_mode_fallback` 写入固定说明 `codex exec runs non-interactively; downgraded on-request to workspace-write`。Codex 的 `readonly`、`workspace-write`、`full-auto` 分别映射到 `--sandbox read-only`、`workspace-write`、`danger-full-access`。
+
+### 运行期诊断与错误码
+
+请求级失败返回 `{ "ok": false, "error": { "code", "message", "retryable", "details" } }`：
 
 | 错误码 | retryable | 触发场景与处理 |
 | - | - | - |
-| `invalid_params` | false | 参数不符合 schema、未知工具、配置缺失或非法（`details.reason: "config_missing"` 或 `"config_invalid"`，`details.errors` 给出精确路径）、工具校验类存储错误（`store_validation_failed` 映射）。按 `message` 与 `details` 修正输入或配置。 |
-| `profile_not_found` | false | `agent_profile_id` 不在 `config.json` 的 `profiles` 中（`details.agent_profile_id`）。修正 profile 或调用参数。 |
-| `cwd_not_allowed` | false | `cwd` 缺失、非绝对路径、目录不可访问、真实路径位于 `allowed_cwd_roots` 之外，或某个 `allowed_cwd_roots` 条目不可访问。`details.reason` 取值：`cwd_missing`、`cwd_not_absolute`、`cwd_not_found`、`cwd_unreadable`、`cwd_not_directory`、`cwd_unresolvable`、`allowed_root_not_found`、`allowed_root_not_directory`、`allowed_root_unresolvable`、`outside_allowed_roots`。 |
-| `unsupported_content_block` | false | prompt 含非 `text` 块。`details` 含 `index`、`type`、`supported: ["text"]`。改用文本块。 |
-| `prompt_too_large` | false | 合并文本超过 262,144 字节。`details` 含 `max_bytes`、`actual_bytes`。拆分或精简 prompt。 |
-| `idempotency_conflict` | false | 同一幂等键对应不同的请求内容或 prompt。为新请求生成新的 `idempotency_key`。 |
-| `turn_in_progress` | true | 任务当前 turn 仍在进行。先用 `acp_get_status` 或 `acp_wait` 等待终态，再按需续派。 |
-| `profile_concurrency_limit` | true | 同一 profile 的非终态 turn 数达到 `max_concurrent_turns`。`details` 含 `agent_profile_id`、`max_concurrent_turns`、`in_flight_turns`。稍后重试或等待其他任务终态。 |
-| `task_not_found` | false | `task_id` 或指定 `turn_id` 不存在。核对 ID 与数据目录。 |
-| `task_mapping_mismatch` | false | 提供的 `bunny_item_id` / `bunny_task_id` 与持久化映射不一致，或 `turn_id` 属于其他任务。核对映射。 |
-| `task_not_followable` | false | 任务当前状态不允许续派（`failed`、`unknown`、`interrupted`、强制取消、被替代旧任务等）。按 `details` 判断创建新任务或结束。 |
-| `create_retry_not_allowed` | false | 同创建幂等键命中既有任务，但该任务不属于可安全重试的预派发失败。`details` 含 `existing_task_id`、`status`、`prompt_delivered`、`has_binding`。用既有 `task_id` 查询状态，或为新请求使用新键。 |
-| `conductor_instance_locked` | true | 同一数据目录已被另一个存活实例持有 `.owner.lock`。`details.owner` 含 `pid`、`started_at`、`pid_started_at`。关闭其他实例或为当前实例设置独立的 `BUNNY_ACP_DATA_DIR`。 |
-| `result_not_ready` | true | 终态结果尚未固化。稍后重试 `acp_get_result`。 |
-| `agent_unavailable` | false | profile 的 `command` 未找到或不可执行（`details.reason: "command_not_found"`）。修正 `command`；Windows 上指向原生 `.exe` / `.com` 或使用 `node` 加入口脚本。 |
-| `spawn_failed` | false | 子进程创建失败。检查 `command`、权限与系统资源。 |
-| `protocol_version_unsupported` | false | 外部 Agent 返回的 ACP `protocolVersion` 非 1，或返回 `-32022` / 版本不匹配。首版只支持 ACP v1。 |
-| `auth_required` | false | 外部 Agent 返回 `-32000`（认证要求），可发生在 `initialize`、`session/new`、`session/load`、`session/resume`、`session/prompt`。用该 Agent 自己的 CLI 完成登录后重试。`details` 含 `phase`、`method`、`jsonrpc_code`、`agent_message`。 |
-| `handshake_failed` | false | `initialize` 返回一般错误或结构非法。检查 Agent 版本与 ACP 支持。 |
-| `session_setup_failed` | false | `session/new` 失败（非 `auth_required`、非超时、非参数错误）。`details` 含 `cause_code`、`jsonrpc_code`、`agent_message`。 |
-| `session_unresumable` | false | 续派时外部会话无法恢复：Agent 未声明 `session/resume` 与 `loadSession`，或恢复调用失败。`details` 含 `capability`、`cause_code`、`session_id` 等。创建新任务以建立新会话。 |
-| `agent_error` | false | 外部 Agent 返回 JSON-RPC 错误响应（`details.jsonrpc_code`、`method`、`agent_message`）。 |
-| `protocol_error` | false | 外部 Agent 违反协议：非法 JSON、非法消息结构、超长行、非法结果结构、`-32700` / `-32600`、错误对象缺少整数 `code` 等。 |
-| `process_exited` | false | 子进程退出、stdout 关闭、超长行关闭连接，或派发因取消中止。 |
-| `request_timeout` | false | 准备阶段或控制面请求在 `setup_timeout_ms` 预算内未完成（`session/prompt` 运行时长本身不设超时）。`details` 含 `phase`、`method`、`timeout_ms`、`request_id`。 |
-| `conductor_state_incomplete` | false | 启动恢复检出非终态任务缺少对应 turn，任务被置为 `failed`。该码出现在任务的 `last_error` 与 `blocking_reason` 中，可同创建幂等键安全重试。 |
-| `not_implemented` | false | 当前版本仅 `acp_list_agents` 返回该码（`details.tool`）。 |
-| `internal_error` | false | 未归类的内部错误，或存储层错误映射。查看 `details.store_code`：`store_invalid_data_dir`、`store_corrupt`、`store_io_error`、`store_schema_too_new`、`store_migration_failed`、`store_lock_timeout`、`binding_conflict`、`external_session_conflict`、`turn_not_found`、`result_immutable`、`invalid_state_transition`。其中 `store_lock_timeout` 可稍后重试，其余需检查数据目录或状态文件。 |
+| `invalid_params` | false | 参数不符合 schema、未知工具、`task_id` 与新建字段互斥冲突、`force_resume` 缺少 `task_id`、`result_cursor` 非法。按 `details.errors` 修正。 |
+| `invalid_command` | false | 自定义命令或参数含非法字符、换行或无法安全转义。修正命令或参数。 |
+| `executable_not_found` | false | 直接传入的 `command` 未在 PATH 或指定路径找到。检查命令或改用 `agent_id`。 |
+| `agent_not_available` | false | 未提供 `agent_id` 或 `command`，或 `agent_id` 未命中/未安装/探测不可用；`details.available_ids` 给出当前可用 ID。 |
+| `invalid_cwd` | false | `cwd` 不是字符串、不存在、不是目录或不可访问。传入已存在且可访问的目录绝对路径。 |
+| `unsupported_prompt_block` | false | 内容块类型、结构不合法或目标驱动/Agent 能力不支持。改用支持的块类型。 |
+| `prompt_too_large` | false | 字符串或所有 `text` 块合并超过 262,144 字节；`details` 含 `max_bytes`、`actual_bytes`。 |
+| `unsupported_driver` | false | `driver` 不是 `acp` 或 `codex`。 |
+| `config_invalid` | false | 可选 `config.json` 存在但 JSON 语法或 schema 非法；`details.errors` 给出精确路径。 |
+| `task_not_found` | false | 指定 `task_id` 不存在。核对 ID 与数据目录。 |
+| `task_busy` | true | 任务已有活跃 turn；`details` 含 `task_id`、`turn_id` 与 `pending_permissions`。先用 `acp_inspect` 等待终态。 |
+| `task_resume_confirmation_required` | false | 任务为 `interrupted`、`unknown` 或曾 `forced_cancel`，需要显式 `force_resume: true`；`details` 含 `task_id`、`external_session_id`、`lifecycle_state`、`forced_cancel`、`last_turn_summary`。 |
+| `external_session_id_missing` | false | 需要恢复但任务没有非空 `external_session_id`。新建任务。 |
+| `permission_request_not_found` | false | `task_id` 与 `request_id` 没有对应挂起请求（已响应、已取消、已终态或 Codex 任务）。 |
+| `internal_error` | false | 未归类内部错误、运行时正在关闭（`details.reason: "runtime_closing"`）或存储层错误（查看 `details.store_code`）。 |
 
-说明：
+运行期诊断错误（位于任务终态的 `error.code` 或 `diagnostics.error_class`）常见值：`auth_required`、`agent_error`、`agent_process_exited`、`session_resume_unsupported`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`。
 
-- `task_uncertain` 在 `src/errors.mjs` 中定义保留，当前工具路径不会返回该码；终态不确定信息通过结果的 `status`（`unknown` / `interrupted`）与 `diagnostics.uncertain` 表达。
-- `profile`、cwd 与配置校验在启动外部 Agent 之前完成，校验失败时不创建任务、不启动子进程。
-- 工具名未知时 `details` 为 `{ "tool": "<name>" }`；其他错误的 `details` 字段随触发场景变化。
+`diagnostics` 常见字段：`phase`、`error_class`、`error_message`、`acp_error`、`stderr_summary`、`prompt_delivered`、`forced_cancel`、`cancel_reason`、`permission_mode_fallback`、`mode_ignored`、`interrupted_reason`。`stderr_summary`、`error_message`、`acp_error` 与 `cancel_reason` 等插件诊断字段会做限长脱敏；`output_text`、`tool_calls_summary` 与任务记录业务字段按原样返回与保存。
 
-## 常见失败处理
+### 常见失败处理
 
 | 现象 | 处理 |
 | - | - |
-| 创建或续派返回 `invalid_params`，`details.reason` 为 `config_missing` / `config_invalid` | 在 `<data-dir>/config.json` 放入或修正配置；按 `details.errors[].path` 定位字段。 |
-| `cwd_not_allowed` | 传入已存在目录的绝对路径，并确保其真实路径位于该 profile 的 `allowed_cwd_roots` 内。 |
-| `auth_required` | 用外部 Agent 自己的 CLI 登录并确认其可独立运行，再重试。插件与仓库不保存或注入凭据。 |
-| 任务终态为 `failed` 且 `diagnostics.retry_safe: true` | 确定未投递，可按同一创建幂等键重试（可能触发 `reattempt`），或为续派准备阶段失败创建新任务。 |
-| 任务终态为 `unknown` 或 `interrupted` | 结果不确定，按 `diagnostics` 与 `cancel_diagnostics` 排查，不重放 prompt；创建新任务重新派发。 |
-| 连续收到 `conductor_instance_locked` | 关闭占用同一数据目录的其他插件实例，或为该实例配置独立的 `BUNNY_ACP_DATA_DIR`。 |
-| 事件分页出现 `gap: true` 或 `trimmed_before: true` | 从返回的 `earliest_cursor` 继续读取保留窗口内的事件。 |
+| `agent_not_available` | 调用 `acp_discover_agents({ refresh: true })` 查看 `available_ids` 与各条目的 `installed` / `reason`；确认已安装并通过探测，或改用 `command` + `args` 直接启动。 |
+| 任务终态 `failed` 且 `error.code` 为 `auth_required` | 用外部 Agent 自己的 CLI 完成登录并确认可独立运行后，新建任务重试；插件与仓库不保存或注入凭据。 |
+| `config_invalid` | 可选 `config.json` 存在但非法；按 `details.errors[].path` 修正，或移除该文件回到零配置自动发现。 |
+| `task_busy` | 用 `acp_inspect({ task_id, wait_ms })` 等待当前 turn 终态，或先 `acp_cancel`；不要重复续派。 |
+| `task_resume_confirmation_required` | 检查目标 `cwd` 的 `git status` / `git diff`；适合沿用上下文时传 `force_resume: true`，否则新建任务。 |
+| 任务终态 `unknown` 或 `interrupted` | 结果不确定，读取 `diagnostics` 排查；不自动重放 prompt，按工作区状态新建任务或显式恢复。 |
+| `permission_request_not_found` | 重新 `acp_inspect` 查看最新 `pending_permissions`；若任务使用 Codex，挂起审批不可用，改用 `workspace-write` / `readonly` / `full-auto` 的沙箱语义。 |
+| 输出被截断 | 使用返回的 `next_result_cursor` 作为 `acp_inspect.result_cursor` 继续读取，直到 `has_more: false`。 |

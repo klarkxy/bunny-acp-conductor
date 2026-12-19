@@ -3,14 +3,14 @@
   "name": "bunny-acp-conductor",
   "displayName": "Bunny ACP Conductor",
   "version": "0.1.0",
-  "description": "Connect Bunny to external ACP agents while maintaining task and session mappings.",
+  "description": "Discover local ACP and Codex CLI agents and dispatch, inspect, approve and cancel their tasks from Bunny.",
   "author": "klarkxy",
   "icon": "icon.png",
   "category": "Code",
   "exampleQueries": [
-    "Create an ACP task for this implementation request",
-    "Check the status of the ACP task and collect its result",
-    "Continue the ACP task in the same session"
+    "Discover the ACP and Codex CLI agents installed on this machine",
+    "Dispatch a code review task to a local ACP agent",
+    "Inspect the running ACP task and respond to its permission request"
   ],
   "apps": [],
   "mcpServers": [

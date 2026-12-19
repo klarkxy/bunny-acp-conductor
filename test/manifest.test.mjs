@@ -9,8 +9,40 @@ import { validatePackage } from "../scripts/validate-package.mjs";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 
+const V2_TOOL_NAMES = [
+  "acp_discover_agents",
+  "acp_dispatch",
+  "acp_inspect",
+  "acp_respond_permission",
+  "acp_cancel"
+];
+
+const LEGACY_TOOL_NAMES = [
+  "acp_list_agents",
+  "acp_create_task",
+  "acp_follow_up",
+  "acp_get_status",
+  "acp_wait",
+  "acp_list_events",
+  "acp_get_result",
+  "acp_get_transcript",
+  "acp_cancel_task"
+];
+
+const V2_CONTRACT_FILES = [
+  "skills/acp-conductor/SKILL.md",
+  "README.md",
+  "docs/tool-reference.md",
+  "docs/agent-matrix.md",
+  "scripts/run-agent-matrix.mjs"
+];
+
 function readJson(relativePath) {
   return JSON.parse(fs.readFileSync(path.join(ROOT, relativePath), "utf8"));
+}
+
+function readText(relativePath) {
+  return fs.readFileSync(path.join(ROOT, relativePath), "utf8");
 }
 
 test("plugin manifest contains the contract fields and references existing capabilities", () => {
@@ -20,14 +52,14 @@ test("plugin manifest contains the contract fields and references existing capab
     name: "bunny-acp-conductor",
     displayName: "Bunny ACP Conductor",
     version: "0.1.0",
-    description: "Connect Bunny to external ACP agents while maintaining task and session mappings.",
+    description: "Discover local ACP and Codex CLI agents and dispatch, inspect, approve and cancel their tasks from Bunny.",
     author: "klarkxy",
     icon: "icon.png",
     category: "Code",
     exampleQueries: [
-      "Create an ACP task for this implementation request",
-      "Check the status of the ACP task and collect its result",
-      "Continue the ACP task in the same session"
+      "Discover the ACP and Codex CLI agents installed on this machine",
+      "Dispatch a code review task to a local ACP agent",
+      "Inspect the running ACP task and respond to its permission request"
     ],
     apps: [],
     mcpServers: ["bunny-acp-conductor.mcp.json"],
@@ -70,9 +102,9 @@ test("MCP declaration uses a PATH interpreter and relative package script argume
   assert.equal(JSON.stringify(declaration).includes("https://"), false);
 });
 
-test("Skill frontmatter matches the directory and body stays generic while referencing conductor tools", () => {
+test("Skill frontmatter matches the directory and body covers exactly the five v2 tools without legacy names", () => {
   const skillPath = "skills/acp-conductor/SKILL.md";
-  const text = fs.readFileSync(path.join(ROOT, skillPath), "utf8");
+  const text = readText(skillPath);
   const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
   assert.ok(match, "frontmatter must exist");
   const fields = {};
@@ -82,14 +114,36 @@ test("Skill frontmatter matches the directory and body stays generic while refer
   }
   assert.equal(fields.name, "acp-conductor");
   assert.ok(fields.description.length > 20);
-  // SKILL.md tool-name coverage migrates with the v2 tool surface in #31; keep the generic guard here.
-  assert.match(text, /\bacp_[a-z_]+\b/);
+
+  const referenced = new Set(text.match(/\bacp_[a-z_]+\b/g) ?? []);
+  assert.deepEqual([...referenced].sort(), [...V2_TOOL_NAMES].sort());
+  for (const toolName of V2_TOOL_NAMES) {
+    assert.ok(text.includes(toolName), "SKILL.md must reference " + toolName);
+  }
+  for (const legacyName of LEGACY_TOOL_NAMES) {
+    assert.equal(text.includes(legacyName), false, "SKILL.md must not reference " + legacyName);
+  }
+  assert.equal(text.includes("config.json"), false, "SKILL.md must not require a static config.json");
   assert.equal(text.includes("klarkxy"), false);
   assert.equal(text.includes("github.com"), false);
   assert.equal(text.includes("bunny-acp-conductor"), false);
   assert.equal(text.includes("Issue #"), false);
   assert.doesNotMatch(text, /[A-Za-z]:[\\/]Users[\\/]/i);
   assert.equal(/[\u4e00-\u9fff]/.test(text), true);
+});
+
+test("v2 contract docs and matrix script use all five v2 tools and no legacy tool names", () => {
+  for (const relativePath of V2_CONTRACT_FILES) {
+    const text = readText(relativePath);
+    for (const toolName of V2_TOOL_NAMES) {
+      assert.ok(text.includes(toolName), relativePath + " must reference " + toolName);
+    }
+    for (const legacyName of LEGACY_TOOL_NAMES) {
+      assert.equal(text.includes(legacyName), false, relativePath + " must not reference " + legacyName);
+    }
+    assert.doesNotMatch(text, /[A-Za-z]:[\\/]Users[\\/]/i, relativePath + " must not contain a local Windows user path");
+    assert.doesNotMatch(text, /\/Users\/[A-Za-z0-9._-]+\//, relativePath + " must not contain a local macOS user path");
+  }
 });
 
 test("example config validates and package self-check passes", () => {
