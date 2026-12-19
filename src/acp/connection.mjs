@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { Buffer } from "node:buffer";
 import { ERROR_CODES, createError, isPlainObject } from "../errors.mjs";
 import { createLogger, redactText } from "../log.mjs";
@@ -54,6 +55,48 @@ function readEnvValue(env, name, platform) {
   return undefined;
 }
 
+function normalizeLaunchPlan(launchPlan, { cwd, env, platform }) {
+  const fail = (message, details) => new AcpError(createError(
+    ERROR_CODES.SPAWN_FAILED,
+    message,
+    { retryable: false, details: { phase: "spawn", ...details } }
+  ));
+  if (!isPlainObject(launchPlan)) {
+    throw fail("Invalid launch plan.", { reason: "invalid_launch_plan" });
+  }
+  const command = typeof launchPlan.spawnCommand === "string" && launchPlan.spawnCommand.length > 0
+    ? launchPlan.spawnCommand
+    : (typeof launchPlan.command === "string" && launchPlan.command.length > 0 ? launchPlan.command : null);
+  if (command === null || command.includes("\0") || /[\r\n]/.test(command)) {
+    throw fail("Invalid launch plan command.", { reason: "invalid_launch_command" });
+  }
+  const argsSource = Array.isArray(launchPlan.spawnArgs)
+    ? launchPlan.spawnArgs
+    : (Array.isArray(launchPlan.args) ? launchPlan.args : []);
+  if (argsSource.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
+    throw fail("Invalid launch plan arguments.", { reason: "invalid_launch_args" });
+  }
+  const launchCwd = typeof launchPlan.cwd === "string" && launchPlan.cwd.length > 0
+    ? launchPlan.cwd
+    : (typeof cwd === "string" && cwd.length > 0 ? cwd : process.cwd());
+  const launchEnv = isPlainObject(launchPlan.env) ? launchPlan.env : (isPlainObject(env) ? env : process.env);
+  const profileId = typeof launchPlan.profile_id === "string" && launchPlan.profile_id.length > 0
+    ? launchPlan.profile_id
+    : (typeof launchPlan.profileId === "string" && launchPlan.profileId.length > 0 ? launchPlan.profileId : "external-agent");
+  return {
+    profile_id: profileId,
+    command,
+    args: [...argsSource],
+    cwd: path.resolve(launchCwd),
+    env: launchEnv,
+    shell: false,
+    spawnOptions: isPlainObject(launchPlan.spawnOptions) ? { ...launchPlan.spawnOptions } : {},
+    resolvedPath: typeof launchPlan.resolvedPath === "string" ? launchPlan.resolvedPath : command,
+    shimType: typeof launchPlan.shimType === "string" ? launchPlan.shimType : "native",
+    platform
+  };
+}
+
 function collectSecrets(profile, env, platform, extraSecrets) {
   const collected = [];
   const add = (value) => {
@@ -85,6 +128,8 @@ export class AcpConnection {
     killTimeoutMs = DEFAULT_KILL_TIMEOUT_MS,
     exitStreamDrainMs = DEFAULT_EXIT_STREAM_DRAIN_MS,
     spawnImpl = spawn,
+    launchPlan = null,
+    onChildSpawned = null,
     onDiagnostic = null
   } = {}) {
     const normalizedRequestTimeoutMs = requestTimeoutMs === undefined ? DEFAULT_REQUEST_TIMEOUT_MS : requestTimeoutMs;
@@ -94,22 +139,33 @@ export class AcpConnection {
       throw new TypeError("exitStreamDrainMs must be a non-negative number");
     }
 
-    const planResult = prepareLaunchPlan(profile, { cwd, env, platform });
-    if (!planResult.ok) throw asAcpError(planResult.error);
-    const plan = planResult.plan;
-    this.profileId = plan.profile_id;
-    this._logger = logger;
-    this._launchProfile = isPlainObject(profile)
-      ? {
-        ...profile,
-        allowed_cwd_roots: Array.isArray(profile.allowed_cwd_roots)
-          ? [...profile.allowed_cwd_roots]
-          : profile.allowed_cwd_roots
-      }
-      : profile;
-    this._launchEnv = env;
-    this._launchPlatform = platform;
-    this._secrets = collectSecrets(profile, env, platform, secrets);
+    let plan;
+    if (launchPlan !== null && launchPlan !== undefined) {
+      plan = normalizeLaunchPlan(launchPlan, { cwd, env, platform });
+      this.profileId = plan.profile_id;
+      this._logger = logger;
+      this._launchProfile = null;
+      this._launchEnv = plan.env;
+      this._launchPlatform = platform;
+      this._secrets = collectSecrets(null, plan.env, platform, secrets);
+    } else {
+      const planResult = prepareLaunchPlan(profile, { cwd, env, platform });
+      if (!planResult.ok) throw asAcpError(planResult.error);
+      plan = planResult.plan;
+      this.profileId = plan.profile_id;
+      this._logger = logger;
+      this._launchProfile = isPlainObject(profile)
+        ? {
+          ...profile,
+          allowed_cwd_roots: Array.isArray(profile.allowed_cwd_roots)
+            ? [...profile.allowed_cwd_roots]
+            : profile.allowed_cwd_roots
+        }
+        : profile;
+      this._launchEnv = env;
+      this._launchPlatform = platform;
+      this._secrets = collectSecrets(profile, env, platform, secrets);
+    }
     this._stderrTail = new ByteTailBuffer(stderrLimitBytes);
     this._gracefulShutdownMs = gracefulShutdownMs;
     this._killTimeoutMs = killTimeoutMs;
@@ -174,6 +230,13 @@ export class AcpConnection {
     this.pid = Number.isInteger(child.pid) ? child.pid : null;
     ownedChildren.set(child, { pid: this.pid, platform });
     installExitHook();
+    if (typeof onChildSpawned === "function" && Number.isInteger(this.pid)) {
+      try {
+        onChildSpawned({ pid: this.pid, startedAt: new Date().toISOString(), command: plan.command });
+      } catch {
+        // Spawn notification is advisory to the driver.
+      }
+    }
 
     try {
       this._transport = new JsonRpcTransport({
@@ -296,6 +359,26 @@ export class AcpConnection {
   }
 
   resolveSessionCwd(cwd) {
+    if (!this._launchProfile) {
+      if (typeof cwd !== "string" || cwd.trim() === "") {
+        throw new AcpError(createError(
+          ERROR_CODES.CWD_NOT_ALLOWED,
+          "Working directory is required.",
+          { retryable: false, details: { phase: "session_setup", reason: "cwd_missing" } }
+        ));
+      }
+      const resolved = path.resolve(cwd);
+      try {
+        if (!fs.statSync(resolved).isDirectory()) throw new Error("not_directory");
+        return resolved;
+      } catch {
+        throw new AcpError(createError(
+          ERROR_CODES.CWD_NOT_ALLOWED,
+          "Working directory does not exist or is not a directory.",
+          { retryable: false, details: { phase: "session_setup", reason: "cwd_unavailable", cwd } }
+        ));
+      }
+    }
     const result = prepareLaunchPlan(this._launchProfile, {
       cwd,
       env: this._launchEnv,
@@ -331,6 +414,86 @@ export class AcpConnection {
 
   respondError(id, code, message, data) {
     this._transport.respondError(id, code, message, data);
+  }
+
+  async newSession(cwdOrOptions = {}, optionsArg = {}) {
+    const opts = isPlainObject(cwdOrOptions)
+      ? cwdOrOptions
+      : { ...(isPlainObject(optionsArg) ? optionsArg : {}), cwd: cwdOrOptions };
+    const mcpServers = opts.mcpServers === undefined || opts.mcpServers === null ? [] : opts.mcpServers;
+    if (!Array.isArray(mcpServers)) {
+      throw new AcpError(createError(ERROR_CODES.INVALID_PARAMS, "mcpServers must be an array.", {
+        retryable: false,
+        details: { phase: "session_new", reason: "invalid_mcp_servers" }
+      }));
+    }
+    const sessionCwd = this.resolveSessionCwd(opts.cwd);
+    return this.request(
+      "session/new",
+      { cwd: sessionCwd, mcpServers },
+      { phase: "session_new", ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
+    );
+  }
+
+  async loadSession(sessionIdOrOptions, cwdArg, optionsArg = {}) {
+    const opts = typeof sessionIdOrOptions === "string"
+      ? { sessionId: sessionIdOrOptions, cwd: cwdArg, ...(isPlainObject(optionsArg) ? optionsArg : {}) }
+      : (isPlainObject(sessionIdOrOptions) ? sessionIdOrOptions : {});
+    if (typeof opts.sessionId !== "string" || opts.sessionId.length === 0) {
+      throw new AcpError(createError(ERROR_CODES.INVALID_PARAMS, "sessionId must be a non-empty string.", {
+        retryable: false,
+        details: { phase: "session_load", reason: "invalid_session_id" }
+      }));
+    }
+    const mcpServers = opts.mcpServers === undefined || opts.mcpServers === null ? [] : opts.mcpServers;
+    if (!Array.isArray(mcpServers)) {
+      throw new AcpError(createError(ERROR_CODES.INVALID_PARAMS, "mcpServers must be an array.", {
+        retryable: false,
+        details: { phase: "session_load", reason: "invalid_mcp_servers" }
+      }));
+    }
+    const sessionCwd = this.resolveSessionCwd(opts.cwd);
+    return this.request(
+      "session/load",
+      { sessionId: opts.sessionId, cwd: sessionCwd, mcpServers },
+      { phase: "session_load", ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
+    );
+  }
+
+  async setSessionMode(sessionIdOrOptions, modeArg) {
+    const opts = typeof sessionIdOrOptions === "string"
+      ? { sessionId: sessionIdOrOptions, mode: modeArg }
+      : (isPlainObject(sessionIdOrOptions) ? sessionIdOrOptions : {});
+    const mode = opts.mode !== undefined ? opts.mode : opts.modeId;
+    if (typeof opts.sessionId !== "string" || opts.sessionId.length === 0 || typeof mode !== "string" || mode.length === 0) {
+      throw new AcpError(createError(ERROR_CODES.INVALID_PARAMS, "sessionId and mode must be non-empty strings.", {
+        retryable: false,
+        details: { phase: "session_setup", reason: "invalid_mode_request" }
+      }));
+    }
+    return this.request(
+      "session/set_mode",
+      { sessionId: opts.sessionId, modeId: mode },
+      { phase: "session_setup", ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
+    );
+  }
+
+  async setSessionModel(sessionIdOrOptions, modelArg) {
+    const opts = typeof sessionIdOrOptions === "string"
+      ? { sessionId: sessionIdOrOptions, model: modelArg }
+      : (isPlainObject(sessionIdOrOptions) ? sessionIdOrOptions : {});
+    const model = opts.model !== undefined ? opts.model : opts.value;
+    if (typeof opts.sessionId !== "string" || opts.sessionId.length === 0 || typeof model !== "string" || model.length === 0) {
+      throw new AcpError(createError(ERROR_CODES.INVALID_PARAMS, "sessionId and model must be non-empty strings.", {
+        retryable: false,
+        details: { phase: "session_setup", reason: "invalid_model_request" }
+      }));
+    }
+    return this.request(
+      "session/set_config_option",
+      { sessionId: opts.sessionId, configId: "model", value: model },
+      { phase: "session_setup", ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
+    );
   }
 
   onExit(listener) {
