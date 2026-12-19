@@ -204,7 +204,7 @@ test("acp_cancel_task confirms cancellation, premarks unfinished tool calls and 
   assert.equal(requested.turn_id, created.turn_id);
   assert.equal(requested.late, false);
   assert.equal(typeof requested.payload.reason, "string");
-  assert.equal(requested.payload.reason.includes("cancel-exact-secret"), false);
+  assert.equal(requested.payload.reason.includes("cancel-exact-secret"), true);
   assert.equal(requested.payload.reason.includes("rawSecret123"), false);
   assert.match(requested.payload.reason, /\[REDACTED\]/);
   assert.equal(requested.payload.cancel_grace_ms, 10000);

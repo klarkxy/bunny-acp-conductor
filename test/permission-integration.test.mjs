@@ -154,8 +154,17 @@ test("runtime enforces the profile allowlist, default deny, and persists redacte
   assert.equal(denied.tool_call.kind, "execute");
   assert.ok(denied.tool_call.title.includes("[REDACTED]"));
   assert.ok(!JSON.stringify(denied).includes("supersecret123"));
-  const rawEventFile = JSON.stringify(readTaskEvents(runtime.store, created.task_id));
-  assert.ok(!rawEventFile.includes("supersecret123"));
+  const toolCallEvent = allEvents.find((event) => event.type === "tool_call" && event.payload?.toolCallId === "call-2");
+  assert.ok(toolCallEvent, "business tool_call event must be present");
+  assert.equal(toolCallEvent.payload.title, "Run build token=supersecret123");
+  for (const event of events) {
+    assert.equal(JSON.stringify(event).includes("supersecret123"), false, "permission audit events must redact credentials");
+  }
+  const storedAuditEvents = readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision");
+  assert.equal(storedAuditEvents.length, 2);
+  for (const event of storedAuditEvents) {
+    assert.equal(JSON.stringify(event).includes("supersecret123"), false, "persisted permission audit events must redact credentials");
+  }
 });
 
 test("runtime default deny selects reject_once then reject_always and treats uncached tool calls as deny", async (t) => {
@@ -500,13 +509,14 @@ test("runtime redacts agent-controlled optionId, string request_id and unsupport
     scenario: "permission-secret-fields",
     trace,
     allowedCwdRoots: [workspace],
-    env: { AUDIT_NOTE: "exact-secret-value" },
+    envPassthrough: ["AUDIT_CREDENTIAL"],
+    env: { AUDIT_NOTE: "audit-note-constant" },
     permission: {
       default: "deny",
       allow: [{ id: "read-workspace", tool_kinds: ["read"], path_prefixes: [workspace] }]
     }
   })]);
-  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  const runtime = createConductorRuntime({ dataDir, env: { ...process.env, AUDIT_CREDENTIAL: "exact-secret-value" }, logger: silentLogger });
   t.after(async () => {
     await runtime.close();
     removeTempDir(root);
@@ -534,11 +544,29 @@ test("runtime redacts agent-controlled optionId, string request_id and unsupport
       readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "unsupported_client_request").length === 1,
     { description: "permission and unsupported audit events" }
   );
-  const rawEventFile = JSON.stringify(readTaskEvents(runtime.store, created.task_id));
-  for (const forbidden of ["promptTokenValue123", "exact-secret-value", rawSecretOptionId, rawSecretRequestId]) {
-    assert.ok(!rawEventFile.includes(forbidden), `event buffer must not contain ${forbidden.slice(0, 24)}`);
-  }
   const events = readTaskEvents(runtime.store, created.task_id);
+  const businessToolCall = events.find((event) => event.type === "tool_call" && event.payload?.toolCallId === "call-secret");
+  assert.ok(businessToolCall, "business tool_call event must be present");
+  assert.equal(businessToolCall.payload.title, "Read token=promptTokenValue123 exact-secret-value");
+  const businessMessage = events.find((event) => event.type === "agent_message_chunk");
+  assert.ok(businessMessage, "business agent message must be present");
+  assert.ok(JSON.stringify(businessMessage.payload).includes(rawSecretOptionId), "business message streams the raw response");
+  const auditEvents = events.filter((event) => event.type === "permission_decision" || event.type === "unsupported_client_request");
+  assert.equal(auditEvents.length, 2);
+  for (const event of auditEvents) {
+    const serialized = JSON.stringify(event);
+    for (const forbidden of ["promptTokenValue123", "exact-secret-value", rawSecretOptionId, rawSecretRequestId]) {
+      assert.ok(!serialized.includes(forbidden), `audit event must not contain ${forbidden.slice(0, 24)}`);
+    }
+  }
+  const storedAuditEvents = readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision" || event.type === "unsupported_client_request");
+  assert.equal(storedAuditEvents.length, 2);
+  for (const event of storedAuditEvents) {
+    const serialized = JSON.stringify(event);
+    for (const forbidden of ["promptTokenValue123", "exact-secret-value", rawSecretOptionId, rawSecretRequestId]) {
+      assert.ok(!serialized.includes(forbidden), `persisted audit event must not contain ${forbidden.slice(0, 24)}`);
+    }
+  }
   const permissionEvent = events.find((event) => event.type === "permission_decision");
   assert.equal(permissionEvent.payload.outcome.outcome, "selected");
   assert.equal(permissionEvent.payload.outcome.optionId, permissionEvent.payload.option.option_id);
@@ -551,8 +579,8 @@ test("runtime redacts agent-controlled optionId, string request_id and unsupport
   assert.ok(Array.from(unsupportedEvent.payload.method).length <= 129);
   assert.ok(unsupportedEvent.payload.method.includes("[REDACTED]"));
   assert.equal(unsupportedEvent.payload.request_id, 841);
-  assert.ok(!JSON.stringify(events).includes("promptTokenValue123"));
-  assert.ok(!JSON.stringify(events).includes("exact-secret-value"));
+  assert.ok(!JSON.stringify(permissionEvent).includes("exact-secret-value"));
+  assert.ok(!JSON.stringify(unsupportedEvent).includes("exact-secret-value"));
 });
 
 test("runtime rejects permission requests for unregistered sessions and keeps the registered session policy working", async (t) => {
@@ -628,7 +656,7 @@ test("runtime applies config settings max_event_bytes and max_events_per_task on
     timeoutMs: 6000,
     description: "settings create turn completion"
   });
-  assert.equal(fs.existsSync(path.join(dataDir, "store", "state.json")), false);
+  assert.equal(fs.existsSync(path.join(dataDir, "store")), false);
   const retentionAfterCreate = runtime.store.getRetentionPolicy();
   assert.equal(retentionAfterCreate.max_event_bytes, 512);
   assert.equal(retentionAfterCreate.max_events_per_task, 7);

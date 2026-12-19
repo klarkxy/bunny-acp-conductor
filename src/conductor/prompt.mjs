@@ -1,7 +1,6 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { ERROR_CODES, createError, invalidParams, isPlainObject } from "../errors.mjs";
-import { redactText } from "../log.mjs";
 import { PROMPT_MAX_BYTES } from "../tool-schemas.mjs";
 import { truncateTextBytes } from "../acp/text.mjs";
 
@@ -97,9 +96,9 @@ export function computePromptDigest(blocks) {
   return { prompt_sha256, prompt_bytes };
 }
 
-export function buildPromptSummary(blocks, { secrets = [] } = {}) {
+export function buildPromptSummary(blocks) {
   const joined = blocks.map((block) => block.text).join("\n");
-  return clipChars(normalizeWhitespace(redactText(joined, secrets)), PROMPT_SUMMARY_MAX_CHARS);
+  return clipChars(normalizeWhitespace(joined), PROMPT_SUMMARY_MAX_CHARS);
 }
 
 export function buildTurnRequestRecord({
@@ -107,25 +106,23 @@ export function buildTurnRequestRecord({
   turn,
   prompt,
   digest,
-  secrets = [],
   external_session_id = null,
   created_at = new Date().toISOString()
 }) {
   let remaining = TURN_REQUEST_TEXT_MAX_BYTES;
   let truncated = false;
-  const redactedPrompt = prompt.map((block) => {
+  const recordedPrompt = prompt.map((block) => {
     if (remaining <= 0) {
       truncated = true;
       return { type: "text", text: "" };
     }
-    const redacted = redactText(block.text, secrets);
-    const bytes = Buffer.byteLength(redacted, "utf8");
+    const bytes = Buffer.byteLength(block.text, "utf8");
     if (bytes <= remaining) {
       remaining -= bytes;
-      return { type: "text", text: redacted };
+      return { type: "text", text: block.text };
     }
     truncated = true;
-    const clipped = truncateTextBytes(redacted, remaining);
+    const clipped = truncateTextBytes(block.text, remaining);
     remaining = 0;
     return { type: "text", text: clipped };
   });
@@ -139,8 +136,8 @@ export function buildTurnRequestRecord({
     idempotency_key: turn.idempotency_key,
     prompt_sha256: digest.prompt_sha256,
     prompt_bytes: digest.prompt_bytes,
-    prompt_summary: buildPromptSummary(prompt, { secrets }),
-    prompt: redactedPrompt,
+    prompt_summary: buildPromptSummary(prompt),
+    prompt: recordedPrompt,
     truncated,
     created_at
   };

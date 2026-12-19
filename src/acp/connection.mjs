@@ -62,9 +62,6 @@ function collectSecrets(profile, env, platform, extraSecrets) {
   if (Array.isArray(extraSecrets)) {
     for (const value of extraSecrets) add(value);
   }
-  if (isPlainObject(profile?.env)) {
-    for (const value of Object.values(profile.env)) add(value);
-  }
   if (Array.isArray(profile?.env_passthrough)) {
     for (const name of profile.env_passthrough) {
       add(readEnvValue(env, name, platform));
