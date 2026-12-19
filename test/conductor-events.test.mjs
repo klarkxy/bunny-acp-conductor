@@ -72,14 +72,23 @@ async function collectAllEvents(runtime, taskId, limit = 4) {
   return { events, pages };
 }
 
-test("normalizeSessionUpdate maps known updates, summarizes tool calls, preserves unknown updates and redacts secrets", () => {
+test("normalizeSessionUpdate maps known updates, summarizes tool calls and preserves business payloads without redaction", () => {
   const chunk = normalizeSessionUpdate({
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: "hello my-exact-secret-value" }
   }, { secrets: ["my-exact-secret-value"] });
   assert.equal(chunk.type, "agent_message_chunk");
   assert.equal(chunk.unknown, false);
-  assert.deepEqual(chunk.payload, { content: { type: "text", text: "hello [REDACTED]" } });
+  assert.deepEqual(chunk.payload, { content: { type: "text", text: "hello my-exact-secret-value" } });
+
+  const codeText = "const token = lexer.next();\nconst password = input.password;\nconst api_key = cfg.apiKey;";
+  const codeChunk = normalizeSessionUpdate({
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: codeText },
+    token: "object-property-token-value"
+  }, { secrets: ["claude-sonnet-4-5"] });
+  assert.equal(codeChunk.payload.content.text, codeText);
+  assert.equal(codeChunk.payload.token, "object-property-token-value");
 
   const thought = normalizeSessionUpdate({
     sessionUpdate: "agent_thought_chunk",
@@ -116,8 +125,7 @@ test("normalizeSessionUpdate maps known updates, summarizes tool calls, preserve
   const toolUpdate = normalizeSessionUpdate(toolUpdateRaw);
   assert.equal(toolUpdate.type, "tool_call_update");
   assert.equal(toolUpdate.payload.status, "failed");
-  assert.match(toolUpdate.payload.output_summary, /\[REDACTED\]/);
-  assert.equal(toolUpdate.payload.output_summary.includes("fakeTokenValue"), false);
+  assert.equal(toolUpdate.payload.output_summary, toolUpdateRaw.rawOutput);
 
   const plan = normalizeSessionUpdate({ sessionUpdate: "plan", entries: [{ content: "step", status: "pending" }] });
   assert.equal(plan.type, "plan");
@@ -134,7 +142,7 @@ test("normalizeSessionUpdate maps known updates, summarizes tool calls, preserve
   assert.equal(unknown.unknown, true);
   assert.equal(unknown.payload.sessionUpdate, "future_unknown_update");
   assert.equal(unknown.payload.value, 42);
-  assert.equal(unknown.payload.token, "[REDACTED]");
+  assert.equal(unknown.payload.token, "unknownSecretValue");
 
   const malformed = normalizeSessionUpdate("not-an-object");
   assert.equal(malformed.type, "unknown_update");
@@ -226,15 +234,14 @@ test("runtime persists normalized session updates and exposes them through acp_g
   assert.equal(events[4].payload.toolCallId, "call-rich-1");
   assert.equal(events[4].payload.kind, "read");
   assert.deepEqual(events[4].payload.locations, [{ path: "/tmp/workspace/a.txt", line: 1 }]);
-  assert.match(events[5].payload.output_summary, /\[REDACTED\]/);
-  assert.equal(events[5].payload.output_summary.includes("fakeTokenValue"), false);
+  assert.equal(events[5].payload.output_summary, "tool output token=fakeTokenValue");
   assert.equal(events[6].payload.entries[0].content, "step");
   assert.equal(events[7].payload.currentModeId, "code");
   assert.equal(events[8].payload.availableCommands[0].name, "help");
   assert.equal(events[9].unknown, true);
   assert.equal(events[9].payload.sessionUpdate, "future_unknown_update");
   assert.equal(events[9].payload.value, 42);
-  assert.equal(events[9].payload.token, "[REDACTED]");
+  assert.equal(events[9].payload.token, "unknownSecretValue");
 
   const singlePage = await runtime.handlers.acp_list_events({ task_id: created.task_id, after_cursor: 0, limit: 500 });
   assert.equal(singlePage.ok, true);

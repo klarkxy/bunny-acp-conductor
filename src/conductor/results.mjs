@@ -2,7 +2,6 @@ import { Buffer } from "node:buffer";
 import { isPlainObject } from "../errors.mjs";
 import { redactText } from "../log.mjs";
 import { truncateTextBytes } from "../acp/text.mjs";
-import { redactStructuredValue } from "./events.mjs";
 
 export const RESULT_OUTPUT_MAX_CHARS = 1_000_000;
 export const RESULT_TOOL_CALLS_MAX = 500;
@@ -91,7 +90,7 @@ function isCurrentTurnEvent(event, turnId) {
   );
 }
 
-export function summarizeToolCalls(events, turnId, { secrets = [], maxToolCalls = RESULT_TOOL_CALLS_MAX } = {}) {
+export function summarizeToolCalls(events, turnId, { maxToolCalls = RESULT_TOOL_CALLS_MAX } = {}) {
   const byId = new Map();
   for (const event of Array.isArray(events) ? events : []) {
     if (!TOOL_EVENT_TYPES.has(event?.type) || !isCurrentTurnEvent(event, turnId)) continue;
@@ -113,18 +112,18 @@ export function summarizeToolCalls(events, turnId, { secrets = [], maxToolCalls 
     }
     if (typeof event.payload.kind === "string") entry.kind = event.payload.kind;
     if (typeof event.payload.status === "string") entry.status = event.payload.status;
-    if (typeof event.payload.title === "string") entry.title = redactText(event.payload.title, secrets);
+    if (typeof event.payload.title === "string") entry.title = event.payload.title;
     if (Array.isArray(event.payload.locations)) {
       entry.locations = event.payload.locations.map((location) => {
         if (!isPlainObject(location)) return null;
         const copy = {};
-        if (typeof location.path === "string") copy.path = redactText(location.path, secrets);
+        if (typeof location.path === "string") copy.path = location.path;
         if (Number.isInteger(location.line)) copy.line = location.line;
         return Object.keys(copy).length > 0 ? copy : null;
       }).filter(Boolean);
     }
     if (typeof event.payload.output_summary === "string") {
-      entry.output_summary = redactText(event.payload.output_summary, secrets);
+      entry.output_summary = event.payload.output_summary;
     }
     entry.name = entry.title ?? entry.kind ?? null;
   }
@@ -136,11 +135,11 @@ export function summarizeToolCalls(events, turnId, { secrets = [], maxToolCalls 
   };
 }
 
-function latestUsage(events, turnId, secrets) {
+function latestUsage(events, turnId) {
   let usage = null;
   for (const event of Array.isArray(events) ? events : []) {
     if (event?.type !== "usage_update" || !isCurrentTurnEvent(event, turnId)) continue;
-    if (isPlainObject(event.payload)) usage = redactStructuredValue(event.payload, secrets);
+    if (isPlainObject(event.payload)) usage = event.payload;
   }
   return usage;
 }
@@ -360,13 +359,12 @@ export function assembleTurnResult({
     collectedChars += chars.length;
   }
   const joined = chunks.join("");
-  const redacted = redactText(joined, secrets);
-  const clipped = clipChars(redacted, maxOutputChars);
+  const clipped = clipChars(joined, maxOutputChars);
   if (clipped.truncated) outputTruncated = true;
   const outputText = clipped.text;
 
-  const toolSummary = summarizeToolCalls(events, turnId, { secrets });
-  const usage = latestUsage(events, turnId, secrets);
+  const toolSummary = summarizeToolCalls(events, turnId);
+  const usage = latestUsage(events, turnId);
   const cancelDiagnostics = findLatestCancelDiagnostics(events, turnId);
   const finishedAt = typeof turn.finished_at === "string" ? turn.finished_at : finalizedAt;
   let durationMs = null;
@@ -378,9 +376,7 @@ export function assembleTurnResult({
     }
   }
   const status = turn.phase;
-  const error = isPlainObject(turn.error)
-    ? redactStructuredValue(turn.error, secrets)
-    : null;
+  const error = isPlainObject(turn.error) ? turn.error : null;
   return {
     task_id: task.task_id,
     turn_id: turn.turn_id,
@@ -412,14 +408,14 @@ export function transcriptRoleFor(type) {
   return "system";
 }
 
-export function buildTranscriptItem(event, { secrets = [], maxChars = TRANSCRIPT_ITEM_MAX_CHARS } = {}) {
-  const payload = redactStructuredValue(event?.payload ?? null, secrets);
+export function buildTranscriptItem(event, { maxChars = TRANSCRIPT_ITEM_MAX_CHARS } = {}) {
+  const payload = event?.payload ?? null;
   let truncated = event?.truncated === true;
   let text = null;
   if (MESSAGE_EVENT_TYPES.has(event?.type)) {
     const candidate = extractEventText(payload);
     if (candidate !== null) {
-      const clipped = clipChars(redactText(candidate, secrets), maxChars);
+      const clipped = clipChars(candidate, maxChars);
       text = clipped.text;
       if (clipped.truncated) truncated = true;
     }
@@ -427,7 +423,7 @@ export function buildTranscriptItem(event, { secrets = [], maxChars = TRANSCRIPT
   let itemPayload = payload;
   const serialized = safeJson(payload);
   if (typeof serialized === "string" && serialized.length > maxChars) {
-    const preview = clipChars(redactText(serialized, secrets), maxChars).text;
+    const preview = clipChars(serialized, maxChars).text;
     itemPayload = { truncated: true, preview };
     truncated = true;
   }
@@ -446,19 +442,16 @@ export function buildTranscriptItem(event, { secrets = [], maxChars = TRANSCRIPT
   };
 }
 
-export function buildTranscriptPrompt(request, { secrets = [] } = {}) {
+export function buildTranscriptPrompt(request) {
   if (!isPlainObject(request)) return null;
   const promptBlocks = Array.isArray(request.prompt)
-    ? request.prompt.map((block) => {
-        if (!isPlainObject(block) || typeof block.text !== "string") return block;
-        return { ...block, text: redactText(block.text, secrets) };
-      })
+    ? request.prompt.map((block) => (isPlainObject(block) && typeof block.text === "string" ? { ...block } : block))
     : null;
   return {
     turn_id: request.turn_id ?? null,
     seq: request.seq ?? null,
     prompt_summary: typeof request.prompt_summary === "string"
-      ? redactText(request.prompt_summary, secrets)
+      ? request.prompt_summary
       : null,
     prompt_sha256: request.prompt_sha256 ?? null,
     prompt_bytes: request.prompt_bytes ?? null,

@@ -53,9 +53,6 @@ function collectProfileSecrets(profile, env, platform) {
   const add = (value) => {
     if (typeof value === "string" && value.length > 0) secrets.push(value);
   };
-  if (isPlainObject(profile?.env)) {
-    for (const value of Object.values(profile.env)) add(value);
-  }
   if (Array.isArray(profile?.env_passthrough)) {
     for (const name of profile.env_passthrough) add(readEnvValue(env, name, platform));
   }

@@ -153,28 +153,27 @@ test("end-to-end lifecycle: create, status/events, follow-up, result, transcript
   assert.equal(types.includes("unknown_update"), true);
   const unknownUpdate = events.find((event) => event.type === "unknown_update");
   assert.equal(unknownUpdate.unknown, true);
-  assert.equal(unknownUpdate.payload.secret, "[REDACTED]");
-  assert.equal(JSON.stringify(events).includes(marker), false);
+  assert.equal(unknownUpdate.payload.secret, marker);
+  assert.equal(JSON.stringify(events).includes(marker), true);
 
   const result = await runtime.handlers.acp_get_result({ task_id: created.task_id });
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.status, "completed");
   assert.equal(result.outcome, "completed");
   assert.equal(result.stop_reason, "end_turn");
-  assert.equal(result.output_text, "turn 1 alpha turn 1 beta [REDACTED]");
+  assert.equal(result.output_text, "turn 1 alpha turn 1 beta " + marker);
   assert.equal(result.tool_calls.length, 1);
   assert.equal(result.tool_calls[0].tool_call_id, "call-e2e-1");
   assert.equal(result.tool_calls[0].status, "failed");
-  assert.equal(result.tool_calls[0].output_summary.includes(marker), false);
-  assert.match(result.tool_calls[0].output_summary, /\[REDACTED\]/);
-  assert.equal(JSON.stringify(result).includes(marker), false);
+  assert.equal(result.tool_calls[0].output_summary, "turn 1 output " + marker);
+  assert.equal(JSON.stringify(result).includes(marker), true);
   assert.equal(result.diagnostics.uncertain, false);
 
   const transcript1 = await collectTranscript(runtime, { task_id: created.task_id, turn_id: created.turn_id, limit: 2 });
   assert.equal(transcript1.some((item) => item.type === "unknown_update"), true);
-  assert.equal(JSON.stringify(transcript1).includes(marker), false);
+  assert.equal(JSON.stringify(transcript1).includes(marker), true);
   const assistantText = transcript1.filter((item) => item.type === "agent_message_chunk").map((item) => item.text).join("");
-  assert.equal(assistantText, "turn 1 alpha turn 1 beta [REDACTED]");
+  assert.equal(assistantText, "turn 1 alpha turn 1 beta " + marker);
 
   const replayCreate = await runtime.handlers.acp_create_task(createArgs(workspace));
   assert.equal(replayCreate.ok, true, JSON.stringify(replayCreate));
@@ -197,7 +196,7 @@ test("end-to-end lifecycle: create, status/events, follow-up, result, transcript
   const result2 = await runtime.handlers.acp_get_result({ task_id: created.task_id, turn_id: followed.turn_id });
   assert.equal(result2.ok, true, JSON.stringify(result2));
   assert.equal(result2.status, "completed");
-  assert.equal(result2.output_text, "turn 2 alpha turn 2 beta [REDACTED]");
+  assert.equal(result2.output_text, "turn 2 alpha turn 2 beta " + marker);
   assert.equal(result2.tool_calls[0].tool_call_id, "call-e2e-2");
   assert.equal(result2.diagnostics.uncertain, false);
 
@@ -227,7 +226,7 @@ test("end-to-end lifecycle: create, status/events, follow-up, result, transcript
   assert.equal(messages.filter((message) => message.method === "session/prompt").length, 2);
 
   const stored = readTreeText(path.join(dataDir, "store"));
-  assert.equal(stored.includes(marker), false);
+  assert.equal(stored.includes(marker), true);
   assert.equal(capture.lines().join("\n").includes(marker), false);
 });
 
@@ -294,7 +293,7 @@ test("normal cancel and ignored cancel both converge to results and transcripts"
       trace: responsiveTrace,
       delayMs: 30,
       uniqueSessions: true,
-      env: { CANCEL_MARKER: cancelSecret },
+      envPassthrough: ["CANCEL_MARKER"],
       allowedCwdRoots: [workspace],
       cancel_grace_ms: 2000
     }),
@@ -307,7 +306,7 @@ test("normal cancel and ignored cancel both converge to results and transcripts"
       cancel_grace_ms: 1000
     })
   ]);
-  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  const runtime = createConductorRuntime({ dataDir, env: { ...process.env, CANCEL_MARKER: cancelSecret }, logger: silentLogger });
   t.after(async () => {
     await runtime.close();
     removeTempDir(root);
@@ -734,4 +733,63 @@ test("concurrent duplicate creates converge and in-flight or profile-limit confl
   const messages = readTrace(trace);
   assert.equal(messages.filter((message) => message.method === "session/new").length, 1);
   assert.equal(messages.filter((message) => message.method === "session/prompt").length, 2);
+});
+
+test("business code output and profile.env constants stay lossless end to end while stderr diagnostics stay redacted", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const snippet = "const token = lexer.next();\nconst password = input.password;\nconst api_key = cfg.apiKey;";
+  const modelName = "profile-env-model-constant";
+  const agentPath = path.join(root, "lossless-agent.mjs");
+  fs.writeFileSync(agentPath, "import { createInterface } from \"node:readline\";\r\n\r\nconst rl = createInterface({ input: process.stdin });\r\nconst send = (message) => process.stdout.write(JSON.stringify(message) + \"\\n\");\r\n\r\nrl.on(\"line\", (line) => {\r\n  if (!line.trim()) return;\r\n  let message;\r\n  try {\r\n    message = JSON.parse(line);\r\n  } catch {\r\n    return;\r\n  }\r\n  if (!message || typeof message.method !== \"string\") return;\r\n  const id = message.id;\r\n  const method = message.method;\r\n  if (method === \"initialize\") {\r\n    send({\r\n      jsonrpc: \"2.0\",\r\n      id,\r\n      result: {\r\n        protocolVersion: 1,\r\n        agentCapabilities: {\r\n          loadSession: false,\r\n          promptCapabilities: { image: false, audio: false, embeddedContext: false },\r\n          mcpCapabilities: { http: false, sse: false }\r\n        },\r\n        agentInfo: { name: \"lossless-agent\", title: \"Lossless Agent\", version: \"1.0.0\" },\r\n        authMethods: []\r\n      }\r\n    });\r\n    return;\r\n  }\r\n  if (method === \"session/new\") {\r\n    send({ jsonrpc: \"2.0\", id, result: { sessionId: \"lossless-session-1\" } });\r\n    return;\r\n  }\r\n  if (method === \"session/prompt\") {\r\n    const sessionId = message.params && message.params.sessionId;\r\n    process.stderr.write(\"Error: api_key=sk-secret-value\\n\");\r\n    const text = (process.env.CODE_PAYLOAD || \"\") + \"\\nmodel=\" + (process.env.MODEL_NAME || \"\");\r\n    setTimeout(() => {\r\n      send({\r\n        jsonrpc: \"2.0\",\r\n        method: \"session/update\",\r\n        params: {\r\n          sessionId,\r\n          update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text } }\r\n        }\r\n      });\r\n      send({ jsonrpc: \"2.0\", id, result: { stopReason: \"end_turn\" } });\r\n    }, 20);\r\n  }\r\n});\r\n", "utf8");
+  writeConfig(dataDir, [
+    makeFakeProfile(workspace, {
+      profileId: "lossless",
+      command: process.execPath,
+      args: [agentPath],
+      env: { MODEL_NAME: modelName, CODE_PAYLOAD: snippet },
+      allowedCwdRoots: [workspace]
+    })
+  ]);
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-lossless",
+    idempotency_key: "lossless-create",
+    agent_profile_id: "lossless",
+    prompt: [{ type: "text", text: "show the code " + modelName }]
+  }));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const terminal = await waitTerminal(runtime, created.task_id);
+  assert.equal(terminal.status, "completed");
+
+  const expectedText = snippet + "\nmodel=" + modelName;
+  const events = await collectEvents(runtime, created.task_id);
+  const chunk = events.find((event) => event.type === "agent_message_chunk");
+  assert.ok(chunk, "expected agent_message_chunk event");
+  assert.equal(chunk.payload.content.text, expectedText);
+
+  const result = await runtime.handlers.acp_get_result({ task_id: created.task_id });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.output_text, expectedText);
+  assert.equal(JSON.stringify(result).includes("sk-secret-value"), false);
+  assert.match(result.diagnostics.stderr_summary.text, /\[REDACTED\]/);
+  assert.equal(result.diagnostics.stderr_summary.text.includes("sk-secret-value"), false);
+
+  const transcript = await collectTranscript(runtime, { task_id: created.task_id, limit: 10 });
+  const assistant = transcript.filter((item) => item.type === "agent_message_chunk").map((item) => item.text).join("");
+  assert.equal(assistant, expectedText);
+  const promptItem = transcript.find((item) => item.prompt_summary !== undefined && item.prompt !== undefined);
+  if (promptItem) {
+    assert.equal(promptItem.prompt_summary.includes(modelName), true);
+  }
+
+  const stored = readTreeText(path.join(dataDir, "store"));
+  for (const line of snippet.split("\n")) {
+    assert.equal(stored.includes(line), true);
+  }
+  assert.equal(stored.includes(modelName), true);
 });
