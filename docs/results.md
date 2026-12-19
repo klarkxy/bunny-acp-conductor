@@ -112,7 +112,7 @@ stopReason 与终态映射：
 - 宽限期届满强制终止确认退出：取消协调器在写入 `cancel_diagnostics` 后用 `transitionTurn(input, { result })` 固化 `status=cancelled`、`forced_cancel=true`、`stop_reason=null`、`prompt_delivered=unknown` 的结果；诊断含 `cancel_diagnostics` 摘要、强制终止确认与退出码/信号/stderr。
 - 预派发取消确认退出：`status=cancelled`、`forced_cancel=true`、`prompt_delivered=false`、`reason=cancelled_before_dispatch`，诊断来自取消事件与强制终止摘要。
 - 预派发取消无法确认终止：`status=unknown`、`forced_cancel=null`、`prompt_delivered=unknown`、`reason=cancel_termination_unconfirmed`；`evaluateTurnResult` 允许 `cancelling` 任务下 `prepared → unknown` 的结果文件，状态恢复时从结果文件恢复为 `unknown/prompt_delivered=unknown`，不会回退为 `cancelled/prompt_delivered=false`。
-- 派发阶段取消超时：先置 `lateUpdates`/`forceCancelling` 保持 #9 的迟到边界，终止并确认退出后追加 `cancel_diagnostics`，再用一次 `transitionTurn(input, { result })` 原子提交 `unknown` 终态与结果。`unknown` 对外可见时结果已包含 `cancel_diagnostics`、`phase=cancel`、退出码与 stderr 摘要；`acp_wait` 唤醒后的即时 `acp_get_result` 与后续重复读取一致。等待正常响应的 `dispatching` 取消继续由响应监视线程固化结果。
+- 派发阶段取消超时：取消协调器与派发侧的 `#dispatchPrepared` 超时/失败路径共用同一 dispatching 取消收尾。先置 `lateUpdates`/`forceCancelling` 保持 #9 的迟到边界，终止并确认退出后追加一次 `cancel_diagnostics`（按 turn 与 reason 幂等），再用一次 `transitionTurn(input, { result })` 原子提交 `unknown` 终态与结果。两条路径由按 task 串行的共享收尾去重：任一路径先到就完成终止、诊断与结果提交，另一路径只复用已固化结果，不再写入缺少取消诊断的版本。`unknown` 对外可见时结果已包含 `cancel_diagnostics`、`phase=cancel`、退出码与 stderr 摘要；`acp_wait` 唤醒后的即时 `acp_get_result` 与后续重复读取一致。等待正常响应的 `dispatching` 取消继续由响应监视线程固化结果。
 - 取消期间连接丢失、`session/cancel` 发送失败或强制终止无法确认：结果 `status=unknown`、`prompt_delivered=unknown`、`retry_safe=false`、`uncertain=true`，诊断合并错误 details 与 `cancel_diagnostics` 摘要。
 - 取消终态路径已直接写入结果；即使调用方跳过写结果，启动回填与 `acp_get_result` 首次读取仍会按终态字段和事件补写。结果聚合始终复用 `assembleTurnResult()` 与现有结果文件，不另建存储。
 
@@ -124,7 +124,7 @@ node --test --test-concurrency=1 test/conductor.test.mjs test/conductor-events.t
 node scripts/validate-package.mjs
 ```
 
-`test/conductor-results.test.mjs` 覆盖结果聚合与脱敏、超大输出截断、stopReason 映射（`end_turn`、`max_tokens`、`refusal`、`cancelled`）、工具调用摘要、提示错误/握手失败/进程崩溃诊断、stderr 限长与脱敏、`retry_safe` 标记、分页边界与非法游标、非 BMP Unicode 按码点分页（`😀a😀b😀` 按 1 字符 5 页）、transcript 分页与保留窗口 gap、迟到事件不改写结果、非终态 `final=false`、真实 fake ACP 子进程交互、MCP 往返、Agent 确认取消（`forced_cancel=false`）、强制终止取消（`forced_cancel=true` 与 `cancel_diagnostics`）、预派发取消未确认的 `unknown` 结果，以及重启后已固化结果一致与 `interrupted` 结果回填。`test/conductor-cancel.test.mjs` 另覆盖终止延迟 1200ms 时 `acp_wait` 看到 `unknown` 后立即 `acp_get_result` 仍拿到含 `cancel_diagnostics`、`phase=cancel`、退出码与 stderr 的结果且重复读取一致。`test/store-result-finalization.test.mjs` 覆盖 `transitionTurn` 携带结果时的兼容校验与原子写、结果不可变、`ensureTurnResult` 幂等，以及 `prepared → unknown` 取消结果文件在恢复时保持 `unknown/prompt_delivered=unknown`。
+`test/conductor-results.test.mjs` 覆盖结果聚合与脱敏、超大输出截断、stopReason 映射（`end_turn`、`max_tokens`、`refusal`、`cancelled`）、工具调用摘要、提示错误/握手失败/进程崩溃诊断、stderr 限长与脱敏、`retry_safe` 标记、分页边界与非法游标、非 BMP Unicode 按码点分页（`😀a😀b😀` 按 1 字符 5 页）、transcript 分页与保留窗口 gap、迟到事件不改写结果、非终态 `final=false`、真实 fake ACP 子进程交互、MCP 往返、Agent 确认取消（`forced_cancel=false`）、强制终止取消（`forced_cancel=true` 与 `cancel_diagnostics`）、预派发取消未确认的 `unknown` 结果，以及重启后已固化结果一致与 `interrupted` 结果回填。`test/conductor-cancel.test.mjs` 另覆盖两条竞态：终止延迟 1200ms 时取消协调器先收敛，`acp_wait` 看到 `unknown` 后立即 `acp_get_result` 仍拿到含 `cancel_diagnostics`、`phase=cancel`、退出码与 stderr 的结果且重复读取一致；以及 `dispatchPrompt` 在 `beforeWrite` 落盘 `dispatching` 后挂起、派发侧超时先收敛时，同样通过共享收尾得到唯一 `cancel_diagnostics` 事件、包含取消诊断的即时结果，并完成进程回收。`test/store-result-finalization.test.mjs` 覆盖 `transitionTurn` 携带结果时的兼容校验与原子写、结果不可变、`ensureTurnResult` 幂等，以及 `prepared → unknown` 取消结果文件在恢复时保持 `unknown/prompt_delivered=unknown`。
 
 ## 边界与已知限制
 
