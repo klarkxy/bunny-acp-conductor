@@ -19,7 +19,7 @@ export function removeTempDir(directory) {
   }
 }
 
-export function buildFakeAgentArgs({ scenario = "normal", trace = null, delayMs = null, stderrBytes = null, stopReason = null, uniqueSessions = false, eventBytes = null, grandchildPidFile = null } = {}) {
+export function buildFakeAgentArgs({ scenario = "normal", trace = null, delayMs = null, stderrBytes = null, stopReason = null, uniqueSessions = false, eventBytes = null, grandchildPidFile = null, crashMarker = null } = {}) {
   const args = [fakeAgentPath, "--scenario", scenario];
   if (trace !== null) args.push("--trace", trace);
   if (delayMs !== null) args.push("--delay-ms", String(delayMs));
@@ -28,6 +28,7 @@ export function buildFakeAgentArgs({ scenario = "normal", trace = null, delayMs 
   if (stopReason !== null) args.push("--stop-reason", stopReason);
   if (uniqueSessions) args.push("--unique-sessions");
   if (grandchildPidFile !== null) args.push("--grandchild-pid-file", grandchildPidFile);
+  if (crashMarker !== null) args.push("--crash-marker", crashMarker);
   return args;
 }
 
@@ -65,12 +66,13 @@ export function makeFakeProfile(tempDir, {
   uniqueSessions = false,
   eventBytes = null,
   grandchildPidFile = null,
+  crashMarker = null,
   envPassthrough = [],
   env = {},
   ...overrides
 } = {}) {
   return makeProfile(tempDir, {
-    args: buildFakeAgentArgs({ scenario, trace, delayMs, stderrBytes, stopReason, uniqueSessions, eventBytes, grandchildPidFile }),
+    args: buildFakeAgentArgs({ scenario, trace, delayMs, stderrBytes, stopReason, uniqueSessions, eventBytes, grandchildPidFile, crashMarker }),
     envPassthrough,
     env,
     ...overrides

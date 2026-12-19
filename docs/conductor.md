@@ -54,11 +54,11 @@
 ## 定向测试
 
 ```powershell
-node --test --test-concurrency=1 test/conductor.test.mjs test/conductor-mcp.test.mjs
+node --test --test-concurrency=1 test/conductor.test.mjs test/conductor-mcp.test.mjs test/conductor-e2e.test.mjs
 node --test --test-concurrency=1 test/store-core.test.mjs test/store-recovery.test.mjs test/store-migrations.test.mjs test/store-retention-lock.test.mjs test/store-review-regressions.test.mjs test/store-lock-race.test.mjs test/acp-protocol.test.mjs test/acp-transport.test.mjs test/acp-connection.test.mjs test/mcp-server.test.mjs
 node scripts/validate-package.mjs
 ```
 
 `test/conductor.test.mjs` 使用内置 fake ACP Agent 真实子进程与临时数据目录覆盖：创建与续派同会话复用、幂等重试与冲突、创建预派发失败安全替代、并发同键创建、同 task 冲突拒绝、不同 task 并行与 profile 并发上限/槽位释放、`session/resume` 恢复、`session/load` 恢复、resume 方法不存在回退 load、`session_unresumable`（能力缺失与恢复失败）、派发后真实进程崩溃恢复 `interrupted` 且不重放、prompt 期间子进程退出落库 `unknown`、JSON-RPC prompt 错误落库 `failed` 且脱敏、恢复超时、输入校验与映射不符、慢 dispatching 持久化叠加 `setup_timeout` 时按真实阶段收敛 `unknown` 且不写 prompt 帧、`created → starting` 转换失败收敛 `failed` 并可安全重试、续派 `prepareProfileLaunch` 失败回收该 task 已有连接、runtime 关闭中止在途准备连接并拒绝新派发。`test/conductor-mcp.test.mjs` 通过 `server.mjs` 实际 stdio MCP 调用验证创建与续派链路，以及 stdio 关闭时等待在途恢复 handler 收尾并快速退出。
 
-真实外部 ACP Agent 的创建 + 续派联调演示在后续联调 Issue #10 中补全；本机存在 `opencode`、`gemini`、`claude`、`codex`、`cursor-agent` 等 CLI，本 Issue 的自动化与真实交互验证使用临时目录和 fake ACP Agent，不改动外部 Agent 登录态与 MiniMax Code 配置。
+完整闭环（创建 → 状态/事件 → 续派 → 结果 → transcript → 取消，含幂等、并发冲突、崩溃恢复、能力差异与脱敏）的端到端自动化在 `test/conductor-e2e.test.mjs`；真实外部 ACP Agent 的联调结果与兼容差异见 [agent-matrix.md](./agent-matrix.md)。测试使用独立临时目录与 fake ACP Agent 或本机已有登录态，不改动外部 Agent 登录态与 MiniMax Code 配置。
