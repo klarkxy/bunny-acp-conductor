@@ -663,21 +663,26 @@ export class TaskStore {
       errors.push({ path: "$.child.command", message: "must be a non-empty string" });
     }
     if (errors.length > 0) throw validationError(errors, "Active child input is invalid.");
-    record.active_child = {
+    const draft = structuredClone(record);
+    draft.active_child = {
       pid: child.pid,
       started_at: child.started_at,
       command: child.command
     };
-    record.updated_at = this.#now();
-    this.persistRecord(record);
-    return clone(record.active_child);
+    draft.updated_at = this.#now();
+    // Persist first; the cached runtime record changes only after the atomic write succeeds.
+    this.persistRecord(draft);
+    this.putRecord(draft);
+    return clone(draft.active_child);
   }
 
   clearActiveChild(taskId) {
     const record = this.requireRecord(taskId);
-    record.active_child = null;
-    record.updated_at = this.#now();
-    this.persistRecord(record);
+    const draft = structuredClone(record);
+    draft.active_child = null;
+    draft.updated_at = this.#now();
+    this.persistRecord(draft);
+    this.putRecord(draft);
     return null;
   }
 
@@ -948,14 +953,16 @@ export class TaskStore {
         { retryable: false, details: { task_id: taskId, lifecycle_state: lifecycle, forced_cancel: forcedCancel } }
       );
     }
-    record.last_error = null;
-    record.active_child = null;
-    record.active_turn_id = null;
-    record.forced_cancel = false;
-    record.reopened_for_force_resume = true;
-    record.updated_at = this.#now();
-    this.persistRecord(record);
-    return toTaskSummary(record);
+    const draft = structuredClone(record);
+    draft.last_error = null;
+    draft.active_child = null;
+    draft.active_turn_id = null;
+    draft.forced_cancel = false;
+    draft.reopened_for_force_resume = true;
+    draft.updated_at = this.#now();
+    this.persistRecord(draft);
+    this.putRecord(draft);
+    return toTaskSummary(draft);
   }
 
   async #cleanupOrphanChild(activeChild, taskId) {
@@ -1029,9 +1036,10 @@ export class TaskStore {
       if (!taskInProgress && !latestInProgress) continue;
 
       const orphanProcess = await this.#cleanupOrphanChild(record.active_child, taskId);
+      const draft = structuredClone(record);
       const interruptedTurnIds = [];
       let lastTurnReason = "conductor_restarted_while_running";
-      for (const turn of record.turns) {
+      for (const turn of draft.turns) {
         const phase = turn.phase ?? phaseFromState(turn.state);
         const state = turn.state ?? stateFromPhase(phase);
         if (TERMINAL_TURN_STATES.has(phase) || TERMINAL_TURN_STATES.has(state)) continue;
@@ -1051,15 +1059,15 @@ export class TaskStore {
         interruptedTurnIds.push(turn.turn_id);
         lastTurnReason = legacyReason;
       }
-      record.status = "interrupted";
-      record.lifecycle_state = "interrupted";
-      record.prompt_delivered = "unknown";
-      record.active_child = null;
-      record.active_turn_id = null;
-      record.reopened_for_force_resume = false;
-      record.updated_at = timestamp;
-      this.putRecord(record);
-      this.persistRecord(record);
+      draft.status = "interrupted";
+      draft.lifecycle_state = "interrupted";
+      draft.prompt_delivered = "unknown";
+      draft.active_child = null;
+      draft.active_turn_id = null;
+      draft.reopened_for_force_resume = false;
+      draft.updated_at = timestamp;
+      this.persistRecord(draft);
+      this.putRecord(draft);
       this.retainTerminalEvents(taskId);
       recovered.push({
         task_id: taskId,

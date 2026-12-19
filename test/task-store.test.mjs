@@ -9,6 +9,9 @@ import { getDataPaths } from "../src/paths.mjs";
 import { openStore } from "../src/store.mjs";
 import { TaskStore, TASK_SCHEMA_VERSION, writeJsonAtomic } from "../src/task-store.mjs";
 import { getProcessStartTimeAsync, isProcessAlive } from "../src/store/process-info.mjs";
+import { createConductorRuntime } from "../src/conductor/runtime.mjs";
+import { createLogger } from "../src/log.mjs";
+import { makeFakeProfile } from "./fixtures/acp-test-helpers.mjs";
 
 function tempDir(t, prefix = "bac-task-store-") {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -565,5 +568,105 @@ test("optional metadata, in-memory idempotency and reopenTaskForForceResume foll
     assert.equal(fs.existsSync(path.join(dataDir, ".owner.lock")), false);
   } finally {
     await store.close();
+  }
+});
+
+test("runtime startup backfill preserves interrupted output, tool calls and usage stored in the task file", async (t) => {
+  const dataDir = tempDir(t);
+  const workspace = path.join(dataDir, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const silentLogger = createLogger({ stream: { write() { return true; } } });
+  fs.writeFileSync(
+    path.join(dataDir, "config.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      profiles: [makeFakeProfile(workspace, {
+        profileId: "fake-acp",
+        scenario: "normal",
+        allowedCwdRoots: [workspace]
+      })]
+    }, null, 2),
+    "utf8"
+  );
+  const taskId = "task_recover";
+  const turnId = "turn_recover";
+  const seedTime = "2026-12-19T08:00:00.000Z";
+  const seedToolCalls = [{
+    tool_call_id: "call-seed",
+    name: "read",
+    kind: "read",
+    status: "completed",
+    title: "Read persisted file",
+    locations: null,
+    output_summary: "kept"
+  }];
+  const seedUsage = { input_tokens: 7, output_tokens: 9 };
+  const seedDocument = {
+    schema_version: 2,
+    task_id: taskId,
+    agent_id: "fake-acp",
+    profile_id: "fake-acp",
+    driver: "acp",
+    launch: { command: "fake-acp", args: [] },
+    cwd: workspace,
+    external_session_id: "sess-recovered",
+    lifecycle_state: "interrupted",
+    permission_mode: "workspace-write",
+    model: null,
+    mode: null,
+    forced_cancel: false,
+    metadata: { bunny_item_id: null, bunny_task_id: null },
+    active_child: null,
+    active_turn_id: null,
+    latest_turn_id: turnId,
+    last_error: null,
+    created_at: seedTime,
+    updated_at: seedTime,
+    turns: [{
+      turn_id: turnId,
+      turn_index: 1,
+      prompt: [{ type: "text", text: "recover me" }],
+      state: "interrupted",
+      stop_reason: null,
+      output_text: "partial-answer",
+      tool_calls_summary: seedToolCalls,
+      usage: seedUsage,
+      error: null,
+      diagnostics: { interrupted_reason: "host_restarted" },
+      forced_cancel: false,
+      started_at: seedTime,
+      completed_at: seedTime
+    }]
+  };
+  writeJsonAtomic(path.join(dataDir, "tasks", taskId + ".json"), seedDocument);
+
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  try {
+    await runtime.open();
+    const result = await runtime.handlers.acp_get_result({ task_id: taskId });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.final, true);
+    assert.equal(result.status, "interrupted");
+    assert.equal(result.output_text, "partial-answer");
+    assert.deepEqual(result.tool_calls, seedToolCalls);
+    assert.deepEqual(result.usage, seedUsage);
+    assert.equal(result.prompt_delivered, "unknown");
+    assert.equal(result.reason, "conductor_restarted_while_running");
+    assert.equal(result.diagnostics.phase, "restart_recovery");
+    assert.equal(result.diagnostics.error_class, "conductor_restarted_while_running");
+    assert.equal(result.diagnostics.uncertain, true);
+    assert.equal(result.diagnostics.prompt_delivered, "unknown");
+    assert.equal(result.diagnostics.interrupted_reason, "host_restarted");
+    const repeated = await runtime.handlers.acp_get_result({ task_id: taskId });
+    assert.deepEqual(repeated, result);
+    const diskDocument = JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", taskId + ".json"), "utf8"));
+    assert.deepEqual(diskDocument.turns[0].output_text, "partial-answer");
+    assert.deepEqual(diskDocument.turns[0].tool_calls_summary, seedToolCalls);
+    assert.deepEqual(diskDocument.turns[0].usage, seedUsage);
+    assert.deepEqual(diskDocument.turns[0].diagnostics, { interrupted_reason: "host_restarted" });
+    assert.equal(diskDocument.lifecycle_state, "interrupted");
+    assert.equal(diskDocument.external_session_id, "sess-recovered");
+  } finally {
+    await runtime.close();
   }
 });

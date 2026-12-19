@@ -323,16 +323,64 @@ function applyTurnPhaseFromResult(turn, status) {
   turn.outcome = status;
 }
 
+function hasPersistedTurnSummary(turn) {
+  const diagnostics = isPlainObject(turn.diagnostics) ? turn.diagnostics : null;
+  if (diagnostics && Object.keys(diagnostics).length > 0) return true;
+  if (typeof turn.output_text === "string" && turn.output_text.length > 0) return true;
+  if (Array.isArray(turn.tool_calls_summary) && turn.tool_calls_summary.length > 0) return true;
+  if (turn.usage !== null && turn.usage !== undefined) return true;
+  return false;
+}
+
+function buildDiagnosticsFromSummary(turn, state, existing) {
+  const base = isPlainObject(existing) ? clone(existing) : {};
+  const error = isPlainObject(turn.error) ? turn.error : null;
+  const details = isPlainObject(error?.details) ? error.details : {};
+  const reason = typeof base.reason === "string"
+    ? base.reason
+    : (typeof turn.reason === "string" ? turn.reason : null);
+  const promptDelivered = [false, true, "unknown"].includes(base.prompt_delivered)
+    ? base.prompt_delivered
+    : (turn.prompt_delivered ?? false);
+  if (base.phase === undefined) {
+    if (state === "interrupted" && (base.interrupted_reason === "host_restarted" || reason)) {
+      base.phase = "restart_recovery";
+    } else if (state === "interrupted" || state === "unknown") {
+      base.phase = "restart_recovery";
+    } else {
+      base.phase = null;
+    }
+  }
+  if (base.error_class === undefined) {
+    if (error && typeof error.code === "string" && error.code.length > 0) base.error_class = error.code;
+    else if (state === "completed") base.error_class = null;
+    else if (typeof reason === "string" && reason.length > 0) base.error_class = reason;
+    else if (state === "cancelled") base.error_class = "cancelled";
+    else base.error_class = state;
+  }
+  if (base.error_code === undefined) base.error_code = error?.code ?? null;
+  if (base.error_message === undefined) base.error_message = error?.message ?? null;
+  if (base.prompt_delivered === undefined) base.prompt_delivered = promptDelivered;
+  if (base.retry_safe === undefined) base.retry_safe = promptDelivered === false;
+  if (base.uncertain === undefined) base.uncertain = state === "unknown" || state === "interrupted";
+  if (base.reason === undefined) base.reason = reason;
+  if (base.forced_cancel === undefined) base.forced_cancel = turn.forced_cancel ?? null;
+  if (base.exit_code === undefined) {
+    base.exit_code = Number.isInteger(details.exit_code) ? details.exit_code : null;
+  }
+  if (base.signal === undefined) base.signal = typeof details.signal === "string" ? details.signal : null;
+  if (base.stderr_summary === undefined) base.stderr_summary = null;
+  if (base.cancel_diagnostics === undefined) base.cancel_diagnostics = null;
+  if (base.acp_error === undefined) base.acp_error = null;
+  return base;
+}
+
 function reconstructResultFromSummary(record, turn) {
   const state = turn.state ?? stateFromPhase(turn.phase);
   const phase = turn.phase ?? state;
   if (!TURN_TERMINAL_PHASES.has(phase) && !TURN_TERMINAL_PHASES.has(state)) return null;
-  const diagnostics = isPlainObject(turn.diagnostics) ? turn.diagnostics : null;
-  if (!diagnostics) return null;
-  const diagnosticKeys = Object.keys(diagnostics);
-  if (diagnosticKeys.length === 0 || (diagnosticKeys.length === 1 && diagnosticKeys[0] === "interrupted_reason")) {
-    return null;
-  }
+  if (!hasPersistedTurnSummary(turn)) return null;
+  const diagnostics = buildDiagnosticsFromSummary(turn, state, turn.diagnostics);
   const outputText = typeof turn.output_text === "string" ? turn.output_text : "";
   const outputChars = Array.from(outputText).length;
   const startedMs = typeof turn.started_at === "string" ? Date.parse(turn.started_at) : NaN;
@@ -369,7 +417,7 @@ function reconstructResultFromSummary(record, turn) {
     started_at: turn.started_at ?? null,
     finished_at: finishedRaw,
     finalized_at: finishedRaw,
-    diagnostics: clone(diagnostics),
+    diagnostics,
     error: turn.error ?? null
   };
 }
@@ -951,11 +999,12 @@ export class ConductorStore {
         }
         this.#assertProfileSlotAvailable(normalized.profile_id, maxConcurrentTurns);
         const created = this.#buildTaskRecord(normalized, now, requestFingerprint);
-        existingTask.superseded_by_task_id = created.task_id;
-        existingTask.updated_at = now;
-        this.#taskStore.putRecord(existingTask);
-        this.#taskStore.putRecord(created);
+        const supersededDraft = structuredClone(existingTask);
+        supersededDraft.superseded_by_task_id = created.task_id;
+        supersededDraft.updated_at = now;
         this.#taskStore.persistRecord(created);
+        this.#taskStore.putRecord(created);
+        this.#taskStore.putRecord(supersededDraft);
         this.#taskStore.rememberCreateIdempotency({
           bunny_item_id: normalized.bunny_item_id,
           bunny_task_id: normalized.bunny_task_id,
@@ -978,8 +1027,8 @@ export class ConductorStore {
 
     this.#assertProfileSlotAvailable(normalized.profile_id, maxConcurrentTurns);
     const record = this.#buildTaskRecord(normalized, now, requestFingerprint);
-    this.#taskStore.putRecord(record);
     this.#taskStore.persistRecord(record);
+    this.#taskStore.putRecord(record);
     if (key !== null) {
       this.#taskStore.rememberCreateIdempotency({
         bunny_item_id: normalized.bunny_item_id,
@@ -1206,12 +1255,12 @@ export class ConductorStore {
     draft.last_error = null;
     draft.reopened_for_force_resume = false;
     draft.updated_at = now;
+    this.#taskStore.persistRecord(draft);
+    this.#taskStore.putRecord(draft);
     const richBinding = this.#bindings.get(draft.task_id);
     if (richBinding) {
       richBinding.last_turn_seq = Math.max(richBinding.last_turn_seq ?? 0, nextSeq);
     }
-    this.#taskStore.putRecord(draft);
-    this.#taskStore.persistRecord(draft);
     this.#taskStore.rememberTurnIdempotency(draft.task_id, normalized.idempotency_key, turnId);
     this.#notifyChange(draft.task_id);
     const taskClone = taskView(draft);
@@ -1273,9 +1322,9 @@ export class ConductorStore {
       last_turn_seq: taskTurns.reduce((max, turn) => Math.max(max, turn.turn_index ?? turn.seq ?? 0), 0),
       created_at: now
     };
-    this.#bindings.set(draft.task_id, binding);
-    this.#taskStore.putRecord(draft);
     this.#taskStore.persistRecord(draft);
+    this.#taskStore.putRecord(draft);
+    this.#bindings.set(draft.task_id, binding);
     this.#notifyChange(draft.task_id);
     return clone(binding);
   }
@@ -1419,10 +1468,12 @@ export class ConductorStore {
       if (current.error) draft.last_error = clone(current.error);
     }
     draft.updated_at = now;
-    this.#taskStore.putRecord(draft);
     if (isTerminalTaskStatus(normalized.to)) {
       this.#taskStore.persistRecord(draft);
+      this.#taskStore.putRecord(draft);
       this.#taskStore.retainTerminalEvents(draft.task_id);
+    } else {
+      this.#taskStore.putRecord(draft);
     }
     this.#notifyChange(draft.task_id);
     const taskClone = taskView(draft);
@@ -1709,18 +1760,22 @@ export class ConductorStore {
       task.active_turn_id = null;
       task.latest_turn_id = turn.turn_id;
     }
-    this.#taskStore.putRecord(draft);
     if (isTerminalTurnPhase(turn.phase)) {
+      // The atomic write must succeed before any in-memory state or result is visible.
       this.#taskStore.persistRecord(draft);
+      this.#taskStore.putRecord(draft);
       this.#taskStore.retainTerminalEvents(draft.task_id);
-    } else if (to === "dispatched") {
-      // The previous file-backed store settled transitions after async I/O. Keep a
-      // short async settlement boundary so callers that attach response handlers
-      // right after dispatch still observe child exit events before snapshotting
-      // diagnostics (transitional runtime compatibility).
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      await new Promise((resolve) => setTimeout(resolve, 0));
-      await new Promise((resolve) => setTimeout(resolve, 0));
+    } else {
+      this.#taskStore.putRecord(draft);
+      if (to === "dispatched") {
+        // The previous file-backed store settled transitions after async I/O. Keep a
+        // short async settlement boundary so callers that attach response handlers
+        // right after dispatch still observe child exit events before snapshotting
+        // diagnostics (transitional runtime compatibility).
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
     }
     this.#notifyChange(draft.task_id);
     const taskClone = taskView(draft);
@@ -1918,8 +1973,8 @@ export class ConductorStore {
     const finalized = this.#prepareFinalizedResult(draft, turn, result, now);
     this.#applyResultSummary(draft, turn, finalized, now, { preserveMarker: true });
     draft.updated_at = now;
-    this.#taskStore.putRecord(draft);
     this.#taskStore.persistRecord(draft);
+    this.#taskStore.putRecord(draft);
     this.#notifyChange(task_id);
     return clone(finalized);
   }
@@ -1938,12 +1993,17 @@ export class ConductorStore {
     if (existing !== null) return existing;
     const draft = structuredClone(location.record);
     const turn = draft.turns.find((entry) => entry.turn_id === turn_id);
+    const persistedSummary = reconstructResultFromSummary(draft, turn);
+    if (persistedSummary && hasPersistedTurnSummary(turn)) {
+      const buffered = this.#taskStore.listEvents(task_id, { after_cursor: 0, limit: 500 });
+      if (buffered.events.length === 0) return clone(persistedSummary);
+    }
     const now = this.#now();
     const finalized = this.#prepareFinalizedResult(draft, turn, result, now);
     this.#applyResultSummary(draft, turn, finalized, now, { preserveMarker: true });
     draft.updated_at = now;
-    this.#taskStore.putRecord(draft);
     this.#taskStore.persistRecord(draft);
+    this.#taskStore.putRecord(draft);
     this.#notifyChange(task_id);
     return clone(finalized);
   }
