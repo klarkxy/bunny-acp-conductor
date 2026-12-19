@@ -1035,9 +1035,30 @@ export class TaskStore {
       const latestState = latest ? (latest.state ?? stateFromPhase(latest.phase)) : null;
       const taskInProgress = !TERMINAL_LIFECYCLE_STATES.has(lifecycle);
       const latestInProgress = latest !== null && !TERMINAL_TURN_STATES.has(latestState);
-      if (!taskInProgress && !latestInProgress) continue;
+      const hasActiveChild = record.active_child !== null && record.active_child !== undefined;
+      if (!taskInProgress && !latestInProgress && !hasActiveChild) continue;
 
       const orphanProcess = await this.#cleanupOrphanChild(record.active_child, taskId);
+      if (!taskInProgress && !latestInProgress) {
+        // A terminal task can still carry active_child when forced termination was unconfirmed.
+        // Clean the orphan and clear the record without rewriting the finalized task state.
+        const draft = structuredClone(record);
+        draft.active_child = null;
+        draft.updated_at = timestamp;
+        this.persistRecord(draft);
+        this.putRecord(draft);
+        this.retainTerminalEvents(taskId);
+        recovered.push({
+          task_id: taskId,
+          turn_id: latest?.turn_id ?? null,
+          action: "cleared_orphan_child",
+          status: lifecycle,
+          reason: "orphan_child_cleanup",
+          diagnostics: null,
+          orphan_process: orphanProcess
+        });
+        continue;
+      }
       const draft = structuredClone(record);
       const interruptedTurnIds = [];
       let lastTurnReason = "conductor_restarted_while_running";

@@ -570,7 +570,8 @@ export class ConductorRuntime {
           to: "unknown",
           patch: { error, prompt_delivered: "unknown", reason },
           entry,
-          snapshot
+          snapshot,
+          preserveActiveChild: true
         });
       }
     } catch (error) {
@@ -744,7 +745,8 @@ export class ConductorRuntime {
           reason: "prompt_dispatch_unknown"
         },
         entry: effectiveEntry,
-        snapshot: effectiveSnapshot
+        snapshot: effectiveSnapshot,
+        preserveActiveChild: termination?.confirmed === false
       });
       return {
         status: "unknown",
@@ -881,7 +883,8 @@ export class ConductorRuntime {
           to: "unknown",
           patch: { error, prompt_delivered: "unknown", reason: "forced_cancel_exit_unconfirmed" },
           entry: liveEntry,
-          snapshot: this.#snapshotFromTermination(termination, liveEntry)
+          snapshot: this.#snapshotFromTermination(termination, liveEntry),
+          preserveActiveChild: true
         });
       } catch (error) {
         this.#logFinalizeFailure(taskId, turnId, error);
@@ -913,7 +916,8 @@ export class ConductorRuntime {
           reason
         },
         entry,
-        snapshot: snapshot ?? (entry ? this.#snapshotFromTermination(termination, entry) : null)
+        snapshot: snapshot ?? (entry ? this.#snapshotFromTermination(termination, entry) : null),
+        preserveActiveChild: termination?.confirmed === false
       });
     } catch (error) {
       this.#logFinalizeFailure(taskId, turnId, error);
@@ -1108,7 +1112,7 @@ export class ConductorRuntime {
     };
   }
 
-  async #transitionToTerminal({ store, taskId, turnId, to, patch, entry = null, snapshot = null, secrets = null }) {
+  async #transitionToTerminal({ store, taskId, turnId, to, patch, entry = null, snapshot = null, secrets = null, preserveActiveChild = false }) {
     const task = store.getTask(taskId);
     const turn = store.getTurn(turnId);
     if (!task || !turn) {
@@ -1126,7 +1130,7 @@ export class ConductorRuntime {
           { retryable: false, details: { task_id: taskId, turn_id: turnId, from: turn.phase, to } }
         ));
       }
-      await this.#clearEntryActiveChild(store, taskId, entry);
+      if (!preserveActiveChild) await this.#clearEntryActiveChild(store, taskId, entry);
       return this.#ensureResultForTurn(store, task, turn, { entry, snapshot, secrets });
     }
     const finalizedAt = this.#nowIso();
@@ -1143,8 +1147,11 @@ export class ConductorRuntime {
       secrets: effectiveSecrets,
       finalizedAt
     });
-    const transitioned = await store.transitionTurn({ task_id: taskId, turn_id: turnId, to, patch }, { result });
-    await this.#clearEntryActiveChild(store, taskId, entry);
+    const transitioned = await store.transitionTurn(
+      { task_id: taskId, turn_id: turnId, to, patch },
+      preserveActiveChild ? { result, preserveActiveChild: true } : { result }
+    );
+    if (!preserveActiveChild) await this.#clearEntryActiveChild(store, taskId, entry);
     return transitioned;
   }
 
@@ -1849,12 +1856,14 @@ export class ConductorRuntime {
     return startedAt;
   }
 
-  async #ensureEntryActiveChild(store, taskId, entry) {
+  async #ensureEntryActiveChild(store, taskId, entry, { allowDropped = false } = {}) {
     if (!store || !entry) return;
+    if (!allowDropped && entry.dropped) return;
     if (!entry.childInfo) {
       const pid = entry.connection?.pid;
       if (!Number.isInteger(pid) || pid <= 0) return;
       const startedAt = await this.#captureChildStartTime(pid);
+      if (!allowDropped && entry.dropped) return;
       if (typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt))) {
         throw new AcpError(createError(
           ERROR_CODES.SPAWN_FAILED,
@@ -1875,6 +1884,7 @@ export class ConductorRuntime {
         command: entry.launchCommand ?? entry.profileId ?? "unknown"
       };
     }
+    if (!allowDropped && entry.dropped) return;
     if (entry.activeChildRegistered === true) return;
     store.registerActiveChild(taskId, entry.childInfo);
     entry.activeChildRegistered = true;
@@ -2049,7 +2059,8 @@ export class ConductorRuntime {
       store,
       launchCommand: typeof plan?.command === "string" ? plan.command : null,
       childInfo: null,
-      activeChildRegistered: false
+      activeChildRegistered: false,
+      activeChildCaptureMs: 0
     };
     this.#connections.set(taskId, entry);
     entry.exitUnsubscribe = connection.onExit(() => {
@@ -2063,8 +2074,13 @@ export class ConductorRuntime {
         }
       }
     });
+    let initializeDeadline = deadline;
     try {
+      const captureStartedAt = Date.now();
       await this.#ensureEntryActiveChild(store, taskId, entry);
+      entry.activeChildCaptureMs = Math.max(0, Date.now() - captureStartedAt);
+      // Process-identity capture happens before initialize but must not consume the setup budget.
+      initializeDeadline = deadline + entry.activeChildCaptureMs;
       entry.adapter = createProtocolAdapter(ACP_PROTOCOL_VERSION, connection, {
         initializeTimeoutMs: setupTimeoutMs,
         sessionSetupTimeoutMs: setupTimeoutMs,
@@ -2086,7 +2102,7 @@ export class ConductorRuntime {
         },
         onCancelRequest: (params) => permissions.cancelPendingByRequestId(params?.requestId, "cancel_request")
       });
-      await this.#withinDeadline(() => entry.adapter.initialize(), deadline, "initialize", setupTimeoutMs);
+      await this.#withinDeadline(() => entry.adapter.initialize(), initializeDeadline, "initialize", setupTimeoutMs);
     } catch (error) {
       const mapped = this.#mapPreparationError(error, "initialize");
       await this.#dropConnection(taskId, entry);
@@ -2225,7 +2241,7 @@ export class ConductorRuntime {
 
   async #prepareAndDispatch({ store, task, turn, profile, plan, prompt, digest, secrets, action, binding }) {
     const setupTimeoutMs = profile.setup_timeout_ms;
-    const deadline = Date.now() + setupTimeoutMs;
+    let deadline = Date.now() + setupTimeoutMs;
     let entry = null;
     let sessionId = null;
     let phase = "initialize";
@@ -2240,6 +2256,7 @@ export class ConductorRuntime {
         } else {
           phase = "initialize";
           entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline, store, secrets);
+          deadline += entry.activeChildCaptureMs ?? 0;
           phase = "session_resume";
           this.#assertPrepareStillActive(store, task.task_id, turn.turn_id);
           entry.sessionId = sessionId;
@@ -2251,6 +2268,7 @@ export class ConductorRuntime {
       } else {
         phase = "initialize";
         entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline, store, secrets);
+        deadline += entry.activeChildCaptureMs ?? 0;
         phase = "prompt_validate";
         this.#assertPrepareStillActive(store, task.task_id, turn.turn_id);
         validatePromptForCapabilities(prompt, entry.adapter.capabilities?.promptCapabilities);
@@ -2763,7 +2781,26 @@ export class ConductorRuntime {
         this.#logFinalizeFailure(taskId, entry.activeTurnId ?? null, error);
       }
       await this.#closeConnectionQuietly(entry.connection);
-      await this.#clearEntryActiveChild(entry.store ?? this.#store, taskId, entry);
+      const store = entry.store ?? this.#store;
+      const pid = entry.connection?.pid;
+      let aliveNow = false;
+      if ((termination === null || termination.confirmed === false) && Number.isInteger(pid) && pid > 0) {
+        try {
+          aliveNow = this.#processProbe.isAlive(pid) === true;
+        } catch {
+          aliveNow = false;
+        }
+      }
+      const keepRecord = options.preserveProcessRecord !== false && aliveNow;
+      if (keepRecord) {
+        try {
+          await this.#ensureEntryActiveChild(store, taskId, entry, { allowDropped: true });
+        } catch (error) {
+          this.#logActiveChildFailure(taskId, error);
+        }
+      } else {
+        await this.#clearEntryActiveChild(store, taskId, entry);
+      }
       return termination;
     })();
     return entry.dropPromise;

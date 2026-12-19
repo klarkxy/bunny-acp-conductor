@@ -379,6 +379,186 @@ test("startup recovery validates active_child identity, kills the orphan and mar
   }
 });
 
+test("startup recovery clears a stale active_child when process identity does not match", async (t) => {
+  const dataDir = tempDir(t);
+  const tasksDir = path.join(dataDir, "tasks");
+  fs.mkdirSync(tasksDir, { recursive: true });
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    stdio: "ignore",
+    windowsHide: true
+  });
+  t.after(() => {
+    if (Number.isInteger(child.pid) && isProcessAlive(child.pid)) {
+      try {
+        process.kill(child.pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+  const pid = await waitFor(() => (Number.isInteger(child.pid) && isProcessAlive(child.pid) ? child.pid : null), {
+    description: "unrelated sleeper pid"
+  });
+  const startedAt = await waitFor(() => getProcessStartTimeAsync(pid), {
+    timeoutMs: 6000,
+    description: "unrelated sleeper start time"
+  });
+  const taskId = "task_identity_mismatch";
+  const turnId = "turn_identity_mismatch";
+  const timestamp = "2026-12-19T01:00:00.000Z";
+  writeJsonAtomic(path.join(tasksDir, taskId + ".json"), {
+    schema_version: 2,
+    task_id: taskId,
+    agent_id: "opencode",
+    profile_id: "opencode",
+    driver: "acp",
+    launch: { command: "opencode", args: ["acp"] },
+    cwd: dataDir,
+    external_session_id: "sess-mismatch",
+    lifecycle_state: "running",
+    permission_mode: "workspace-write",
+    model: null,
+    mode: null,
+    forced_cancel: false,
+    metadata: { bunny_item_id: null, bunny_task_id: null },
+    active_child: {
+      pid,
+      started_at: new Date(Date.parse(startedAt) - 60000).toISOString(),
+      command: process.execPath
+    },
+    active_turn_id: turnId,
+    latest_turn_id: turnId,
+    last_error: null,
+    created_at: timestamp,
+    updated_at: timestamp,
+    turns: [
+      {
+        turn_id: turnId,
+        turn_index: 1,
+        prompt: [{ type: "text", text: "do work" }],
+        state: "running",
+        stop_reason: null,
+        output_text: "partial output before mismatch",
+        tool_calls_summary: [],
+        usage: null,
+        error: null,
+        diagnostics: null,
+        forced_cancel: false,
+        started_at: timestamp,
+        completed_at: null
+      }
+    ]
+  });
+
+  const logLines = [];
+  const logger = createLogger({ stream: { write(chunk) { logLines.push(String(chunk)); return true; } } });
+  const store = await openStore({ dataDir, logger });
+  try {
+    assert.equal(isProcessAlive(pid), true, "unrelated process must survive recovery");
+    const task = store.getTask(taskId);
+    assert.equal(task.status, "interrupted");
+    assert.equal(task.external_session_id, "sess-mismatch");
+    assert.equal(task.active_child, null);
+    const disk = JSON.parse(fs.readFileSync(path.join(tasksDir, taskId + ".json"), "utf8"));
+    assert.equal(disk.active_child, null);
+    assert.equal(disk.turns[0].state, "interrupted");
+    assert.equal(disk.turns[0].output_text, "partial output before mismatch");
+    assert.ok(logLines.join("").includes("orphan_process_identity_mismatch"), logLines.join(""));
+  } finally {
+    await store.close();
+  }
+});
+
+test("startup recovery cleans active_child left on a terminal task without rewriting its terminal state", async (t) => {
+  const dataDir = tempDir(t);
+  const tasksDir = path.join(dataDir, "tasks");
+  fs.mkdirSync(tasksDir, { recursive: true });
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    stdio: "ignore",
+    windowsHide: true
+  });
+  t.after(() => {
+    if (Number.isInteger(child.pid) && isProcessAlive(child.pid)) {
+      try {
+        process.kill(child.pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+  const pid = await waitFor(() => (Number.isInteger(child.pid) && isProcessAlive(child.pid) ? child.pid : null), {
+    description: "terminal orphan pid"
+  });
+  const startedAt = await waitFor(() => getProcessStartTimeAsync(pid), {
+    timeoutMs: 6000,
+    description: "terminal orphan start time"
+  });
+  const taskId = "task_terminal_orphan";
+  const turnId = "turn_terminal_orphan";
+  const timestamp = "2026-12-19T01:00:00.000Z";
+  writeJsonAtomic(path.join(tasksDir, taskId + ".json"), {
+    schema_version: 2,
+    task_id: taskId,
+    agent_id: "opencode",
+    profile_id: "opencode",
+    driver: "acp",
+    launch: { command: "opencode", args: ["acp"] },
+    cwd: dataDir,
+    external_session_id: "sess-terminal",
+    lifecycle_state: "unknown",
+    permission_mode: "workspace-write",
+    model: null,
+    mode: null,
+    forced_cancel: false,
+    metadata: { bunny_item_id: null, bunny_task_id: null },
+    active_child: { pid, started_at: startedAt, command: process.execPath },
+    active_turn_id: null,
+    latest_turn_id: turnId,
+    last_error: null,
+    created_at: timestamp,
+    updated_at: timestamp,
+    turns: [
+      {
+        turn_id: turnId,
+        turn_index: 1,
+        prompt: [{ type: "text", text: "do work" }],
+        state: "unknown",
+        stop_reason: null,
+        output_text: "terminal output preserved",
+        tool_calls_summary: [],
+        usage: null,
+        error: null,
+        diagnostics: null,
+        forced_cancel: null,
+        started_at: timestamp,
+        completed_at: timestamp
+      }
+    ]
+  });
+
+  const store = new TaskStore({ dataDir });
+  const report = await store.open();
+  try {
+    await waitFor(() => !isProcessAlive(pid), { timeoutMs: 6000, description: "terminal orphan killed" });
+    const record = store.getRecord(taskId);
+    assert.equal(record.status, "unknown");
+    assert.equal(record.external_session_id, "sess-terminal");
+    assert.equal(record.active_child, null);
+    const turn = record.turns.find((entry) => entry.turn_id === turnId);
+    assert.equal(turn.phase, "unknown");
+    assert.equal(turn.output_text, "terminal output preserved");
+    const disk = JSON.parse(fs.readFileSync(path.join(tasksDir, taskId + ".json"), "utf8"));
+    assert.equal(disk.lifecycle_state, "unknown");
+    assert.equal(disk.external_session_id, "sess-terminal");
+    assert.equal(disk.active_child, null);
+    assert.equal(disk.turns[0].state, "unknown");
+    assert.equal(disk.turns[0].output_text, "terminal output preserved");
+    assert.ok(report.recovered.some((entry) => entry.task_id === taskId && entry.action === "cleared_orphan_child"), JSON.stringify(report));
+  } finally {
+    await store.close();
+  }
+});
+
 test("task-store listTasks sorts by updated_at, filters and skips corrupt files with a stderr warning", async (t) => {
   const dataDir = tempDir(t);
   const tasksDir = path.join(dataDir, "tasks");

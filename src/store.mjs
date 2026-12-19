@@ -1743,6 +1743,9 @@ export class ConductorStore {
       task.updated_at = now;
     }
 
+    if (options && options.preserveActiveChild !== undefined && typeof options.preserveActiveChild !== "boolean") {
+      throw validationError([{ path: "$.options.preserveActiveChild", message: "must be a boolean" }], "Turn transition options are invalid.");
+    }
     let finalized = null;
     if (options && options.result !== undefined) {
       if (!isPlainObject(options.result)) {
@@ -1756,7 +1759,7 @@ export class ConductorStore {
     }
 
     if (isTerminalTurnPhase(turn.phase)) {
-      task.active_child = null;
+      if (options?.preserveActiveChild !== true) task.active_child = null;
       task.active_turn_id = null;
       task.latest_turn_id = turn.turn_id;
     }

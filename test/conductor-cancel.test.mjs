@@ -947,6 +947,82 @@ test("unconfirmed forced termination converges to unknown with diagnostics", asy
   assert.equal(diagnostics.payload.forced_termination.confirmed, false);
 });
 
+test("unconfirmed termination keeps active_child so restart recovery can reap the surviving child", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-ignored",
+    trace,
+    allowedCwdRoots: [workspace],
+    cancel_grace_ms: 1000
+  })]);
+  const originalTerminate = AcpConnection.prototype.terminate;
+  AcpConnection.prototype.terminate = async function patchedUnconfirmedTerminate() {
+    return {
+      confirmed: false,
+      method: "patched_unconfirmed",
+      pid: this.pid,
+      exit_code: null,
+      signal: null,
+      process_alive: true,
+      taskkill_code: null,
+      signal_sent: null
+    };
+  };
+  let runtime = makeRuntime(dataDir);
+  let recoveredRuntime = null;
+  let childPid = null;
+  t.after(async () => {
+    AcpConnection.prototype.terminate = originalTerminate;
+    if (Number.isInteger(childPid) && isProcessAlive(childPid)) {
+      try { process.kill(childPid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    await runtime.close();
+    if (recoveredRuntime) await recoveredRuntime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-unconfirmed-preserve",
+    idempotency_key: "unconfirmed-preserve-create"
+  }));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const record = await waitActiveChild(dataDir, created.task_id);
+  childPid = record.pid;
+  assert.equal(isProcessAlive(record.pid), true);
+  await waitFor(async () => {
+    const events = await collectEvents(runtime, created.task_id);
+    return events.some((event) => event.type === "tool_call" && event.payload?.toolCallId === "call-ignored-1");
+  }, { timeoutMs: 5000, description: "fake cancel-ignored prompt ready for unconfirmed termination" });
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(cancel.ok, true);
+  const task = await waitTaskStatus(runtime.store, created.task_id, "unknown", 9000);
+  assert.equal(task.prompt_delivered, "unknown");
+  const turn = runtime.store.getTurn(created.turn_id);
+  assert.equal(turn.reason, "forced_cancel_exit_unconfirmed");
+  assert.equal(isProcessAlive(record.pid), true, "child should still be alive under unconfirmed termination");
+  const preserved = await waitActiveChild(dataDir, created.task_id);
+  assert.equal(preserved.pid, record.pid);
+  assert.equal(preserved.started_at, record.started_at);
+  assert.equal(runtime.store.getTask(created.task_id).active_child?.pid, record.pid);
+  await runtime.close();
+
+  recoveredRuntime = makeRuntime(dataDir);
+  const store = await recoveredRuntime.open();
+  await waitPidDead(record.pid, 6000, "surviving child killed by restart recovery");
+  const recoveredTask = store.getTask(created.task_id);
+  assert.equal(recoveredTask.status, "unknown");
+  assert.equal(recoveredTask.external_session_id, created.external_session_id);
+  assert.equal(recoveredTask.active_child, null);
+  const recoveredTurn = store.getTurn(created.turn_id);
+  assert.equal(recoveredTurn.phase, "unknown");
+  assert.equal(recoveredTurn.reason, "forced_cancel_exit_unconfirmed");
+  const recoveredDocument = readTaskDocument(dataDir, created.task_id);
+  assert.equal(recoveredDocument.lifecycle_state, "unknown");
+  assert.equal(recoveredDocument.active_child, null);
+  assert.equal(recoveredDocument.turns[0].state, "unknown");
+});
+
 test("runtime close reaps the owned process tree and restart recovers interrupted without replay", async (t) => {
   const baseline = getTrackedProcessCount();
   const { root, workspace, dataDir } = setupRoot();
@@ -1067,6 +1143,11 @@ test("runtime registers active_child and startup recovery kills the orphan while
   assert.equal(followResult.external_session_id, created.external_session_id);
 
   const activeChild = await waitActiveChild(dataDir, created.task_id);
+  t.after(() => {
+    if (Number.isInteger(activeChild.pid) && isProcessAlive(activeChild.pid)) {
+      try { process.kill(activeChild.pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+  });
   assert.equal(Number.isInteger(activeChild.pid) && activeChild.pid > 0, true);
   assert.equal(isProcessAlive(activeChild.pid), true);
   const actualStart = getProcessStartTime(activeChild.pid);
@@ -1084,11 +1165,6 @@ test("runtime registers active_child and startup recovery kills the orphan while
   assert.ok(!["completed", "cancelled", "failed", "interrupted", "unknown"].includes(runningDocument.turns[1].state), "persisted follow-up turn must be non-terminal while the child runs");
 
   runtime = makeRuntime(dataDir);
-  t.after(() => {
-    if (Number.isInteger(activeChild.pid) && isProcessAlive(activeChild.pid)) {
-      try { process.kill(activeChild.pid, "SIGKILL"); } catch { /* already gone */ }
-    }
-  });
   const store = await runtime.open();
   await waitPidDead(activeChild.pid, 6000, "orphan child killed by runtime.open recovery");
   const recoveredTask = store.getTask(created.task_id);
@@ -1209,6 +1285,52 @@ test("runtime persists active_child while running and clears it after success, c
       removeTempDir(root);
     }
   }
+});
+
+test("live connection follow-up re-registers active_child and clears it when the reused turn completes", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "slow-prompt",
+    delayMs: 500,
+    trace,
+    allowedCwdRoots: [workspace]
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-live-reuse",
+    idempotency_key: "live-reuse-create"
+  }));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const firstChild = await waitActiveChild(dataDir, created.task_id);
+  await waitTaskStatus(runtime.store, created.task_id, "completed", 8000);
+  await waitFor(() => readActiveChild(dataDir, created.task_id) === null, {
+    timeoutMs: 4000,
+    description: "active_child cleared after first turn"
+  });
+  const followed = await runtime.handlers.acp_follow_up(followArgs(created.task_id, {
+    idempotency_key: "live-reuse-follow"
+  }));
+  assert.equal(followed.ok, true, JSON.stringify(followed));
+  assert.equal(followed.status, "running");
+  const secondChild = await waitActiveChild(dataDir, created.task_id);
+  assert.equal(secondChild.pid, firstChild.pid);
+  assert.equal(isProcessAlive(secondChild.pid), true);
+  await waitTaskStatus(runtime.store, created.task_id, "completed", 8000);
+  await waitFor(() => readActiveChild(dataDir, created.task_id) === null, {
+    timeoutMs: 4000,
+    description: "active_child cleared after reused turn"
+  });
+  assert.equal(runtime.store.getTask(created.task_id).active_child, null);
+  const messages = readTrace(trace);
+  assert.equal(messages.filter((message) => message.method === "initialize").length, 1);
+  assert.equal(messages.filter((message) => message.method === "session/new").length, 1);
+  assert.equal(messages.filter((message) => message.method === "session/prompt").length, 2);
 });
 
 test("permission requests arriving after cancellation are answered cancelled with session_cancelling audit", async (t) => {

@@ -113,7 +113,7 @@ test("createTask persists task, first turn and create index atomically; reads an
   const store = await openTemp(t);
   t.after(() => store.close());
 
-  assert.equal(fs.existsSync(store.paths.state), false);
+  assert.equal(fs.existsSync(path.join(store.paths.root, "store")), false);
   assert.deepEqual(readAllTaskFiles(store), []);
 
   const input = makeInput();
