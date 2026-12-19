@@ -614,7 +614,6 @@ export class ConductorRuntime {
           ? initialEntry.setupTimeoutMs
           : (Number.isInteger(profile?.setup_timeout_ms) ? profile.setup_timeout_ms : null);
         const timeoutError = this.#timeoutError("prompt_dispatch", timeoutMs);
-        await this.#finalizeDispatchUnknown(store, taskId, turnId, timeoutError, { entry: initialEntry, deferResult: true });
         const entry = this.#connections.get(taskId) ?? initialEntry;
         let termination = null;
         if (entry) {
@@ -633,14 +632,19 @@ export class ConductorRuntime {
           });
         }
         try {
-          const latestTask = store.getTask(taskId);
-          const latestTurn = store.getTurn(turnId);
-          if (latestTask && latestTurn && isTerminalTurnPhase(latestTurn.phase)) {
-            await this.#ensureResultForTurn(store, latestTask, latestTurn, {
-              entry,
-              snapshot: entry ? this.#snapshotFromTermination(termination, entry) : null
-            });
-          }
+          await this.#transitionToTerminal({
+            store,
+            taskId,
+            turnId,
+            to: "unknown",
+            patch: {
+              error: errorObjectForStore(timeoutError),
+              prompt_delivered: "unknown",
+              reason: "prompt_dispatch_unknown"
+            },
+            entry,
+            snapshot: entry ? this.#snapshotFromTermination(termination, entry) : null
+          });
         } catch (error) {
           this.#logFinalizeFailure(taskId, turnId, error);
         }
@@ -2411,27 +2415,12 @@ export class ConductorRuntime {
     return { status: "unknown", prompt_delivered: "unknown" };
   }
 
-  async #finalizeDispatchUnknown(store, taskId, turnId, structured, { entry = null, snapshot = null, deferResult = false } = {}) {
+  async #finalizeDispatchUnknown(store, taskId, turnId, structured, { entry = null, snapshot = null } = {}) {
     const patch = {
       error: errorObjectForStore(structured),
       prompt_delivered: "unknown",
       reason: "prompt_dispatch_unknown"
     };
-    if (deferResult) {
-      const turn = store.getTurn(turnId);
-      if (!turn || isTerminalTurnPhase(turn.phase)) return;
-      try {
-        await store.transitionTurn({
-          task_id: taskId,
-          turn_id: turnId,
-          to: "unknown",
-          patch
-        });
-      } catch (error) {
-        this.#logFinalizeFailure(taskId, turnId, error);
-      }
-      return;
-    }
     try {
       await this.#transitionToTerminal({
         store,

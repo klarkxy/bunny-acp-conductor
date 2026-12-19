@@ -54,7 +54,7 @@
 | `stderr_summary` | 脱敏并限制在 `stderr_tail_bytes`（默认 16 KiB）以内的尾部摘要，含 `text`、`bytes`、`max_bytes`、`truncated` 等字段。取消路径优先取 `cancel_diagnostics` 或错误 details 中的强制终止摘要，缺少时回退到连接快照。 |
 | `cancel_diagnostics` | 当前 turn 最近一次 `cancel_diagnostics` 事件的摘要：`outcome`、`forced_cancel`、`prompt_delivered`、`reason`、`grace_ms` 与 `termination`（`confirmed`、`method`、`pid`、`exit_code`、`signal`、`process_alive`、`taskkill_code`、`signal_sent`）；无取消事件时为 `null`。 |
 
-诊断汇总来源：turn 终态字段（`phase`、`prompt_delivered`、`forced_cancel`、`reason`、`error`）优先决定分类；`cancel_diagnostics` 事件按 `turn_id` 或 `payload.turn_id` 匹配，即使事件因终态后写入带 `late=true` 且 `turn_id=null` 也能归入对应 turn；退出码、信号与 stderr 摘要按 `cancel_diagnostics.forced_termination`、`error.details.forced_termination`、连接快照、`error.details` 的顺序回退。存在 `cancel_diagnostics` 且原因为派发不确定以外时，`phase` 归为 `cancel`。
+诊断汇总来源：turn 终态字段（`phase`、`prompt_delivered`、`forced_cancel`、`reason`、`error`）优先决定分类；`cancel_diagnostics` 事件按 `turn_id` 或 `payload.turn_id` 匹配，即使事件因终态后写入带 `late=true` 且 `turn_id=null` 也能归入对应 turn；退出码、信号与 stderr 摘要按 `cancel_diagnostics.forced_termination`、`error.details.forced_termination`、连接快照、`error.details` 的顺序回退。存在 `cancel_diagnostics` 且终态不是 `completed` 时，`phase` 归为 `cancel`（包括派发阶段取消超时与取消进行中的 `unknown`）。
 
 stopReason 与终态映射：
 
@@ -112,7 +112,7 @@ stopReason 与终态映射：
 - 宽限期届满强制终止确认退出：取消协调器在写入 `cancel_diagnostics` 后用 `transitionTurn(input, { result })` 固化 `status=cancelled`、`forced_cancel=true`、`stop_reason=null`、`prompt_delivered=unknown` 的结果；诊断含 `cancel_diagnostics` 摘要、强制终止确认与退出码/信号/stderr。
 - 预派发取消确认退出：`status=cancelled`、`forced_cancel=true`、`prompt_delivered=false`、`reason=cancelled_before_dispatch`，诊断来自取消事件与强制终止摘要。
 - 预派发取消无法确认终止：`status=unknown`、`forced_cancel=null`、`prompt_delivered=unknown`、`reason=cancel_termination_unconfirmed`；`evaluateTurnResult` 允许 `cancelling` 任务下 `prepared → unknown` 的结果文件，状态恢复时从结果文件恢复为 `unknown/prompt_delivered=unknown`，不会回退为 `cancelled/prompt_delivered=false`。
-- 派发阶段取消超时：先按 Issue #9 语义把状态收敛为 `unknown` 并回收进程，追加 `cancel_diagnostics` 后再固化结果，使结果诊断包含取消强制终止信息；等待正常响应的 `dispatching` 取消继续由响应监视线程固化结果。
+- 派发阶段取消超时：先置 `lateUpdates`/`forceCancelling` 保持 #9 的迟到边界，终止并确认退出后追加 `cancel_diagnostics`，再用一次 `transitionTurn(input, { result })` 原子提交 `unknown` 终态与结果。`unknown` 对外可见时结果已包含 `cancel_diagnostics`、`phase=cancel`、退出码与 stderr 摘要；`acp_wait` 唤醒后的即时 `acp_get_result` 与后续重复读取一致。等待正常响应的 `dispatching` 取消继续由响应监视线程固化结果。
 - 取消期间连接丢失、`session/cancel` 发送失败或强制终止无法确认：结果 `status=unknown`、`prompt_delivered=unknown`、`retry_safe=false`、`uncertain=true`，诊断合并错误 details 与 `cancel_diagnostics` 摘要。
 - 取消终态路径已直接写入结果；即使调用方跳过写结果，启动回填与 `acp_get_result` 首次读取仍会按终态字段和事件补写。结果聚合始终复用 `assembleTurnResult()` 与现有结果文件，不另建存储。
 
@@ -124,7 +124,7 @@ node --test --test-concurrency=1 test/conductor.test.mjs test/conductor-events.t
 node scripts/validate-package.mjs
 ```
 
-`test/conductor-results.test.mjs` 覆盖结果聚合与脱敏、超大输出截断、stopReason 映射（`end_turn`、`max_tokens`、`refusal`、`cancelled`）、工具调用摘要、提示错误/握手失败/进程崩溃诊断、stderr 限长与脱敏、`retry_safe` 标记、分页边界与非法游标、transcript 分页与保留窗口 gap、迟到事件不改写结果、非终态 `final=false`、真实 fake ACP 子进程交互、MCP 往返、Agent 确认取消（`forced_cancel=false`）、强制终止取消（`forced_cancel=true` 与 `cancel_diagnostics`）、预派发取消未确认的 `unknown` 结果，以及重启后已固化结果一致与 `interrupted` 结果回填。`test/store-result-finalization.test.mjs` 覆盖 `transitionTurn` 携带结果时的兼容校验与原子写、结果不可变、`ensureTurnResult` 幂等，以及 `prepared → unknown` 取消结果文件在恢复时保持 `unknown/prompt_delivered=unknown`。
+`test/conductor-results.test.mjs` 覆盖结果聚合与脱敏、超大输出截断、stopReason 映射（`end_turn`、`max_tokens`、`refusal`、`cancelled`）、工具调用摘要、提示错误/握手失败/进程崩溃诊断、stderr 限长与脱敏、`retry_safe` 标记、分页边界与非法游标、非 BMP Unicode 按码点分页（`😀a😀b😀` 按 1 字符 5 页）、transcript 分页与保留窗口 gap、迟到事件不改写结果、非终态 `final=false`、真实 fake ACP 子进程交互、MCP 往返、Agent 确认取消（`forced_cancel=false`）、强制终止取消（`forced_cancel=true` 与 `cancel_diagnostics`）、预派发取消未确认的 `unknown` 结果，以及重启后已固化结果一致与 `interrupted` 结果回填。`test/conductor-cancel.test.mjs` 另覆盖终止延迟 1200ms 时 `acp_wait` 看到 `unknown` 后立即 `acp_get_result` 仍拿到含 `cancel_diagnostics`、`phase=cancel`、退出码与 stderr 的结果且重复读取一致。`test/store-result-finalization.test.mjs` 覆盖 `transitionTurn` 携带结果时的兼容校验与原子写、结果不可变、`ensureTurnResult` 幂等，以及 `prepared → unknown` 取消结果文件在恢复时保持 `unknown/prompt_delivered=unknown`。
 
 ## 边界与已知限制
 

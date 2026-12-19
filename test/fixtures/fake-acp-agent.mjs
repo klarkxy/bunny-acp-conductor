@@ -666,6 +666,14 @@ async function handleMessage(message) {
       sendResult(id, { stopReason });
       return;
     }
+    if (scenario === "unicode-output") {
+      notify("session/update", {
+        sessionId: params?.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\u{1F600}a\u{1F600}b\u{1F600}" } }
+      });
+      sendResult(id, { stopReason });
+      return;
+    }
     const promptSessionId = params?.sessionId;
     if (scenario === "permission-prompt") {
       const insidePath = sessionCwd + "/notes.txt";

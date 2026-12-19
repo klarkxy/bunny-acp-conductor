@@ -168,8 +168,8 @@ function resolveDiagnosticPhase(turn, error, cancelDiagnostics = null) {
       reason === "conductor_restarted_without_turn") {
     return "restart_recovery";
   }
-  if (reason === "prompt_dispatch_unknown") return "prompt_dispatch";
   if (cancelDiagnostics && status !== "completed") return "cancel";
+  if (reason === "prompt_dispatch_unknown") return "prompt_dispatch";
   if (reason === "prompt_response_unknown") return "turn_running";
   if (rawPhase && DIAGNOSTIC_PHASE_SET.has(rawPhase)) return rawPhase;
   if (rawPhase === "process" || rawPhase === "process_exited") {

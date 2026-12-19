@@ -1030,3 +1030,32 @@ test("pre-dispatch unconfirmed cancellation finalizes an unknown result with can
   assert.equal(fs.existsSync(store.paths.resultFile(snapshot.current_turn_id)), true);
   assert.equal(readTrace(path.join(root, "trace.jsonl")).filter((message) => message.method === "session/prompt").length, 0);
 });
+
+test("acp_get_result paginates non-BMP unicode by code point without splitting characters", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "unicode-output",
+    allowedCwdRoots: [workspace]
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, { idempotency_key: "unicode-output-create" }));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  await waitTurnPhase(runtime.store, created.turn_id, "completed");
+  const full = await runtime.handlers.acp_get_result({ task_id: created.task_id });
+  assert.equal(full.ok, true, JSON.stringify(full));
+  assert.equal(full.output_text, "\u{1F600}a\u{1F600}b\u{1F600}");
+  assert.equal(full.output_chars, 5);
+  const collected = await collectResultPages(runtime, { task_id: created.task_id, max_chars: 1 });
+  assert.deepEqual(collected.pages.map((page) => page.output_text), ["\u{1F600}", "a", "\u{1F600}", "b", "\u{1F600}"]);
+  assert.deepEqual(collected.pages.map((page) => page.cursor), ["0", "1", "2", "3", "4"]);
+  assert.deepEqual(collected.pages.map((page) => page.next_cursor), ["1", "2", "3", "4", "5"]);
+  assert.deepEqual(collected.pages.map((page) => page.has_more), [true, true, true, true, false]);
+  assert.equal(collected.pages.every((page) => page.output_chars === 5), true);
+  assert.equal(collected.text, "\u{1F600}a\u{1F600}b\u{1F600}");
+  assert.equal(collected.text.includes("\uFFFD"), false);
+});
