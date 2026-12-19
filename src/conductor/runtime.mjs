@@ -1,4 +1,3 @@
-import path from "node:path";
 import { ERROR_CODES, createError, isPlainObject } from "../errors.mjs";
 import { createLogger, redactText } from "../log.mjs";
 import { openStore } from "../store.mjs";
@@ -13,9 +12,8 @@ import {
 import { DEFAULT_SETTINGS, formatConfigErrors, loadConfigFile, prepareLaunchPlan, validateConfig } from "../profiles.mjs";
 import { validateToolInput } from "../tools.mjs";
 import { PermissionController } from "../permissions.mjs";
-import { ProcessRegistry } from "../store/process-registry.mjs";
 import { createDefaultProcessProbe, getProcessStartTimeAsync } from "../store/process-info.mjs";
-import { FORCE_TERMINATE_CONFIRM_MS, PROCESS_START_TIME_TOLERANCE_MS, terminateProcessTree } from "../acp/process-tree.mjs";
+import { FORCE_TERMINATE_CONFIRM_MS } from "../acp/process-tree.mjs";
 import {
   ACP_PROTOCOL_VERSION,
   AcpConnection,
@@ -33,7 +31,7 @@ import {
 import { normalizeSessionUpdate } from "./events.mjs";
 import { assembleTurnResult, buildTranscriptItem, buildTranscriptPrompt } from "./results.mjs";
 
-const STORE_FIELDS = ["dataDir", "env", "homedir", "now", "ownerLock", "recoverOnOpen", "lockTimeoutMs", "lockPollMs", "retention", "processProbe"];
+const STORE_FIELDS = ["dataDir", "env", "homedir", "now", "recoverOnOpen", "retention", "processProbe"];
 const CANCEL_DIAGNOSTIC_STDERR_MAX_CHARS = 2048;
 
 function readEnvValue(env, name, platform) {
@@ -125,7 +123,6 @@ export class ConductorRuntime {
   #cancelJobs = new Map();
   #dispatchCancelFinalizations = new Map();
   #errorSnapshots = new WeakMap();
-  #processRegistry = null;
   #processProbe;
 
   constructor(options = {}) {
@@ -183,14 +180,6 @@ export class ConductorRuntime {
         }
         openOptions.onChange = (taskId) => this.#notifyTaskChange(taskId);
         const store = await openStore(openOptions);
-        if (store.paths && store.paths.storeDir) {
-          this.#processRegistry = new ProcessRegistry({
-            filePath: path.join(store.paths.storeDir, "processes.json"),
-            now: () => this.#nowIso(),
-            logger: this.#logger
-          });
-          await this.#cleanupLegacyProcesses();
-        }
         await this.#backfillTerminalResults(store);
         this.#store = store;
         return store;
@@ -1137,6 +1126,7 @@ export class ConductorRuntime {
           { retryable: false, details: { task_id: taskId, turn_id: turnId, from: turn.phase, to } }
         ));
       }
+      await this.#clearEntryActiveChild(store, taskId, entry);
       return this.#ensureResultForTurn(store, task, turn, { entry, snapshot, secrets });
     }
     const finalizedAt = this.#nowIso();
@@ -1153,7 +1143,9 @@ export class ConductorRuntime {
       secrets: effectiveSecrets,
       finalizedAt
     });
-    return store.transitionTurn({ task_id: taskId, turn_id: turnId, to, patch }, { result });
+    const transitioned = await store.transitionTurn({ task_id: taskId, turn_id: turnId, to, patch }, { result });
+    await this.#clearEntryActiveChild(store, taskId, entry);
+    return transitioned;
   }
 
   #isResultCompatible(task, turn, result) {
@@ -1835,104 +1827,80 @@ export class ConductorRuntime {
     };
   }
 
-  async #cleanupLegacyProcesses() {
-    const registry = this.#processRegistry;
-    if (!registry) return;
-    let records = [];
+  async #captureChildStartTime(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    let startedAt = null;
     try {
-      records = await registry.list();
-    } catch (error) {
-      this.#logProcessRegistryFailure(null, error);
-      return;
+      startedAt = await getProcessStartTimeAsync(pid, {
+        platform: this.#platform(),
+        timeoutMs: 1500
+      });
+    } catch {
+      startedAt = null;
     }
-    for (const record of records) {
+    if (typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt))) {
       try {
-        const alive = this.#processProbe.isAlive(record.pid);
-        if (!alive) {
-          await registry.remove(record.task_id, { pid: record.pid });
-          this.#logLegacyProcess("legacy_process_not_alive", record, false);
-          continue;
-        }
-        if (typeof record.started_at !== "string") {
-          await registry.remove(record.task_id, { pid: record.pid });
-          this.#logLegacyProcess("legacy_process_skipped", record, true);
-          continue;
-        }
-        let actual = null;
-        try {
-          actual = this.#processProbe.getStartTime(record.pid);
-        } catch {
-          actual = null;
-        }
-        const recordedMs = Date.parse(record.started_at);
-        const actualMs = typeof actual === "string" ? Date.parse(actual) : NaN;
-        if (
-          !Number.isFinite(recordedMs) ||
-          !Number.isFinite(actualMs) ||
-          Math.abs(actualMs - recordedMs) > PROCESS_START_TIME_TOLERANCE_MS
-        ) {
-          await registry.remove(record.task_id, { pid: record.pid });
-          this.#logLegacyProcess("legacy_process_skipped", record, true);
-          continue;
-        }
-        const termination = await terminateProcessTree(record.pid, {
-          platform: this.#platform(),
-          probe: this.#processProbe,
-          processGroup: this.#platform() !== "win32",
-          confirmTimeoutMs: FORCE_TERMINATE_CONFIRM_MS,
-          logger: this.#logger
-        });
-        if (termination.confirmed) {
-          await registry.remove(record.task_id, { pid: record.pid });
-        }
-        this.#logLegacyProcess("legacy_process_cleaned", record, !termination.confirmed);
-      } catch (error) {
-        this.#logProcessRegistryFailure(record?.task_id ?? null, error);
+        const fallback = this.#processProbe.getStartTime(pid);
+        startedAt = typeof fallback === "string" && Number.isFinite(Date.parse(fallback)) ? fallback : null;
+      } catch {
+        startedAt = null;
       }
+    }
+    return startedAt;
+  }
+
+  async #ensureEntryActiveChild(store, taskId, entry) {
+    if (!store || !entry) return;
+    if (!entry.childInfo) {
+      const pid = entry.connection?.pid;
+      if (!Number.isInteger(pid) || pid <= 0) return;
+      const startedAt = await this.#captureChildStartTime(pid);
+      if (typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt))) {
+        throw new AcpError(createError(
+          ERROR_CODES.SPAWN_FAILED,
+          "Failed to capture the external agent process start time for crash recovery.",
+          {
+            retryable: false,
+            details: {
+              phase: "spawn",
+              reason: "process_identity_unavailable",
+              profile_id: entry.profileId ?? null
+            }
+          }
+        ));
+      }
+      entry.childInfo = {
+        pid,
+        started_at: startedAt,
+        command: entry.launchCommand ?? entry.profileId ?? "unknown"
+      };
+    }
+    if (entry.activeChildRegistered === true) return;
+    store.registerActiveChild(taskId, entry.childInfo);
+    entry.activeChildRegistered = true;
+  }
+
+  async #clearEntryActiveChild(store, taskId, entry) {
+    if (!entry) return;
+    const wasRegistered = entry.activeChildRegistered === true;
+    entry.activeChildRegistered = false;
+    const pid = entry.childInfo?.pid ?? (Number.isInteger(entry.connection?.pid) ? entry.connection.pid : null);
+    if (!store || !wasRegistered || !Number.isInteger(pid)) return;
+    try {
+      store.clearActiveChild(taskId, { pid });
+    } catch (error) {
+      this.#logActiveChildFailure(taskId, error);
     }
   }
 
-  async #trackProcessRecord(taskId, profileId, connection, entry) {
-    const registry = this.#processRegistry;
-    const pid = connection.pid;
-    if (!registry || !Number.isInteger(pid) || pid <= 0) return;
-    await registry.record({ task_id: taskId, pid, profile_id: profileId });
-    if (entry.dropped || connection.exitInfo || !connection.alive) {
-      await registry.remove(taskId, { pid });
-      return;
-    }
-    const startedAt = await getProcessStartTimeAsync(pid, {
-      platform: this.#platform(),
-      timeoutMs: 1500
-    });
-    if (typeof startedAt === "string") {
-      if (entry.dropped || connection.exitInfo) {
-        await registry.remove(taskId, { pid });
-        return;
-      }
-      await registry.setStartedAt(taskId, pid, startedAt);
-    }
-  }
-
-  #logProcessRegistryFailure(taskId, error) {
+  #logActiveChildFailure(taskId, error) {
     if (typeof this.#logger?.warn !== "function") return;
     const code = isPlainObject(error) && typeof error.code === "string"
       ? error.code
       : (error instanceof Error && typeof error.code === "string" ? error.code : ERROR_CODES.INTERNAL_ERROR);
-    this.#logger.warn("process_registry_failed", {
+    this.#logger.warn("active_child_update_failed", {
       task_id: taskId ?? null,
       error_code: code,
-      count: 1
-    });
-  }
-
-  #logLegacyProcess(event, record, unconfirmed) {
-    const level = event === "legacy_process_cleaned" && !unconfirmed ? "info" : "warn";
-    const logger = this.#logger;
-    if (!logger || typeof logger[level] !== "function") return;
-    logger[level](event, {
-      task_id: record.task_id,
-      profile_id: typeof record.profile_id === "string" ? record.profile_id : null,
       count: 1
     });
   }
@@ -1982,6 +1950,7 @@ export class ConductorRuntime {
         }
       }
       void this.#closeConnectionQuietly(entry.connection);
+      void this.#clearEntryActiveChild(entry.store ?? this.#store, taskId, entry);
       if (typeof entry.exitUnsubscribe === "function") {
         try {
           entry.exitUnsubscribe();
@@ -2076,16 +2045,16 @@ export class ConductorRuntime {
       setupTimeoutMs: setupTimeoutMs,
       dropped: false,
       dropPromise: null,
-      processTrackPromise: null,
-      pendingEventAppends: new Set()
+      pendingEventAppends: new Set(),
+      store,
+      launchCommand: typeof plan?.command === "string" ? plan.command : null,
+      childInfo: null,
+      activeChildRegistered: false
     };
     this.#connections.set(taskId, entry);
     entry.exitUnsubscribe = connection.onExit(() => {
       if (this.#connections.get(taskId) === entry) this.#connections.delete(taskId);
-      const exitedPid = connection.pid;
-      if (this.#processRegistry && Number.isInteger(exitedPid)) {
-        void this.#processRegistry.remove(taskId, { pid: exitedPid });
-      }
+      void this.#clearEntryActiveChild(entry.store ?? this.#store, taskId, entry);
       if (entry.permissions) {
         try {
           entry.permissions.dispose();
@@ -2094,9 +2063,8 @@ export class ConductorRuntime {
         }
       }
     });
-    entry.processTrackPromise = this.#trackProcessRecord(taskId, profile.profile_id, connection, entry)
-      .catch((error) => this.#logProcessRegistryFailure(taskId, error));
     try {
+      await this.#ensureEntryActiveChild(store, taskId, entry);
       entry.adapter = createProtocolAdapter(ACP_PROTOCOL_VERSION, connection, {
         initializeTimeoutMs: setupTimeoutMs,
         sessionSetupTimeoutMs: setupTimeoutMs,
@@ -2345,6 +2313,7 @@ export class ConductorRuntime {
     if (entry.permissions) entry.permissions.beginTurn(sessionId);
     try {
       this.#assertAcceptingWork();
+      await this.#ensureEntryActiveChild(store, task.task_id, entry);
       const currentTask = store.getTask(task.task_id);
       const currentTurn = store.getTurn(turn.turn_id);
       if (!currentTask || currentTask.status !== "starting" || !currentTurn || currentTurn.phase !== "prepared") {
@@ -2794,25 +2763,7 @@ export class ConductorRuntime {
         this.#logFinalizeFailure(taskId, entry.activeTurnId ?? null, error);
       }
       await this.#closeConnectionQuietly(entry.connection);
-      const pid = entry.connection?.pid;
-      if (this.#processRegistry && Number.isInteger(pid)) {
-        let aliveNow = false;
-        if (termination && termination.confirmed === false) {
-          try {
-            aliveNow = this.#processProbe.isAlive(pid) === true;
-          } catch {
-            aliveNow = false;
-          }
-        }
-        const keepRecord = options.preserveProcessRecord !== false && aliveNow;
-        if (!keepRecord) {
-          try {
-            await this.#processRegistry.remove(taskId, { pid });
-          } catch (error) {
-            this.#logProcessRegistryFailure(taskId, error);
-          }
-        }
-      }
+      await this.#clearEntryActiveChild(entry.store ?? this.#store, taskId, entry);
       return termination;
     })();
     return entry.dropPromise;

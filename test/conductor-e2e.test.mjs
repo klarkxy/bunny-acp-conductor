@@ -226,7 +226,7 @@ test("end-to-end lifecycle: create, status/events, follow-up, result, transcript
   assert.equal(messages.filter((message) => message.method === "session/new").length, 1);
   assert.equal(messages.filter((message) => message.method === "session/prompt").length, 2);
 
-  const stored = readTreeText(path.join(dataDir, "store"));
+  const stored = readTreeText(path.join(dataDir, "tasks"));
   assert.equal(stored.includes(marker), false);
   assert.equal(capture.lines().join("\n").includes(marker), false);
 });

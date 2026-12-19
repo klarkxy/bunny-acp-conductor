@@ -301,7 +301,7 @@ test("different tasks run in parallel up to profile max_concurrent_turns and rel
   writeConfig(dataDir, [makeFakeProfile(workspace, {
     profileId: "fake-acp",
     scenario: "slow-prompt",
-    delayMs: 600,
+    delayMs: 2000,
     trace,
     uniqueSessions: true,
     allowedCwdRoots: [workspace],

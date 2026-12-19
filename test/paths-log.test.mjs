@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import { ALLOWED_LOG_FIELDS, createLogger, redactText } from "../src/log.mjs";
-import { DEFAULT_DATA_DIR_NAME, assertDataId, getDataPaths, resolveDataDir } from "../src/paths.mjs";
+import { DEFAULT_DATA_DIR_NAME, assertTaskFileId, getDataPaths, resolveDataDir } from "../src/paths.mjs";
 
 test("data directory resolves to the default home directory or BUNNY_ACP_DATA_DIR override", () => {
   const homedir = path.resolve(os.tmpdir(), "fake-home");
@@ -15,24 +15,23 @@ test("data directory resolves to the default home directory or BUNNY_ACP_DATA_DI
   assert.equal(DEFAULT_DATA_DIR_NAME, ".bunny-acp-conductor");
 });
 
-test("data paths follow the ADR naming convention and reject unsafe identifiers", () => {
+test("data paths keep only v2 task history locations and reject unsafe task file identifiers", () => {
   const root = path.resolve(os.tmpdir(), "bac-paths");
   const paths = getDataPaths(root);
   assert.equal(paths.root, root);
   assert.equal(paths.config, path.join(root, "config.json"));
-  assert.equal(paths.state, path.join(root, "store", "state.json"));
-  assert.equal(paths.eventsFile("task-1"), path.join(root, "store", "events", "task-1.jsonl"));
-  assert.equal(paths.turnRequestFile("turn-1"), path.join(root, "store", "turns", "turn-1.request.json"));
-  assert.equal(paths.resultFile("turn-1"), path.join(root, "store", "results", "turn-1.json"));
+  assert.equal(paths.tasksDir, path.join(root, "tasks"));
+  assert.equal(paths.taskFile("Task_1-alpha"), path.join(root, "tasks", "Task_1-alpha.json"));
   assert.equal(paths.logFile, path.join(root, "logs", "conductor.log"));
-  assert.equal(paths.ownerLock, path.join(root, ".owner.lock"));
+  assert.equal(paths.storeDir, undefined);
+  assert.equal(paths.state, undefined);
+  assert.equal(paths.ownerLock, undefined);
 
-  for (const bad of ["", "../evil", "a/b", "a\\b", "..", ".hidden"]) {
-    assert.throws(() => assertDataId(bad, "task_id"), TypeError, `should reject ${JSON.stringify(bad)}`);
-    assert.throws(() => paths.eventsFile(bad), TypeError);
+  for (const bad of ["", "../evil", "a/b", "a\\b", "..", ".hidden", "a.b"]) {
+    assert.throws(() => assertTaskFileId(bad), TypeError, `should reject ${JSON.stringify(bad)}`);
+    assert.throws(() => paths.taskFile(bad), TypeError);
   }
-  assert.equal(assertDataId("Task_1.alpha-2", "task_id"), "Task_1.alpha-2");
-  assert.throws(() => paths.resultFile("bad/id"), TypeError);
+  assert.equal(assertTaskFileId("Task_1-alpha"), "Task_1-alpha");
 });
 
 test("logger writes single-line JSON with allowed fields and redacts sensitive values", () => {

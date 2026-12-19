@@ -676,8 +676,10 @@ export class TaskStore {
     return clone(draft.active_child);
   }
 
-  clearActiveChild(taskId) {
+  clearActiveChild(taskId, { pid = null } = {}) {
     const record = this.requireRecord(taskId);
+    if (record.active_child === null || record.active_child === undefined) return null;
+    if (Number.isInteger(pid) && record.active_child.pid !== pid) return null;
     const draft = structuredClone(record);
     draft.active_child = null;
     draft.updated_at = this.#now();

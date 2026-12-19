@@ -1336,9 +1336,9 @@ export class ConductorStore {
     return registered;
   }
 
-  clearActiveChild(taskId) {
+  clearActiveChild(taskId, options = {}) {
     this.#assertOpen();
-    const cleared = this.#taskStore.clearActiveChild(taskId);
+    const cleared = this.#taskStore.clearActiveChild(taskId, options);
     this.#notifyChange(taskId);
     return cleared;
   }
