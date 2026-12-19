@@ -4,4 +4,4 @@
 
 | ADR | 标题 | 状态 | 日期 |
 | - | - | - | - |
-| [0001](./0001-v1-architecture.md) | 首版架构边界（ACP v1） | Proposed（PR review 后生效） | 2026-12-19 |
+| [0001](./0001-v1-architecture.md) | 首版架构边界（ACP v1） | Accepted | 2026-12-19 |

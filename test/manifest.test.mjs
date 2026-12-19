@@ -26,9 +26,9 @@ test("plugin manifest contains the contract fields and references existing capab
     icon: "icon.png",
     category: "Code",
     exampleQueries: [
-      "List the configured ACP agent profiles",
       "Create an ACP task for this implementation request",
-      "Check the status and result of the ACP task"
+      "Check the status of the ACP task and collect its result",
+      "Continue the ACP task in the same session"
     ],
     apps: [],
     mcpServers: ["bunny-acp-conductor.mcp.json"],

@@ -1,6 +1,6 @@
 # ADR 0001：首版架构边界（ACP v1）
 
-- 状态：Proposed（经 Issue #1 的 PR review 通过并合入 `main` 后生效）
+- 状态：Accepted（已随 Issue #1 合入 `main`，首版实现以本文为依据）
 - 日期：2026-12-19
 - 对应 Issue：[#1 调研结论与架构边界（ADR）](https://github.com/klarkxy/bunny-acp-conductor/issues/1)
 - 适用范围：Issue #2–#11 的实现与验收以本文为单一依据；协议事实以第 2 节列出的已核验来源为准。
@@ -591,7 +591,7 @@ Bunny 需要在自身会话之外，把具体实施任务派给本机已安装�
 - <https://agent.minimax.io/docs/code/agents/skills.md>
 - <https://agent.minimax.io/docs/bunny/overview.md>
 - <https://agent.minimax.io/docs/cli/configuration.md>
-- 本机 MiniMax Code 内置 `plugin-creator` 技能参考：`C:/Users/27837/.minimax/.builtin-skills/plugin-creator/references/local-plugin-v1.md`（2026-12-19 读取）
+- 本机 MiniMax Code 内置 `plugin-creator` 技能参考文件 `references/local-plugin-v1.md`（位于 MiniMax Code 数据目录下的内置技能目录，2026-12-19 读取）
 - 本机命令：`mcode plugin --help`（2026-12-19 执行，子命令 list/add/remove/enable/disable/marketplace）
 
 **关联 Issue**
