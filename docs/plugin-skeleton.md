@@ -19,7 +19,7 @@
 - `initialize`：协商协议版本并返回 `serverInfo` 与 `tools` 能力；支持 `2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`。
 - `notifications/initialized`、`ping`：按 MCP 生命周期处理。
 - `tools/list`：返回九个工具的完整 `inputSchema`。
-- `tools/call`：统一校验入参；校验失败返回 `invalid_params` 或专用错误码，校验通过后调用业务 handler。Issue #2 的默认 handler 返回 `not_implemented` 结构化错误；`acp_create_task` 与 `acp_follow_up` 由 Issue #5 接入业务实现，`acp_get_status`、`acp_list_events` 与 `acp_wait` 由 Issue #7 接入，其余工具沿用默认 handler。
+- `tools/call`：统一校验入参；校验失败返回 `invalid_params` 或专用错误码，校验通过后调用业务 handler。当前版本 `acp_create_task`、`acp_follow_up`、`acp_get_status`、`acp_wait`、`acp_list_events`、`acp_get_result`、`acp_get_transcript` 与 `acp_cancel_task` 均已接入业务实现；`acp_list_agents` 沿用作骨架的默认 handler，返回 `not_implemented`。最终工具面与返回字段见 [tool-reference.md](./tool-reference.md)。
 
 所有工具结果使用统一对象：成功为 `{ "ok": true, ... }`；失败为 `{ "ok": false, "error": { "code", "message", "retryable", "details" } }`。MCP 响应同时提供 `content[0].text`（JSON 文本）与 `structuredContent`，失败时 `isError: true`。
 
@@ -65,10 +65,10 @@
 - `store/events/<task_id>.jsonl`
 - `store/turns/<turn_id>.request.json`
 - `store/results/<turn_id>.json`
-- `logs/conductor.log`
+- `logs/conductor.log`（预留路径）
 - `.owner.lock`
 
-`src/log.mjs` 提供结构化 JSON 行日志，字段限定为时间、级别、事件名与允许的诊断字段；敏感模式与显式登记的值替换为 `[REDACTED]`，日志写入 `stderr` 或后续接入的日志文件。具体持久化与文件轮转留给后续 Issue。
+`src/log.mjs` 提供结构化 JSON 行日志，字段限定为时间、级别、事件名与允许的诊断字段；敏感模式与显式登记的值替换为 `[REDACTED]`。当前版本日志写入 `stderr` 并由宿主捕获，`logs/` 为预留目录，`settings.stderr_tail_bytes` 与 `settings.log_max_bytes` 参与配置校验并作为保留字段；日志持久化与文件轮转尚未实现，详见 [security-and-operations.md](./security-and-operations.md)。
 
 ## 本地校验与测试
 
@@ -83,4 +83,4 @@ node --test --test-concurrency=1
 mcode plugin list --marketplace local --json
 ```
 
-官方 `mcode plugin` CLI 当前提供 `list / add / remove / enable / disable / marketplace`；没有独立的离线校验子命令。安装或启用会改动本机 MiniMax Code 状态，因此 Issue #2 使用只读包结构自检、MCP stdio 实启动测试与 `mcode plugin list` 只读输出完成校验。
+官方 `mcode plugin` CLI 当前提供 `list / add / remove / enable / disable / marketplace`；没有独立的离线校验子命令。安装或启用会改动本机 MiniMax Code 状态，因此本仓库使用只读包结构自检（`node scripts/validate-package.mjs`）、MCP stdio 实启动测试与 `mcode plugin list` 只读输出完成校验。发布前的完整核对命令与实测输出见 [release-checklist.md](./release-checklist.md)。
