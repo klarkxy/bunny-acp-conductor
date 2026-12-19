@@ -438,7 +438,8 @@ test("acp_get_result returns an immutable completed result and acp_get_transcrip
   assert.equal(typeof first.started_at, "string");
   assert.equal(typeof first.finished_at, "string");
   assert.equal(typeof first.finalized_at, "string");
-  assert.equal(fs.existsSync(runtime.store.paths.resultFile(created.turn_id)), true);
+  const persistedCompleted = JSON.parse(fs.readFileSync(runtime.store.paths.taskFile(created.task_id), "utf8"));
+  assert.equal(persistedCompleted.turns.find((turn) => turn.turn_id === created.turn_id).state, "completed");
 
   const second = await runtime.handlers.acp_get_result({ task_id: created.task_id });
   assert.deepEqual(second, first);
@@ -744,8 +745,8 @@ test("restart keeps completed results identical and backfills interrupted result
   await waitTurnPhase(firstRuntime.store, created.turn_id, "completed");
   const beforeRestart = await firstRuntime.handlers.acp_get_result({ task_id: created.task_id });
   assert.equal(beforeRestart.ok, true, JSON.stringify(beforeRestart));
-  const resultFile = firstRuntime.store.paths.resultFile(created.turn_id);
-  const onDisk = fs.readFileSync(resultFile, "utf8");
+  const taskFile = firstRuntime.store.paths.taskFile(created.task_id);
+  const onDisk = fs.readFileSync(taskFile, "utf8");
   await firstRuntime.close();
 
   const secondRuntime = makeRuntime(completedCase.dataDir);
@@ -755,7 +756,7 @@ test("restart keeps completed results identical and backfills interrupted result
   });
   const afterRestart = await secondRuntime.handlers.acp_get_result({ task_id: created.task_id });
   assert.deepEqual(afterRestart, beforeRestart);
-  assert.equal(fs.readFileSync(resultFile, "utf8"), onDisk);
+  assert.equal(fs.readFileSync(taskFile, "utf8"), onDisk);
   const traceAfter = readTrace(completedTrace);
   assert.equal(traceAfter.filter((message) => message.method === "session/prompt").length, 1);
 
@@ -810,13 +811,11 @@ test("restart keeps completed results identical and backfills interrupted result
   assert.equal(recovered.diagnostics.retry_safe, false);
   assert.equal(recovered.diagnostics.uncertain, true);
   assert.equal(typeof recovered.finalized_at, "string");
-  assert.equal(fs.existsSync(recoveredRuntime.store.paths.resultFile(crashCreated.turn_id)), true);
+  const recoveredDocument = JSON.parse(fs.readFileSync(recoveredRuntime.store.paths.taskFile(crashCreated.task_id), "utf8"));
+  assert.equal(recoveredDocument.turns.find((turn) => turn.turn_id === crashCreated.turn_id).state, "interrupted");
   const repeated = await recoveredRuntime.handlers.acp_get_result({ task_id: crashCreated.task_id });
   assert.deepEqual(repeated, recovered);
-  const retry = await recoveredRuntime.handlers.acp_create_task(args);
-  assert.equal(retry.ok, true);
-  assert.equal(retry.reused, true);
-  assert.equal(retry.status, "interrupted");
+  // v2 create idempotency is in-memory only; recovery itself never replays the prompt.
   const messages = readTrace(crashTrace);
   assert.equal(messages.filter((message) => message.method === "session/new").length, 1);
   assert.equal(messages.filter((message) => message.method === "session/prompt").length, 1);
@@ -1093,7 +1092,8 @@ test("pre-dispatch unconfirmed cancellation finalizes an unknown result with can
   assert.equal(result.diagnostics.cancel_diagnostics.outcome, "unknown");
   assert.equal(result.diagnostics.cancel_diagnostics.reason, "cancel_termination_unconfirmed");
   assert.equal(result.diagnostics.cancel_diagnostics.termination.confirmed, false);
-  assert.equal(fs.existsSync(store.paths.resultFile(snapshot.current_turn_id)), true);
+  const persistedUnknown = JSON.parse(fs.readFileSync(store.paths.taskFile(snapshot.task_id), "utf8"));
+  assert.equal(persistedUnknown.turns.find((turn) => turn.turn_id === snapshot.current_turn_id).state, "unknown");
   assert.equal(readTrace(path.join(root, "trace.jsonl")).filter((message) => message.method === "session/prompt").length, 0);
 });
 

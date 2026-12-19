@@ -341,7 +341,7 @@ test("acp_wait handles immediate backlog, new events, status changes and safe ti
   assert.deepEqual(backlogEvents.events.map((event) => event.payload.content.text), ["working", "done"]);
 });
 
-test("replayed session/load updates are persisted with replay=true and unknown replay sessions are dropped", async (t) => {
+test("replayed session/load updates are buffered with replay=true and unknown replay sessions are dropped", async (t) => {
   const { root, workspace, dataDir } = setupRoot();
   writeConfig(dataDir, [makeFakeProfile(workspace, {
     profileId: "fake-acp",
@@ -380,9 +380,10 @@ test("replayed session/load updates are persisted with replay=true and unknown r
   assert.equal(replayed.late, false);
   assert.equal(events.some((event) => event.payload?.content?.text === "ghost"), false);
   assert.equal(events.some((event) => event.payload?.content?.text === "post-load"), true);
+  // The event buffer lives in memory only, so the previous process's first-turn
+  // events are released after restart.
   const firstTurnEvents = events.filter((event) => event.turn_id === created.turn_id);
-  assert.ok(firstTurnEvents.length >= 2);
-  assert.equal(firstTurnEvents.every((event) => event.replay === false), true);
+  assert.equal(firstTurnEvents.length, 0);
 });
 
 test("session updates after prompt completion are stored as task-level late events without changing the terminal turn", async (t) => {
@@ -486,7 +487,7 @@ test("a late update written immediately after the prompt response is classified 
   assert.equal(status.last_event_seq, 1);
 });
 
-test("persisted events are readable after runtime restart and config retention/truncation limits are applied", async (t) => {
+test("events stay in memory across runtime restart and config retention/truncation limits are applied", async (t) => {
   const { root, workspace, dataDir } = setupRoot();
   writeConfig(dataDir, [makeFakeProfile(workspace, {
     profileId: "fake-acp",
@@ -508,11 +509,12 @@ test("persisted events are readable after runtime restart and config retention/t
   const afterStatus = await restarted.handlers.acp_get_status({ task_id: created.task_id });
   assert.equal(afterStatus.ok, true);
   assert.equal(afterStatus.status, "completed");
-  assert.equal(afterStatus.last_event_seq, beforeStatus.last_event_seq);
-  assert.equal(afterStatus.earliest_cursor, beforeStatus.earliest_cursor);
-  assert.equal(afterStatus.last_event_at, beforeStatus.last_event_at);
+  assert.equal(beforeEvents.length > 0, true);
+  assert.equal(afterStatus.last_event_seq, 0);
+  assert.equal(afterStatus.earliest_cursor, 1);
+  assert.equal(afterStatus.last_event_at, null);
   const afterEvents = (await restarted.handlers.acp_list_events({ task_id: created.task_id, after_cursor: 0, limit: 500 })).events;
-  assert.deepEqual(afterEvents, beforeEvents);
+  assert.deepEqual(afterEvents, []);
   await restarted.close();
 
   writeConfig(dataDir, [makeFakeProfile(workspace, {
@@ -541,11 +543,8 @@ test("persisted events are readable after runtime restart and config retention/t
   assert.equal(largePage.events.length, 1);
   assert.equal(largePage.events[0].truncated, true);
   assert.deepEqual(largePage.events[0].payload, { truncated: true });
-  const largeLines = fs.readFileSync(path.join(dataDir, "store", "events", largeTask.task_id + ".jsonl"), "utf8")
-    .split(/\r?\n/)
-    .filter((line) => line !== "");
-  assert.equal(largeLines.length, 1);
-  assert.ok(Buffer.byteLength(largeLines[0] + "\n", "utf8") <= 512);
+  assert.equal(largePage.events.length, 1);
+  assert.ok(Buffer.byteLength(JSON.stringify(largePage.events[0]) + "\n", "utf8") <= 512);
   assert.equal(largePage.earliest_cursor, 1);
 
   writeConfig(dataDir, [makeFakeProfile(workspace, {

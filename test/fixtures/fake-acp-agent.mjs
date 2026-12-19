@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
 const args = process.argv.slice(2);
+// Node's test runner discovers every .mjs file under test/ on newer releases.
+if (args.length === 0 && process.env.NODE_TEST_CONTEXT) process.exit(0);
 function argValue(name) {
   const index = args.indexOf(name);
   return index >= 0 ? args[index + 1] : undefined;
