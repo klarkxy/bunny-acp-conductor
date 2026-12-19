@@ -1,4 +1,14 @@
-import { ERROR_CODES, createError, isPlainObject } from "../errors.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { ERROR_CODES, createError, invalidParams, isPlainObject } from "../errors.mjs";
+import { TaskStore, TERMINAL_LIFECYCLE_STATES, ACTIVE_LIFECYCLE_STATES, toTaskSummary, phaseFromState } from "../task-store.mjs";
+import { discoverAgents } from "../discovery.mjs";
+import { resolveCommandLaunch } from "../exec-resolve.mjs";
+import { buildSpawnEnvironment, loadOptionalProfilesConfig } from "../profiles.mjs";
+import { createAgentDriver } from "../drivers/index.mjs";
+import { resolveDataDir } from "../paths.mjs";
 import { createLogger, redactText } from "../log.mjs";
 import { openStore } from "../store.mjs";
 import { StoreError } from "../store/errors.mjs";
@@ -11,7 +21,7 @@ import {
 } from "../store/domain.mjs";
 import { DEFAULT_SETTINGS, formatConfigErrors, loadConfigFile, prepareLaunchPlan, validateConfig } from "../profiles.mjs";
 import { validateToolInput } from "../tools.mjs";
-import { PermissionController } from "../permissions.mjs";
+import { PermissionController, PermissionCoordinator } from "../permissions.mjs";
 import { createDefaultProcessProbe, getProcessStartTimeAsync } from "../store/process-info.mjs";
 import { FORCE_TERMINATE_CONFIRM_MS } from "../acp/process-tree.mjs";
 import {
@@ -26,10 +36,13 @@ import {
   buildTurnRequestRecord,
   computePromptDigest,
   normalizePrompt,
+  normalizePromptBlocks,
+  flattenPromptBlocksToText,
   validatePromptForCapabilities
 } from "./prompt.mjs";
 import { normalizeSessionUpdate, redactStructuredValue } from "./events.mjs";
-import { assembleTurnResult, buildTranscriptItem, buildTranscriptPrompt } from "./results.mjs";
+import { assembleTurnResult, buildTranscriptItem, buildTranscriptPrompt, extractEventText, summarizeToolCalls } from "./results.mjs";
+import { TOOL_BY_NAME } from "../tool-schemas.mjs";
 
 const STORE_FIELDS = ["dataDir", "env", "homedir", "now", "recoverOnOpen", "retention", "processProbe"];
 const CANCEL_DIAGNOSTIC_STDERR_MAX_CHARS = 2048;
@@ -1441,7 +1454,16 @@ export class ConductorRuntime {
     if (this.#closeRequested) {
       return { ok: false, error: mapToolError(this.#runtimeClosingError()) };
     }
-    const validation = validateToolInput(toolName, rawArgs);
+    const legacyCompat = !TOOL_BY_NAME.has(toolName);
+    let validation;
+    if (legacyCompat) {
+      if (!isPlainObject(rawArgs)) {
+        return { ok: false, error: invalidParams(`Arguments for ${toolName} must be a JSON object.`, [{ path: "$", message: "must be an object" }]) };
+      }
+      validation = { ok: true, value: rawArgs };
+    } else {
+      validation = validateToolInput(toolName, rawArgs);
+    }
     if (!validation.ok) return { ok: false, error: validation.error };
     const work = Promise.resolve().then(() => fn(validation.value));
     this.#inFlight.add(work);
@@ -2857,6 +2879,1809 @@ function toAcpError(value) {
   return asAcpError(value);
 }
 
+function v2Error(code, message, { retryable = false, details = {} } = {}) {
+  return createError(code, message, {
+    retryable: typeof retryable === "boolean" ? retryable : false,
+    details: isPlainObject(details) ? details : {}
+  });
+}
+
+function v2PlainError(value) {
+  if (isPlainObject(value) && typeof value.code === "string" && typeof value.message === "string") {
+    return {
+      code: value.code,
+      message: value.message,
+      retryable: value.retryable === true,
+      details: isPlainObject(value.details) ? value.details : {}
+    };
+  }
+  if (value instanceof Error && typeof value.code === "string" && typeof value.message === "string") {
+    return {
+      code: value.code,
+      message: value.message,
+      retryable: value.retryable === true,
+      details: isPlainObject(value.details) ? value.details : {}
+    };
+  }
+  if (value instanceof Error) {
+    return { code: ERROR_CODES.INTERNAL_ERROR, message: value.message, retryable: false, details: {} };
+  }
+  return {
+    code: ERROR_CODES.INTERNAL_ERROR,
+    message: "Tool failed inside the conductor runtime.",
+    retryable: false,
+    details: {}
+  };
+}
+
+function v2NewId(prefix) {
+  return prefix + "_" + randomUUID();
+}
+
+function v2DeriveAgentId(command) {
+  const base = path.basename(String(command).replace(/\\/g, "/"));
+  const dot = base.lastIndexOf(".");
+  const stem = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
+  let cleaned = stem.replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z]+/, "").replace(/[-._]+$/g, "");
+  if (cleaned === "") cleaned = "agent";
+  if (cleaned.length > 64) cleaned = cleaned.slice(0, 64).replace(/[-._]+$/g, "");
+  if (!/^[a-z][a-z0-9._-]{0,63}$/.test(cleaned)) {
+    cleaned = ("agent-" + cleaned).replace(/[^a-z0-9._-]+/g, "-").slice(0, 64).replace(/[-._]+$/g, "");
+    if (!/^[a-z][a-z0-9._-]{0,63}$/.test(cleaned)) cleaned = "agent";
+  }
+  return cleaned;
+}
+
+function v2NormalizeOptional(value) {
+  if (value === undefined || value === null || value === "") return null;
+  return typeof value === "string" ? value : null;
+}
+
+function v2ValidateCwd(rawCwd) {
+  const input = rawCwd === undefined || rawCwd === null ? process.cwd() : rawCwd;
+  if (typeof input !== "string" || input.trim() === "" || input.includes("\0")) {
+    throw v2Error("invalid_cwd", "cwd must be a non-empty path string.", {
+      retryable: false,
+      details: { reason: "invalid_cwd", cwd: typeof input === "string" ? input.slice(0, 512) : null }
+    });
+  }
+  let resolved;
+  try {
+    resolved = fs.realpathSync.native(path.resolve(input));
+  } catch (error) {
+    throw v2Error("invalid_cwd", "cwd does not exist or cannot be resolved.", {
+      retryable: false,
+      details: { reason: error && error.code === "ENOENT" ? "cwd_not_found" : "cwd_unresolvable", cwd: input.slice(0, 512) }
+    });
+  }
+  let stat;
+  try {
+    stat = fs.statSync(resolved);
+  } catch {
+    throw v2Error("invalid_cwd", "cwd cannot be accessed.", {
+      retryable: false,
+      details: { reason: "cwd_unreadable", cwd: resolved.slice(0, 512) }
+    });
+  }
+  if (!stat.isDirectory()) {
+    throw v2Error("invalid_cwd", "cwd is not a directory.", {
+      retryable: false,
+      details: { reason: "cwd_not_directory", cwd: resolved.slice(0, 512) }
+    });
+  }
+  try {
+    fs.accessSync(resolved, fs.constants.R_OK);
+  } catch {
+    throw v2Error("invalid_cwd", "cwd is not readable.", {
+      retryable: false,
+      details: { reason: "cwd_unreadable", cwd: resolved.slice(0, 512) }
+    });
+  }
+  return resolved;
+}
+
+function v2SamePath(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const left = path.resolve(a);
+  const right = path.resolve(b);
+  if (process.platform === "win32" || process.platform === "darwin") {
+    return left.toLowerCase() === right.toLowerCase();
+  }
+  return left === right;
+}
+
+function v2PublicAgentSnapshot(agent) {
+  if (!isPlainObject(agent)) return null;
+  const authStatus = ["ready", "auth_required", "unknown"].includes(agent.auth_status) ? agent.auth_status : "unknown";
+  const source = ["builtin", "config", "custom"].includes(agent.source) ? agent.source : "builtin";
+  return {
+    id: typeof agent.id === "string" ? agent.id : "",
+    name: typeof agent.name === "string" ? agent.name : "",
+    driver: typeof agent.driver === "string" ? agent.driver : "acp",
+    command: typeof agent.command === "string" ? agent.command : "",
+    args: Array.isArray(agent.args) ? agent.args.map(String) : [],
+    resolved_path: typeof agent.resolved_path === "string" ? agent.resolved_path : null,
+    installed: agent.installed === true,
+    available: agent.available === true,
+    reason: agent.reason === null || agent.reason === undefined ? null : String(agent.reason),
+    version: typeof agent.version === "string" ? agent.version : null,
+    capabilities: isPlainObject(agent.capabilities) ? agent.capabilities : null,
+    auth_status: authStatus,
+    auth_methods: Array.isArray(agent.auth_methods) ? agent.auth_methods.map(String) : [],
+    source,
+    error_message: typeof agent.error_message === "string" ? agent.error_message : null
+  };
+}
+
+function v2TerminalPhase(state) {
+  return TERMINAL_LIFECYCLE_STATES.has(state);
+}
+
+function v2ValidatePermissionMode(mode) {
+  const effective = mode === undefined ? "workspace-write" : mode;
+  if (typeof effective !== "string" || !["readonly", "workspace-write", "full-auto", "on-request"].includes(effective)) {
+    throw v2Error(ERROR_CODES.INVALID_PARAMS, "Invalid arguments for acp_dispatch.", {
+      retryable: false,
+      details: { errors: [{ path: "$.permission_mode", message: "must be one of readonly, workspace-write, full-auto, on-request" }] }
+    });
+  }
+  return effective;
+}
+
+function v2TaskForcedCancel(record) {
+  if (record.reopened_for_force_resume === true) return false;
+  const turns = Array.isArray(record.turns) ? record.turns : [];
+  const latest = turns.length > 0 ? turns[turns.length - 1] : null;
+  if (record.forced_cancel === true) return true;
+  if (latest && latest.forced_cancel === true) return true;
+  if (latest && isPlainObject(latest.diagnostics) && latest.diagnostics.forced_cancel === true) return true;
+  return false;
+}
+
+class ConductorCoreV2 {
+  #options;
+  #logger;
+  #store = null;
+  #opening = null;
+  #closing = null;
+  #closeRequested = false;
+  #background = new Set();
+  #activeRuns = new Map();
+  #coordinator = new PermissionCoordinator();
+  #resolvedDataDir = null;
+
+  constructor(options = {}) {
+    this.#options = isPlainObject(options) ? options : {};
+    this.#logger = this.#options.logger ?? createLogger();
+  }
+
+  get coordinator() {
+    return this.#coordinator;
+  }
+
+  #env() {
+    return isPlainObject(this.#options.env) ? this.#options.env : process.env;
+  }
+
+  #platform() {
+    return typeof this.#options.platform === "string" && this.#options.platform.length > 0
+      ? this.#options.platform
+      : process.platform;
+  }
+
+  #nowIso() {
+    if (typeof this.#options.now === "function") {
+      const value = this.#options.now();
+      if (typeof value === "string" && Number.isFinite(Date.parse(value))) return value;
+      if (value instanceof Date && Number.isFinite(value.getTime())) return value.toISOString();
+    }
+    return new Date().toISOString();
+  }
+
+  #dataDir() {
+    if (this.#resolvedDataDir !== null) return this.#resolvedDataDir;
+    const option = this.#options.dataDir;
+    this.#resolvedDataDir = typeof option === "string" && option.trim() !== ""
+      ? path.resolve(option)
+      : resolveDataDir({ env: this.#env(), homedir: this.#options.homedir });
+    return this.#resolvedDataDir;
+  }
+
+  #configPath() {
+    const option = this.#options.configPath;
+    if (typeof option === "string" && option.trim() !== "") return path.resolve(option);
+    return path.join(this.#dataDir(), "config.json");
+  }
+
+  #assertOpen() {
+    if (this.#closeRequested) {
+      throw v2Error(ERROR_CODES.INTERNAL_ERROR, "Conductor runtime is closing and does not accept new work.", {
+        retryable: false,
+        details: { reason: "runtime_closing" }
+      });
+    }
+  }
+
+  #mapError(error) {
+    if (error instanceof StoreError) {
+      const code = error.code === "store_validation_failed" ? ERROR_CODES.INVALID_PARAMS : (typeof error.code === "string" && error.code.length > 0 ? error.code : ERROR_CODES.INTERNAL_ERROR);
+      return createError(code, typeof error.message === "string" && error.message.length > 0 ? error.message : "Store operation failed.", {
+        retryable: typeof error.retryable === "boolean" ? error.retryable : false,
+        details: isPlainObject(error.details) ? error.details : {}
+      });
+    }
+    const plain = v2PlainError(error);
+    return createError(plain.code, plain.message, {
+      retryable: plain.retryable,
+      details: plain.details
+    });
+  }
+
+  async #ensureStore() {
+    this.#assertOpen();
+    if (this.#store) return this.#store;
+    if (!this.#opening) {
+      this.#opening = (async () => {
+        const storeOptions = {
+          dataDir: this.#dataDir(),
+          env: this.#env(),
+          homedir: this.#options.homedir,
+          logger: this.#logger,
+          recoverOnOpen: this.#options.recoverOnOpen !== false
+        };
+        if (typeof this.#options.now === "function") storeOptions.now = () => this.#nowIso();
+        if (this.#options.processProbe) storeOptions.processProbe = this.#options.processProbe;
+        if (this.#options.stderr) storeOptions.stderr = this.#options.stderr;
+        const store = new TaskStore(storeOptions);
+        await store.open();
+        if (this.#closeRequested) {
+          try {
+            await store.close();
+          } catch {
+            // Closing is best effort when the runtime closed during open.
+          }
+          throw v2Error(ERROR_CODES.INTERNAL_ERROR, "Conductor runtime is closing and does not accept new work.", {
+            retryable: false,
+            details: { reason: "runtime_closing" }
+          });
+        }
+        this.#store = store;
+        return store;
+      })().catch((error) => {
+        this.#opening = null;
+        throw error;
+      });
+    }
+    return this.#opening;
+  }
+
+  async open() {
+    return this.#ensureStore();
+  }
+
+  async close() {
+    if (this.#closing) return this.#closing;
+    this.#closeRequested = true;
+    for (const run of this.#activeRuns.values()) {
+      run.closing = true;
+      try {
+        this.#coordinator.cancelTaskRequests(run.taskId);
+      } catch {
+        // Permission cleanup is best effort during shutdown.
+      }
+      try {
+        run.permissions?.dispose();
+      } catch {
+        // Permission cleanup is best effort during shutdown.
+      }
+      this.#wakeRun(run);
+    }
+    this.#closing = (async () => {
+      const runs = [...this.#activeRuns.values()];
+      await Promise.allSettled(runs.map(async (run) => {
+        try {
+          if (run.driver) await run.driver.close();
+        } catch {
+          // Driver teardown is best effort during shutdown.
+        }
+      }));
+      await Promise.allSettled([...this.#background]);
+      await Promise.allSettled(runs.map((run) => {
+        if (run.finalized) return Promise.resolve();
+        return new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            this.#wakeRun(run);
+            resolve();
+          };
+          run.settlePromise.then(finish, finish);
+          const timer = setTimeout(finish, 1500);
+          if (typeof timer.unref === "function") timer.unref();
+        });
+      }));
+      await Promise.allSettled(runs.map((run) => {
+        try {
+          this.#coordinator.cancelTaskRequests(run.taskId);
+        } catch {
+          // Permission cleanup is best effort.
+        }
+        return Promise.resolve();
+      }));
+      const store = this.#store;
+      this.#store = null;
+      this.#opening = null;
+      if (store) {
+        try {
+          await store.close();
+        } catch {
+          // Store close is best effort during shutdown.
+        }
+      }
+    })().finally(() => {
+      this.#closing = null;
+    });
+    return this.#closing;
+  }
+
+  #trackBackground(promise) {
+    const tracked = Promise.resolve(promise)
+      .catch((error) => {
+        if (typeof this.#logger?.warn === "function") {
+          this.#logger.warn("v2_background_task_failed", { error_code: v2PlainError(error).code, count: 1 });
+        }
+      })
+      .finally(() => {
+        this.#background.delete(tracked);
+      });
+    this.#background.add(tracked);
+    return tracked;
+  }
+
+  #persist(record) {
+    record.updated_at = this.#nowIso();
+    record.status = record.lifecycle_state;
+    const latest = Array.isArray(record.turns) && record.turns.length > 0 ? record.turns[record.turns.length - 1] : null;
+    record.latest_turn_id = latest ? latest.turn_id : record.latest_turn_id ?? null;
+    record.current_turn_id = record.active_turn_id ?? record.latest_turn_id;
+    record.agent_profile_id = record.profile_id ?? record.agent_id ?? record.agent_profile_id ?? null;
+    this.#store.persistRecord(record);
+    this.#store.putRecord(record);
+  }
+
+  #wakeRun(run) {
+    if (!run || !run.waiters || run.waiters.size === 0) return;
+    for (const wake of [...run.waiters]) {
+      try {
+        wake();
+      } catch {
+        // Waiter notification must not break runtime progress.
+      }
+    }
+  }
+
+  #awaitRunSignal(run, timeoutMs) {
+    if (!(timeoutMs > 0)) return Promise.resolve("timeout");
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = (reason) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        run.waiters.delete(wake);
+        resolve(reason);
+      };
+      const wake = () => finish("changed");
+      run.waiters.add(wake);
+      timer = setTimeout(() => finish("timeout"), timeoutMs);
+      if (this.#closeRequested) finish("closed");
+    });
+  }
+
+  #latestTurn(record) {
+    if (!record || !Array.isArray(record.turns) || record.turns.length === 0) return null;
+    if (typeof record.latest_turn_id === "string") {
+      const matched = record.turns.find((turn) => turn && turn.turn_id === record.latest_turn_id);
+      if (matched) return matched;
+    }
+    return record.turns[record.turns.length - 1];
+  }
+
+  #pendingSignature(taskId) {
+    return this.#coordinator.listPending(taskId).map((item) => String(item.request_id)).join("|");
+  }
+
+  #lastTurnSummary(record) {
+    const turn = this.#latestTurn(record);
+    if (!turn) return null;
+    return {
+      turn_id: turn.turn_id,
+      turn_index: Number.isInteger(turn.turn_index) ? turn.turn_index : null,
+      state: turn.state ?? turn.phase ?? null,
+      stop_reason: turn.stop_reason ?? null,
+      error: turn.error ?? null,
+      diagnostics: turn.diagnostics ?? null,
+      forced_cancel: turn.forced_cancel === true,
+      started_at: turn.started_at ?? null,
+      completed_at: turn.completed_at ?? turn.finished_at ?? null
+    };
+  }
+
+  #parseResultCursor(value) {
+    const text = value === undefined || value === null ? "0" : String(value);
+    if (!/^[0-9]+$/.test(text)) {
+      throw v2Error(ERROR_CODES.INVALID_PARAMS, "result_cursor must be a decimal string.", {
+        retryable: false,
+        details: { reason: "invalid_cursor", cursor: text.slice(0, 64) }
+      });
+    }
+    const parsed = Number(text);
+    if (!Number.isSafeInteger(parsed)) {
+      throw v2Error(ERROR_CODES.INVALID_PARAMS, "result_cursor is outside the supported integer range.", {
+        retryable: false,
+        details: { reason: "invalid_cursor", cursor: text.slice(0, 64) }
+      });
+    }
+    return parsed;
+  }
+
+  #terminalInline(record, turn, maxChars) {
+    const output = typeof turn?.output_text === "string" ? turn.output_text : "";
+    const chars = Array.from(output);
+    const limit = Number.isInteger(maxChars) && maxChars > 0 ? maxChars : 32000;
+    const truncated = chars.length > limit;
+    return {
+      stop_reason: turn?.stop_reason ?? null,
+      output_text: truncated ? chars.slice(0, limit).join("") : output,
+      truncated,
+      next_result_cursor: truncated ? String(limit) : null,
+      tool_calls_summary: Array.isArray(turn?.tool_calls_summary) ? turn.tool_calls_summary : [],
+      usage: turn?.usage ?? null,
+      diagnostics: turn?.diagnostics ?? null,
+      error: turn?.error ?? null
+    };
+  }
+
+  #buildDispatchSnapshot(record, { maxChars = 32000 } = {}) {
+    const state = record.lifecycle_state;
+    const turn = this.#latestTurn(record);
+    const pending = this.#coordinator.listPending(record.task_id);
+    const base = {
+      ok: true,
+      task_id: record.task_id,
+      turn_id: turn?.turn_id ?? record.active_turn_id ?? record.latest_turn_id ?? null,
+      external_session_id: record.external_session_id ?? null,
+      state,
+      pending_permissions: pending,
+      next_cursor: record.last_event_seq ?? 0
+    };
+    if (v2TerminalPhase(state)) {
+      return { ...base, ...this.#terminalInline(record, turn, maxChars) };
+    }
+    const run = this.#activeRuns.get(record.task_id);
+    return {
+      ...base,
+      partial_output_text: run ? run.outputChunks.join("") : ""
+    };
+  }
+
+  #makeRecord({ taskId, turnId, resolved, driverName, cwd, permissionMode, model, mode, metadata, resumeSessionId, prompt, now }) {
+    const turn = {
+      turn_id: turnId,
+      task_id: taskId,
+      turn_index: 1,
+      seq: 1,
+      prompt,
+      state: "starting",
+      phase: "prepared",
+      outcome: "starting",
+      stop_reason: null,
+      prompt_delivered: false,
+      error: null,
+      completed_at: null,
+      finished_at: null,
+      forced_cancel: false,
+      reason: null,
+      external_session_id: resumeSessionId,
+      idempotency_key: null,
+      jsonrpc_request_id: null,
+      prompt_sha256: null,
+      prompt_bytes: null,
+      prompt_summary: null,
+      started_at: now,
+      dispatching_at: null,
+      dispatched_at: null,
+      output_text: "",
+      tool_calls_summary: [],
+      usage: null,
+      diagnostics: null
+    };
+    return {
+      schema_version: 2,
+      task_id: taskId,
+      agent_id: resolved.agent_id,
+      profile_id: resolved.profile_id,
+      driver: driverName,
+      launch: { command: resolved.launchDef.command, args: [...resolved.launchDef.args] },
+      cwd,
+      external_session_id: resumeSessionId,
+      lifecycle_state: "starting",
+      permission_mode: permissionMode,
+      model,
+      mode,
+      forced_cancel: false,
+      metadata: {
+        bunny_item_id: metadata.bunny_item_id ?? null,
+        bunny_task_id: metadata.bunny_task_id ?? null
+      },
+      active_child: null,
+      active_turn_id: turnId,
+      latest_turn_id: turnId,
+      last_error: null,
+      created_at: now,
+      updated_at: now,
+      turns: [turn],
+      status: "starting",
+      current_turn_id: turnId,
+      agent_profile_id: resolved.profile_id,
+      prompt_delivered: false,
+      last_event_seq: 0,
+      earliest_available_seq: 1,
+      last_event_at: null,
+      cancel_requested_at: null,
+      superseded_by_task_id: null,
+      idempotency_key: null,
+      request_fingerprint: null,
+      reopened_for_force_resume: false
+    };
+  }
+
+  #validatePromptForDriver(prompt, driverName) {
+    if (driverName === "codex") {
+      let blocks;
+      try {
+        blocks = normalizePromptBlocks(prompt, { image: false, embeddedContext: false });
+        flattenPromptBlocksToText(blocks);
+      } catch (error) {
+        throw error;
+      }
+      return;
+    }
+    try {
+      normalizePromptBlocks(prompt, { image: true, embeddedContext: true });
+    } catch (error) {
+      throw error;
+    }
+  }
+
+  async #resolveNewAgent(args, cwd) {
+    if (args.command !== undefined) {
+      const driverName = args.driver ?? "acp";
+      if (!["acp", "codex"].includes(driverName)) {
+        throw v2Error("unsupported_driver", 'Unsupported agent driver "' + String(driverName) + '"; expected "acp" or "codex".', {
+          retryable: false,
+          details: { driver: driverName, supported: ["acp", "codex"] }
+        });
+      }
+      const argList = Array.isArray(args.args) ? [...args.args] : [];
+      const launch = resolveCommandLaunch({
+        command: args.command,
+        args: argList,
+        env: this.#env(),
+        cwd,
+        platform: this.#platform()
+      });
+      const childEnv = buildSpawnEnvironment({ env: {} }, this.#env(), this.#platform());
+      launch.env = childEnv;
+      const agentId = typeof args.agent_id === "string" && args.agent_id.length > 0
+        ? args.agent_id
+        : v2DeriveAgentId(args.command);
+      return {
+        agent_id: agentId,
+        profile_id: agentId,
+        driver: driverName,
+        launchDef: { command: args.command, args: argList },
+        launchPlan: launch
+      };
+    }
+    const agentId = typeof args.agent_id === "string" && args.agent_id.length > 0 ? args.agent_id : null;
+    const dataDir = this.#dataDir();
+    const configPath = this.#configPath();
+    let loadedConfig;
+    try {
+      loadedConfig = loadOptionalProfilesConfig({ configPath, env: this.#env(), homedir: this.#options.homedir });
+    } catch (error) {
+      throw error;
+    }
+    if (agentId !== null && loadedConfig.profiles && Object.prototype.hasOwnProperty.call(loadedConfig.profiles, agentId)) {
+      const profile = loadedConfig.profiles[agentId];
+      const driverName = args.driver ?? profile.driver ?? "acp";
+      if (!["acp", "codex"].includes(driverName)) {
+        throw v2Error("unsupported_driver", 'Unsupported agent driver "' + String(driverName) + '"; expected "acp" or "codex".', {
+          retryable: false,
+          details: { driver: driverName, supported: ["acp", "codex"] }
+        });
+      }
+      const childEnv = buildSpawnEnvironment(profile, this.#env(), this.#platform());
+      const profileArgs = Array.isArray(profile.args) ? [...profile.args] : [];
+      const launch = resolveCommandLaunch({
+        command: profile.command,
+        args: profileArgs,
+        env: childEnv,
+        cwd,
+        platform: this.#platform()
+      });
+      launch.env = childEnv;
+      return {
+        agent_id: agentId,
+        profile_id: profile.profile_id ?? agentId,
+        driver: driverName,
+        launchDef: { command: profile.command, args: profileArgs },
+        launchPlan: launch
+      };
+    }
+    const discoveryOptions = {
+      dataDir,
+      configPath,
+      refresh: false,
+      customAgent: null,
+      env: this.#env(),
+      platform: this.#platform()
+    };
+    if (Number.isFinite(this.#options.probeTimeoutMs)) discoveryOptions.probeTimeoutMs = this.#options.probeTimeoutMs;
+    if (Number.isFinite(this.#options.cacheTtlMs)) discoveryOptions.cacheTtlMs = this.#options.cacheTtlMs;
+    const discovered = await discoverAgents(discoveryOptions);
+    const availableIds = Array.isArray(discovered.available_ids) ? [...discovered.available_ids] : [];
+    if (agentId === null) {
+      throw v2Error("agent_not_available", "No agent_id or command was provided for a new task.", {
+        retryable: false,
+        details: { agent_id: null, available_ids: availableIds }
+      });
+    }
+    const agent = Array.isArray(discovered.agents) ? discovered.agents.find((entry) => entry && entry.id === agentId) ?? null : null;
+    if (!agent || agent.available !== true) {
+      throw v2Error("agent_not_available", "Agent " + agentId + " is not available on this machine.", {
+        retryable: false,
+        details: {
+          agent_id: agentId,
+          available_ids: availableIds,
+          reason: agent ? (agent.reason ?? "probe_failed") : "not_found"
+        }
+      });
+    }
+    const driverName = args.driver ?? agent.driver ?? "acp";
+    if (!["acp", "codex"].includes(driverName)) {
+      throw v2Error("unsupported_driver", 'Unsupported agent driver "' + String(driverName) + '"; expected "acp" or "codex".', {
+        retryable: false,
+        details: { driver: driverName, supported: ["acp", "codex"] }
+      });
+    }
+    const agentEnv = isPlainObject(agent.env) ? agent.env : {};
+    const childEnv = buildSpawnEnvironment({ env: agentEnv }, this.#env(), this.#platform());
+    const agentArgs = Array.isArray(agent.args) ? [...agent.args] : [];
+    const launch = resolveCommandLaunch({
+      command: agent.command,
+      args: agentArgs,
+      env: childEnv,
+      cwd,
+      platform: this.#platform()
+    });
+    launch.env = childEnv;
+    return {
+      agent_id: agentId,
+      profile_id: agent.id ?? agentId,
+      driver: driverName,
+      launchDef: { command: agent.command, args: agentArgs },
+      launchPlan: launch
+    };
+  }
+
+  #resolveStoredLaunch(record, cwd) {
+    const launchDef = isPlainObject(record.launch) ? record.launch : null;
+    if (!launchDef || typeof launchDef.command !== "string" || launchDef.command.length === 0) {
+      throw v2Error("agent_not_available", "The task record does not contain a runnable launch definition.", {
+        retryable: false,
+        details: { task_id: record.task_id }
+      });
+    }
+    const profileId = record.profile_id ?? record.agent_id ?? null;
+    let profile = null;
+    try {
+      const loaded = loadOptionalProfilesConfig({ configPath: this.#configPath(), env: this.#env(), homedir: this.#options.homedir });
+      if (profileId && loaded.profiles && Object.prototype.hasOwnProperty.call(loaded.profiles, profileId)) {
+        profile = loaded.profiles[profileId];
+      }
+    } catch {
+      profile = null;
+    }
+    const childEnv = buildSpawnEnvironment(profile ?? { env: {} }, this.#env(), this.#platform());
+    const launch = resolveCommandLaunch({
+      command: launchDef.command,
+      args: Array.isArray(launchDef.args) ? [...launchDef.args] : [],
+      env: childEnv,
+      cwd,
+      platform: this.#platform()
+    });
+    launch.env = childEnv;
+    return launch;
+  }
+
+  #createRun({ record, turn, driverName, launchPlan, promptRaw, mcpServers, externalSessionId }) {
+    const run = {
+      taskId: record.task_id,
+      turnId: turn.turn_id,
+      driverName,
+      driver: null,
+      record,
+      turn,
+      promptRaw,
+      promptBlocks: promptRaw,
+      launchPlan,
+      mcpServers,
+      state: record.lifecycle_state,
+      cancelRequested: false,
+      cancelling: false,
+      cancelReason: null,
+      cancelPromise: null,
+      cancelOutcome: null,
+      closing: false,
+      finalizing: false,
+      finalized: false,
+      connectionAlive: true,
+      sessionId: externalSessionId ?? record.external_session_id ?? null,
+      outputChunks: [],
+      events: [],
+      deferredEvents: [],
+      waiters: new Set(),
+      permissionSeq: 0,
+      permissions: null,
+      settlePromise: null,
+      resolveSettle: null
+    };
+    run.settlePromise = new Promise((resolve) => {
+      run.resolveSettle = resolve;
+    });
+    this.#activeRuns.set(run.taskId, run);
+    return run;
+  }
+
+  #setLiveState(run, state) {
+    if (!run || run.finalized) return;
+    const record = run.record;
+    const turn = run.turn;
+    if (record.lifecycle_state === state && turn.state === state) return;
+    record.lifecycle_state = state;
+    turn.state = state;
+    turn.outcome = state;
+    turn.phase = phaseFromState(state);
+    this.#persist(record);
+    run.state = state;
+    this.#wakeRun(run);
+  }
+
+  #onPermissionState(run, kind) {
+    if (!run || run.finalized || run.finalizing || run.closing || run.cancelRequested || run.cancelling) return;
+    const state = run.record.lifecycle_state;
+    if (state === "cancelling" || v2TerminalPhase(state)) return;
+    const pending = this.#coordinator.listPending(run.taskId);
+    if (kind === "waiting_permission") {
+      this.#setLiveState(run, "waiting_permission");
+      return;
+    }
+    if (kind === "running") {
+      if (pending.length > 0) return;
+      if (state === "waiting_permission") this.#setLiveState(run, "running");
+    }
+  }
+
+  #onPermissionAudit(run, event) {
+    if (!run || run.finalized) return;
+    try {
+      this.#store.appendEvent({
+        task_id: run.taskId,
+        turn_id: event?.turn_id ?? run.turnId,
+        type: typeof event?.type === "string" ? event.type : "permission_decision",
+        payload: isPlainObject(event?.payload) ? event.payload : {}
+      });
+    } catch {
+      // Permission audit persistence is best effort in the in-memory buffer.
+    }
+    this.#wakeRun(run);
+  }
+
+  #onDriverUpdate(run, event) {
+    if (!run || !isPlainObject(event) || typeof event.type !== "string") return;
+    const payload = isPlainObject(event.payload) ? event.payload : {};
+    if ((event.type === "tool_call" || event.type === "tool_call_update") && run.permissions) {
+      const sessionId = run.sessionId ?? run.record.external_session_id ?? "";
+      if (typeof sessionId === "string" && sessionId.length > 0) {
+        try {
+          run.permissions.observeSessionUpdate(sessionId, { sessionUpdate: event.type, ...payload }, { replay: false });
+        } catch {
+          // Cache observation is best effort.
+        }
+      }
+    }
+    const late = run.finalized === true || run.finalizing === true;
+    const entry = {
+      type: event.type,
+      payload,
+      turn_id: run.turnId,
+      replay: false,
+      late,
+      unknown: event.unknown === true
+    };
+    run.events.push(entry);
+    if (event.type === "agent_message_chunk") {
+      const text = extractEventText(payload);
+      if (typeof text === "string" && text.length > 0) run.outputChunks.push(text);
+    }
+    if (event.type === "end_turn" && !late) {
+      // Buffer the end_turn event until finalization so waiters observe the terminal state and event together.
+      run.deferredEvents.push(entry);
+      return;
+    }
+    try {
+      this.#store.appendEvent({
+        task_id: run.taskId,
+        turn_id: late ? null : run.turnId,
+        type: entry.type,
+        payload: entry.payload,
+        unknown: entry.unknown === true,
+        replay: false,
+        late
+      });
+    } catch {
+      // Streaming events are best effort in the in-memory buffer.
+    }
+    this.#wakeRun(run);
+  }
+
+  #onDriverChildSpawned(run, info) {
+    if (!run || run.finalized || !isPlainObject(info)) return;
+    const pid = Number.isInteger(info.pid) && info.pid > 0 ? info.pid : null;
+    if (pid === null) return;
+    const startedAt = typeof info.startedAt === "string" && Number.isFinite(Date.parse(info.startedAt))
+      ? info.startedAt
+      : this.#nowIso();
+    const command = typeof info.command === "string" && info.command.length > 0 ? info.command : run.driverName;
+    run.record.active_child = { pid, started_at: startedAt, command };
+    const wasStarting = run.record.lifecycle_state === "starting";
+    if (wasStarting) {
+      run.record.lifecycle_state = "running";
+      run.turn.state = "running";
+      run.turn.phase = phaseFromState("running");
+      run.turn.outcome = "running";
+    }
+    try {
+      this.#persist(run.record);
+    } catch (error) {
+      if (typeof this.#logger?.warn === "function") {
+        this.#logger.warn("v2_active_child_persist_failed", { task_id: run.taskId, error_code: v2PlainError(error).code, count: 1 });
+      }
+    }
+    run.state = run.record.lifecycle_state;
+    this.#wakeRun(run);
+  }
+
+  #onDriverSessionId(run, sessionId) {
+    if (!run || run.finalized || typeof sessionId !== "string" || sessionId.length === 0) return;
+    run.sessionId = sessionId;
+    run.record.external_session_id = sessionId;
+    run.turn.external_session_id = sessionId;
+    try {
+      this.#persist(run.record);
+    } catch (error) {
+      if (typeof this.#logger?.warn === "function") {
+        this.#logger.warn("v2_session_persist_failed", { task_id: run.taskId, error_code: v2PlainError(error).code, count: 1 });
+      }
+    }
+    this.#wakeRun(run);
+  }
+
+  #onPermissionRequest(run, params) {
+    return new Promise((resolve) => {
+      if (!run || !run.permissions) {
+        resolve({ outcome: { outcome: "cancelled" } });
+        return;
+      }
+      run.permissionSeq += 1;
+      const requestId = "perm_" + run.permissionSeq;
+      const context = {
+        requestId,
+        respondResult: (value) => resolve(value)
+      };
+      Promise.resolve()
+        .then(() => run.permissions.handleAgentRequest("session/request_permission", params, context))
+        .then(() => resolve({ outcome: { outcome: "cancelled" } }), () => resolve({ outcome: { outcome: "cancelled" } }));
+    });
+  }
+
+  #startDriver(run) {
+    let driver;
+    try {
+      driver = createAgentDriver({
+        driver: run.driverName,
+        launchPlan: run.launchPlan,
+        logger: this.#logger,
+        ...(this.#options.requestTimeoutMs !== undefined ? { requestTimeoutMs: this.#options.requestTimeoutMs } : {})
+      });
+    } catch (error) {
+      this.#trackBackground(this.#finalizeRun(run, { ok: false, error }));
+      return;
+    }
+    run.driver = driver;
+    try {
+      run.permissions = new PermissionController({
+        taskId: run.taskId,
+        cwd: run.record.cwd,
+        permission_mode: run.record.permission_mode,
+        coordinator: this.#coordinator,
+        platform: this.#platform(),
+        now: () => this.#nowIso(),
+        logger: this.#logger,
+        secrets: [],
+        resolveTurnId: () => run.turnId,
+        onPermissionStateChange: (kind) => this.#onPermissionState(run, kind),
+        auditSink: async (event) => {
+          this.#onPermissionAudit(run, event);
+        },
+        isConnectionAlive: () => run.connectionAlive !== false && !run.finalizing && !run.finalized,
+        beforeRespond: () => Promise.resolve()
+      });
+    } catch (error) {
+      this.#trackBackground(this.#finalizeRun(run, { ok: false, error }));
+      return;
+    }
+    let driverPromise;
+    try {
+      driverPromise = driver.runTurn({
+        cwd: run.record.cwd,
+        promptBlocks: run.promptBlocks,
+        externalSessionId: run.sessionId ?? null,
+        permissionMode: run.record.permission_mode ?? "workspace-write",
+        model: run.record.model ?? null,
+        mode: run.record.mode ?? null,
+        mcpServers: run.mcpServers,
+        onChildSpawned: (info) => this.#onDriverChildSpawned(run, info),
+        onSessionId: (id) => this.#onDriverSessionId(run, id),
+        onSessionUpdate: (event) => this.#onDriverUpdate(run, event),
+        onPermissionRequest: (params) => this.#onPermissionRequest(run, params)
+      });
+    } catch (error) {
+      this.#trackBackground(this.#finalizeRun(run, { ok: false, error }));
+      return;
+    }
+    Promise.resolve(driverPromise).then(
+      (result) => this.#trackBackground(this.#finalizeRun(run, { ok: true, result })),
+      (error) => this.#trackBackground(this.#finalizeRun(run, { ok: false, error }))
+    );
+  }
+
+  #snapshotFromError(errorPlain) {
+    if (!isPlainObject(errorPlain) || !isPlainObject(errorPlain.details)) return null;
+    const details = errorPlain.details;
+    return {
+      exit_code: Number.isInteger(details.exit_code) ? details.exit_code : null,
+      signal: typeof details.signal === "string" ? details.signal : null,
+      stderr_summary: details.stderr_summary ?? null
+    };
+  }
+
+  async #finalizeRun(run, outcome) {
+    if (!run || run.finalized) return;
+    run.finalizing = true;
+    try {
+      if (run.cancelRequested && run.cancelPromise) {
+        try {
+          run.cancelOutcome = await run.cancelPromise;
+        } catch {
+          run.cancelOutcome = null;
+        }
+      }
+      try {
+        run.permissions?.dispose();
+      } catch {
+        // Permission cleanup is best effort during finalization.
+      }
+      try {
+        this.#coordinator.cancelTaskRequests(run.taskId);
+      } catch {
+        // Coordinator cleanup is best effort during finalization.
+      }
+      try {
+        if (run.driver) await run.driver.close();
+      } catch {
+        // Driver teardown is best effort during finalization.
+      }
+      run.connectionAlive = false;
+      const ok = outcome.ok === true;
+      const driverResult = ok ? outcome.result : null;
+      let terminalState;
+      if (run.cancelRequested) {
+        if (ok) {
+          terminalState = "cancelled";
+        } else if (run.cancelOutcome && run.cancelOutcome.cancelled === true) {
+          terminalState = "cancelled";
+        } else {
+          terminalState = "unknown";
+        }
+      } else {
+        terminalState = ok ? "completed" : "failed";
+      }
+      const forced = terminalState === "cancelled" && (
+        run.cancelOutcome?.forcedCancel === true ||
+        (isPlainObject(driverResult?.diagnostics) && driverResult.diagnostics.forced_cancel === true)
+      );
+      let errorPlain = null;
+      if (!ok) {
+        errorPlain = v2PlainError(outcome.error);
+      } else if (terminalState === "unknown") {
+        errorPlain = v2Error(ERROR_CODES.PROCESS_EXITED, "The external agent process exited without a confirmed result.", {
+          retryable: false,
+          details: { phase: "cancel", reason: "termination_unconfirmed" }
+        });
+      }
+      const finishedAt = this.#nowIso();
+      const turn = run.turn;
+      let stopReason = null;
+      if (terminalState === "completed") {
+        stopReason = typeof driverResult?.stopReason === "string" && driverResult.stopReason.length > 0
+          ? driverResult.stopReason
+          : "end_turn";
+      } else if (terminalState === "cancelled") {
+        stopReason = "cancelled";
+      }
+      let promptDelivered;
+      if (terminalState === "completed" || terminalState === "failed") promptDelivered = true;
+      else if (terminalState === "cancelled") promptDelivered = forced ? "unknown" : true;
+      else promptDelivered = "unknown";
+      let reason = null;
+      if (terminalState === "cancelled") reason = run.cancelReason ? "cancel_requested" : "cancelled";
+      else if (terminalState === "unknown") reason = run.cancelRequested ? "cancel_termination_unconfirmed" : "prompt_response_unknown";
+      else if (terminalState === "failed") reason = isPlainObject(errorPlain?.details) && typeof errorPlain.details.phase === "string"
+        ? errorPlain.details.phase
+        : "turn_running";
+      const provisional = {
+        ...turn,
+        phase: terminalState,
+        state: terminalState,
+        stop_reason: stopReason,
+        prompt_delivered: promptDelivered,
+        forced_cancel: terminalState === "cancelled" ? forced : false,
+        reason,
+        error: errorPlain,
+        finished_at: finishedAt
+      };
+      for (const deferred of run.deferredEvents) {
+        try {
+          this.#store.appendEvent({
+            task_id: run.taskId,
+            turn_id: run.turnId,
+            type: deferred.type,
+            payload: deferred.payload,
+            unknown: deferred.unknown === true,
+            replay: false,
+            late: false
+          });
+        } catch {
+          // Deferred terminal events are best effort in the in-memory buffer.
+        }
+      }
+      const assembled = assembleTurnResult({
+        task: run.record,
+        turn: provisional,
+        events: run.events,
+        snapshot: this.#snapshotFromError(errorPlain),
+        secrets: [],
+        finalizedAt: finishedAt
+      });
+      const driverDiagnostics = ok && isPlainObject(driverResult?.diagnostics) ? driverResult.diagnostics : {};
+      const diagnostics = { ...assembled.diagnostics, ...driverDiagnostics };
+      if (run.cancelReason) diagnostics.cancel_reason = run.cancelReason;
+      diagnostics.forced_cancel = terminalState === "cancelled" ? forced : (diagnostics.forced_cancel === true ? true : false);
+      const usage = assembled.usage ?? (ok && isPlainObject(driverResult?.usage) ? driverResult.usage : null);
+      turn.state = terminalState;
+      turn.phase = terminalState;
+      turn.outcome = terminalState;
+      turn.stop_reason = stopReason;
+      turn.output_text = assembled.output_text;
+      turn.tool_calls_summary = Array.isArray(assembled.tool_calls) ? assembled.tool_calls : [];
+      turn.usage = usage;
+      turn.error = errorPlain ?? (assembled.error ?? null);
+      turn.diagnostics = diagnostics;
+      turn.forced_cancel = terminalState === "cancelled" ? forced : false;
+      turn.prompt_delivered = promptDelivered;
+      turn.reason = reason;
+      turn.external_session_id = run.sessionId ?? run.record.external_session_id ?? null;
+      turn.completed_at = finishedAt;
+      turn.finished_at = finishedAt;
+      const record = run.record;
+      record.lifecycle_state = terminalState;
+      record.forced_cancel = terminalState === "cancelled" ? forced : false;
+      record.active_child = null;
+      record.active_turn_id = null;
+      record.latest_turn_id = run.turnId;
+      record.last_error = errorPlain ?? null;
+      record.cancel_requested_at = null;
+      this.#persist(record);
+      try {
+        this.#store.retainTerminalEvents(run.taskId);
+      } catch {
+        // Terminal event retention is best effort.
+      }
+      this.#activeRuns.delete(run.taskId);
+      run.finalized = true;
+      this.#wakeRun(run);
+    } catch (error) {
+      if (typeof this.#logger?.warn === "function") {
+        this.#logger.warn("v2_turn_finalize_failed", {
+          task_id: run.taskId,
+          turn_id: run.turnId,
+          error_code: v2PlainError(error).code,
+          count: 1
+        });
+      }
+      try {
+        run.record.lifecycle_state = "failed";
+        run.record.active_child = null;
+        run.record.active_turn_id = null;
+        run.turn.state = "failed";
+        run.turn.phase = "failed";
+        run.turn.outcome = "failed";
+        this.#persist(run.record);
+      } catch {
+        // Best effort finalization fallback.
+      }
+      this.#activeRuns.delete(run.taskId);
+      run.finalized = true;
+      this.#wakeRun(run);
+    } finally {
+      run.finalizing = false;
+      if (typeof run.resolveSettle === "function") run.resolveSettle();
+    }
+  }
+
+  async #waitForDispatchProgress(run, waitMs) {
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      if (this.#closeRequested) break;
+      const record = this.#store.getRecord(run.taskId) ?? run.record;
+      const state = record.lifecycle_state;
+      if (v2TerminalPhase(state) || state === "waiting_permission") break;
+      if (run.finalized) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const signal = await this.#awaitRunSignal(run, remaining);
+      if (signal === "closed") break;
+    }
+  }
+
+  async #waitForRespondProgress(taskId, baselineState, waitMs) {
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      if (this.#closeRequested) break;
+      const record = this.#store.getRecord(taskId);
+      if (!record) break;
+      const state = record.lifecycle_state;
+      const pending = this.#coordinator.listPending(taskId);
+      if (v2TerminalPhase(state) || pending.length > 0 || state !== baselineState) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return true;
+      const run = this.#activeRuns.get(taskId);
+      if (!run) break;
+      const signal = await this.#awaitRunSignal(run, remaining);
+      if (signal === "timeout") return true;
+      if (signal === "closed") break;
+    }
+    return false;
+  }
+
+  async #runV2Tool(toolName, rawArgs, fn) {
+    if (this.#closeRequested) {
+      return {
+        ok: false,
+        error: this.#mapError(v2Error(ERROR_CODES.INTERNAL_ERROR, "Conductor runtime is closing and does not accept new work.", {
+          retryable: false,
+          details: { reason: "runtime_closing" }
+        }))
+      };
+    }
+    const validation = validateToolInput(toolName, rawArgs);
+    if (!validation.ok) return { ok: false, error: validation.error };
+    try {
+      return await fn(validation.value);
+    } catch (error) {
+      return { ok: false, error: this.#mapError(error) };
+    }
+  }
+
+  handleDiscoverAgents(rawArgs) {
+    return this.#runV2Tool("acp_discover_agents", rawArgs, (args) => this.#discoverAgents(args));
+  }
+
+  handleDispatch(rawArgs) {
+    return this.#runV2Tool("acp_dispatch", rawArgs, (args) => this.#dispatch(args));
+  }
+
+  handleInspect(rawArgs) {
+    return this.#runV2Tool("acp_inspect", rawArgs, (args) => this.#inspect(args));
+  }
+
+  handleRespondPermission(rawArgs) {
+    return this.#runV2Tool("acp_respond_permission", rawArgs, (args) => this.#respondPermission(args));
+  }
+
+  handleCancel(rawArgs) {
+    return this.#runV2Tool("acp_cancel", rawArgs, (args) => this.#cancel(args));
+  }
+
+  async #discoverAgents(args) {
+    this.#assertOpen();
+    const discoveryOptions = {
+      dataDir: this.#dataDir(),
+      configPath: this.#configPath(),
+      refresh: args.refresh === true,
+      customAgent: args.custom_agent ?? null,
+      env: this.#env(),
+      platform: this.#platform()
+    };
+    if (Number.isFinite(this.#options.probeTimeoutMs)) discoveryOptions.probeTimeoutMs = this.#options.probeTimeoutMs;
+    if (Number.isFinite(this.#options.cacheTtlMs)) discoveryOptions.cacheTtlMs = this.#options.cacheTtlMs;
+    const result = await discoverAgents(discoveryOptions);
+    return {
+      ok: true,
+      discovered_at: result.discovered_at,
+      from_cache: result.from_cache === true,
+      available_ids: Array.isArray(result.available_ids) ? [...result.available_ids] : [],
+      agents: Array.isArray(result.agents) ? result.agents.map(v2PublicAgentSnapshot).filter(Boolean) : []
+    };
+  }
+
+  async #dispatch(args) {
+    this.#assertOpen();
+    const store = await this.#ensureStore();
+    const waitMs = args.wait_ms ?? 25000;
+    const maxChars = args.max_chars ?? 32000;
+    if (args.task_id !== undefined) {
+      return this.#followUpDispatch(args, { store, waitMs, maxChars });
+    }
+    const prompt = args.prompt;
+    const metadata = isPlainObject(args.metadata) ? args.metadata : {};
+    const bunnyItem = metadata.bunny_item_id ?? null;
+    const bunnyTask = metadata.bunny_task_id ?? null;
+    const idempotencyKey = typeof metadata.idempotency_key === "string" && metadata.idempotency_key.length > 0
+      ? metadata.idempotency_key
+      : null;
+    if (idempotencyKey !== null) {
+      const hit = store.lookupCreateIdempotency({ bunny_item_id: bunnyItem, bunny_task_id: bunnyTask, idempotency_key: idempotencyKey });
+      if (hit && typeof hit.task_id === "string") {
+        const existing = store.getRecord(hit.task_id);
+        if (existing) return this.#buildDispatchSnapshot(existing, { maxChars });
+      }
+    }
+    const permissionMode = v2ValidatePermissionMode(args.permission_mode);
+    const cwd = v2ValidateCwd(args.cwd);
+    const model = v2NormalizeOptional(args.model);
+    const mode = v2NormalizeOptional(args.mode);
+    const resumeSessionId = typeof args.resume_session_id === "string" && args.resume_session_id.length > 0
+      ? args.resume_session_id
+      : null;
+    if (args.driver !== undefined && !["acp", "codex"].includes(args.driver)) {
+      throw v2Error("unsupported_driver", 'Unsupported agent driver "' + String(args.driver) + '"; expected "acp" or "codex".', {
+        retryable: false,
+        details: { driver: args.driver, supported: ["acp", "codex"] }
+      });
+    }
+    const resolved = await this.#resolveNewAgent(args, cwd);
+    const driverName = args.driver ?? resolved.driver;
+    this.#validatePromptForDriver(prompt, driverName);
+    const now = this.#nowIso();
+    const taskId = v2NewId("task");
+    const turnId = v2NewId("turn");
+    const record = this.#makeRecord({
+      taskId,
+      turnId,
+      resolved,
+      driverName,
+      cwd,
+      permissionMode,
+      model,
+      mode,
+      metadata: { bunny_item_id: bunnyItem, bunny_task_id: bunnyTask },
+      resumeSessionId,
+      prompt,
+      now
+    });
+    const turn = record.turns[0];
+    store.putRecord(record);
+    this.#persist(record);
+    if (idempotencyKey !== null) {
+      store.rememberCreateIdempotency({
+        task_id: taskId,
+        turn_id: turnId,
+        bunny_item_id: bunnyItem,
+        bunny_task_id: bunnyTask,
+        idempotency_key: idempotencyKey
+      });
+    }
+    const run = this.#createRun({
+      record,
+      turn,
+      driverName,
+      launchPlan: resolved.launchPlan,
+      promptRaw: prompt,
+      mcpServers: args.mcp_servers,
+      externalSessionId: resumeSessionId
+    });
+    this.#startDriver(run);
+    if (waitMs > 0) await this.#waitForDispatchProgress(run, waitMs);
+    const fresh = store.getRecord(taskId) ?? record;
+    return this.#buildDispatchSnapshot(fresh, { maxChars });
+  }
+
+  async #followUpDispatch(args, { store, waitMs, maxChars }) {
+    const taskId = args.task_id;
+    let record = store.getRecord(taskId);
+    if (!record) {
+      throw v2Error(ERROR_CODES.TASK_NOT_FOUND, "Conductor task " + taskId + " was not found.", {
+        retryable: false,
+        details: { task_id: taskId }
+      });
+    }
+    const state = record.lifecycle_state;
+    if (ACTIVE_LIFECYCLE_STATES.has(state)) {
+      throw v2Error("task_busy", "Task " + taskId + " already has an active turn.", {
+        retryable: true,
+        details: {
+          task_id: taskId,
+          turn_id: record.active_turn_id ?? this.#latestTurn(record)?.turn_id ?? null,
+          pending_permissions: this.#coordinator.listPending(taskId)
+        }
+      });
+    }
+    if (args.cwd !== undefined) {
+      const resolvedCwd = v2ValidateCwd(args.cwd);
+      if (!v2SamePath(resolvedCwd, record.cwd)) {
+        throw v2Error(ERROR_CODES.INVALID_PARAMS, "Invalid arguments for acp_dispatch.", {
+          retryable: false,
+          details: { errors: [{ path: "$.cwd", message: "must match the task cwd" }] }
+        });
+      }
+    }
+    const externalSessionId = typeof record.external_session_id === "string" && record.external_session_id.length > 0
+      ? record.external_session_id
+      : null;
+    const forcedCancel = v2TaskForcedCancel(record);
+    if (state === "interrupted" || state === "unknown" || forcedCancel) {
+      if (args.force_resume !== true) {
+        throw v2Error(
+          "task_resume_confirmation_required",
+          "Task " + taskId + " requires force_resume: true to reuse its external session after " + (forcedCancel ? "a forced cancel" : state) + ".",
+          {
+            retryable: false,
+            details: {
+              task_id: taskId,
+              external_session_id: externalSessionId,
+              lifecycle_state: state,
+              forced_cancel: forcedCancel,
+              last_turn_summary: this.#lastTurnSummary(record)
+            }
+          }
+        );
+      }
+      if (externalSessionId === null) {
+        throw v2Error("external_session_id_missing", "Task " + taskId + " has no external_session_id to resume.", {
+          retryable: false,
+          details: { task_id: taskId }
+        });
+      }
+      store.reopenTaskForForceResume(taskId);
+      record = store.getRecord(taskId) ?? record;
+      record.reopened_for_force_resume = true;
+    } else if (externalSessionId === null) {
+      throw v2Error("external_session_id_missing", "Task " + taskId + " has no external_session_id to resume.", {
+        retryable: false,
+        details: { task_id: taskId }
+      });
+    }
+    const metadataInput = isPlainObject(args.metadata) ? args.metadata : null;
+    const metadata = {
+      bunny_item_id: record.metadata?.bunny_item_id ?? null,
+      bunny_task_id: record.metadata?.bunny_task_id ?? null
+    };
+    if (metadataInput) {
+      if (Object.prototype.hasOwnProperty.call(metadataInput, "bunny_item_id")) {
+        metadata.bunny_item_id = metadataInput.bunny_item_id ?? null;
+      }
+      if (Object.prototype.hasOwnProperty.call(metadataInput, "bunny_task_id")) {
+        metadata.bunny_task_id = metadataInput.bunny_task_id ?? null;
+      }
+    }
+    const idempotencyKey = metadataInput && typeof metadataInput.idempotency_key === "string" && metadataInput.idempotency_key.length > 0
+      ? metadataInput.idempotency_key
+      : null;
+    if (idempotencyKey !== null) {
+      const existingTurnId = store.lookupTurnIdempotency(taskId, idempotencyKey);
+      if (existingTurnId) return this.#buildDispatchSnapshot(record, { maxChars });
+    }
+    const permissionMode = args.permission_mode !== undefined
+      ? v2ValidatePermissionMode(args.permission_mode)
+      : (typeof record.permission_mode === "string" ? record.permission_mode : "workspace-write");
+    const model = Object.prototype.hasOwnProperty.call(args, "model")
+      ? v2NormalizeOptional(args.model)
+      : (record.model ?? null);
+    const mode = Object.prototype.hasOwnProperty.call(args, "mode")
+      ? v2NormalizeOptional(args.mode)
+      : (record.mode ?? null);
+    const prompt = args.prompt;
+    const driverName = record.driver ?? "acp";
+    if (!["acp", "codex"].includes(driverName)) {
+      throw v2Error("unsupported_driver", 'Unsupported agent driver "' + String(driverName) + '"; expected "acp" or "codex".', {
+        retryable: false,
+        details: { driver: driverName, supported: ["acp", "codex"] }
+      });
+    }
+    this.#validatePromptForDriver(prompt, driverName);
+    const launchPlan = this.#resolveStoredLaunch(record, record.cwd);
+    const now = this.#nowIso();
+    let turnIndex = 1;
+    for (const existingTurn of Array.isArray(record.turns) ? record.turns : []) {
+      if (Number.isInteger(existingTurn?.turn_index) && existingTurn.turn_index >= turnIndex) {
+        turnIndex = existingTurn.turn_index + 1;
+      }
+    }
+    const turnId = v2NewId("turn");
+    const turn = {
+      turn_id: turnId,
+      task_id: taskId,
+      turn_index: turnIndex,
+      seq: turnIndex,
+      prompt,
+      state: "starting",
+      phase: "prepared",
+      outcome: "starting",
+      stop_reason: null,
+      prompt_delivered: false,
+      error: null,
+      completed_at: null,
+      finished_at: null,
+      forced_cancel: false,
+      reason: null,
+      external_session_id: externalSessionId,
+      idempotency_key: null,
+      jsonrpc_request_id: null,
+      prompt_sha256: null,
+      prompt_bytes: null,
+      prompt_summary: null,
+      started_at: now,
+      dispatching_at: null,
+      dispatched_at: null,
+      output_text: "",
+      tool_calls_summary: [],
+      usage: null,
+      diagnostics: null
+    };
+    if (!Array.isArray(record.turns)) record.turns = [];
+    record.turns.push(turn);
+    record.lifecycle_state = "starting";
+    record.permission_mode = permissionMode;
+    record.model = model;
+    record.mode = mode;
+    record.metadata = metadata;
+    record.forced_cancel = false;
+    record.active_child = null;
+    record.active_turn_id = turnId;
+    record.latest_turn_id = turnId;
+    record.last_error = null;
+    record.status = "starting";
+    record.current_turn_id = turnId;
+    record.reopened_for_force_resume = false;
+    this.#persist(record);
+    if (idempotencyKey !== null) store.rememberTurnIdempotency(taskId, idempotencyKey, turnId);
+    const run = this.#createRun({
+      record,
+      turn,
+      driverName,
+      launchPlan,
+      promptRaw: prompt,
+      mcpServers: args.mcp_servers,
+      externalSessionId
+    });
+    this.#startDriver(run);
+    if (waitMs > 0) await this.#waitForDispatchProgress(run, waitMs);
+    const fresh = store.getRecord(taskId) ?? record;
+    return this.#buildDispatchSnapshot(fresh, { maxChars });
+  }
+
+  #buildInspectResult(record, args) {
+    const cursor = this.#parseResultCursor(args.result_cursor);
+    const maxChars = args.max_chars ?? 32000;
+    const state = record.lifecycle_state;
+    const turn = this.#latestTurn(record);
+    const terminal = v2TerminalPhase(state);
+    let text = "";
+    let toolCallsSummary = [];
+    let usage = null;
+    let diagnostics = null;
+    let error = null;
+    let stopReason = null;
+    if (terminal) {
+      text = typeof turn?.output_text === "string" ? turn.output_text : "";
+      toolCallsSummary = Array.isArray(turn?.tool_calls_summary) ? turn.tool_calls_summary : [];
+      usage = turn?.usage ?? null;
+      diagnostics = turn?.diagnostics ?? null;
+      error = turn?.error ?? null;
+      stopReason = turn?.stop_reason ?? null;
+    } else {
+      const run = this.#activeRuns.get(record.task_id);
+      if (run) {
+        text = run.outputChunks.join("");
+        toolCallsSummary = summarizeToolCalls(run.events, run.turnId).tool_calls;
+      }
+    }
+    const chars = Array.from(text);
+    const start = Math.min(cursor, chars.length);
+    const end = Math.min(start + maxChars, chars.length);
+    return {
+      final: terminal,
+      turn_id: turn?.turn_id ?? null,
+      state,
+      stop_reason: stopReason,
+      output_text: chars.slice(start, end).join(""),
+      result_cursor: String(cursor),
+      next_result_cursor: String(end),
+      has_more: end < chars.length,
+      truncated: end < chars.length,
+      tool_calls_summary: toolCallsSummary,
+      usage,
+      diagnostics,
+      error
+    };
+  }
+
+  #buildInspectDetail(record, args, timedOut) {
+    const pending = this.#coordinator.listPending(record.task_id);
+    const response = {
+      ok: true,
+      timed_out: timedOut === true,
+      task: toTaskSummary(record),
+      pending_permissions: pending
+    };
+    if (args.include_events === true) {
+      const page = this.#store.listEvents(record.task_id, {
+        after_cursor: args.after_cursor ?? 0,
+        limit: args.limit ?? 20
+      });
+      response.events = {
+        events: page.events.map((event) => ({
+          cursor: event.seq,
+          turn_id: event.turn_id ?? null,
+          seq: event.seq,
+          kind: event.type,
+          payload: event.payload ?? {},
+          created_at: event.ts
+        })),
+        next_cursor: page.next_cursor,
+        has_more: page.has_more === true
+      };
+    }
+    if (args.include_result !== false) {
+      response.result = this.#buildInspectResult(record, args);
+    }
+    return response;
+  }
+
+  async #inspect(args) {
+    this.#assertOpen();
+    const store = await this.#ensureStore();
+    if (args.task_id === undefined || args.list_history === true) {
+      const tasks = store.listTasks({ limit: args.limit ?? 20 });
+      return { ok: true, tasks };
+    }
+    const taskId = args.task_id;
+    let record = store.getRecord(taskId);
+    if (!record) {
+      throw v2Error(ERROR_CODES.TASK_NOT_FOUND, "Conductor task " + taskId + " was not found.", {
+        retryable: false,
+        details: { task_id: taskId }
+      });
+    }
+    const waitMs = args.wait_ms ?? 0;
+    if (waitMs <= 0 || v2TerminalPhase(record.lifecycle_state) || record.lifecycle_state === "waiting_permission") {
+      return this.#buildInspectDetail(record, args, false);
+    }
+    const baseline = {
+      state: record.lifecycle_state,
+      cursor: record.last_event_seq ?? 0,
+      pending: this.#pendingSignature(taskId)
+    };
+    const deadline = Date.now() + waitMs;
+    let timedOut = false;
+    for (;;) {
+      if (this.#closeRequested) break;
+      record = store.getRecord(taskId) ?? record;
+      const state = record.lifecycle_state;
+      const pendingSig = this.#pendingSignature(taskId);
+      const changed = v2TerminalPhase(state) ||
+        state === "waiting_permission" ||
+        state !== baseline.state ||
+        (record.last_event_seq ?? 0) !== baseline.cursor ||
+        pendingSig !== baseline.pending;
+      if (changed) break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        timedOut = true;
+        break;
+      }
+      const run = this.#activeRuns.get(taskId);
+      if (!run) break;
+      const signal = await this.#awaitRunSignal(run, remaining);
+      if (signal === "closed") break;
+      if (signal === "timeout") {
+        timedOut = true;
+        break;
+      }
+    }
+    record = store.getRecord(taskId) ?? record;
+    return this.#buildInspectDetail(record, args, timedOut);
+  }
+
+  async #respondPermission(args) {
+    this.#assertOpen();
+    const store = await this.#ensureStore();
+    try {
+      this.#coordinator.respond({
+        taskId: args.task_id,
+        requestId: args.request_id,
+        decision: args.decision
+      });
+    } catch (error) {
+      if (error && error.code === "permission_request_not_found") {
+        throw v2Error("permission_request_not_found", "No pending permission request matches the supplied task_id and request_id.", {
+          retryable: false,
+          details: { task_id: args.task_id, request_id: args.request_id }
+        });
+      }
+      throw error;
+    }
+    let record = store.getRecord(args.task_id);
+    const baselineState = record?.lifecycle_state ?? null;
+    const waitMs = args.wait_ms ?? 25000;
+    let timedOut = false;
+    if (waitMs > 0 && record && !v2TerminalPhase(baselineState) && this.#coordinator.listPending(args.task_id).length === 0) {
+      timedOut = await this.#waitForRespondProgress(args.task_id, baselineState, waitMs);
+    }
+    record = store.getRecord(args.task_id) ?? record;
+    if (!record) {
+      return {
+        ok: true,
+        task_id: args.task_id,
+        request_id: args.request_id,
+        applied: true,
+        state: "running",
+        timed_out: timedOut,
+        pending_permissions: [],
+        next_cursor: 0,
+        partial_output_text: ""
+      };
+    }
+    const state = record.lifecycle_state;
+    const pending = this.#coordinator.listPending(args.task_id);
+    const base = {
+      ok: true,
+      task_id: args.task_id,
+      request_id: args.request_id,
+      applied: true,
+      state,
+      timed_out: timedOut,
+      pending_permissions: pending,
+      next_cursor: record.last_event_seq ?? 0
+    };
+    if (v2TerminalPhase(state)) {
+      return { ...base, ...this.#terminalInline(record, this.#latestTurn(record), 32000) };
+    }
+    const run = this.#activeRuns.get(args.task_id);
+    return {
+      ...base,
+      partial_output_text: run ? run.outputChunks.join("") : ""
+    };
+  }
+
+  async #cancel(args) {
+    this.#assertOpen();
+    const store = await this.#ensureStore();
+    const taskId = args.task_id;
+    let record = store.getRecord(taskId);
+    if (!record) {
+      throw v2Error(ERROR_CODES.TASK_NOT_FOUND, "Conductor task " + taskId + " was not found.", {
+        retryable: false,
+        details: { task_id: taskId }
+      });
+    }
+    const state = record.lifecycle_state;
+    if (v2TerminalPhase(state)) {
+      return { ok: true, task_id: taskId, accepted: false, already_terminal: true, state };
+    }
+    const run = this.#activeRuns.get(taskId);
+    if (state === "cancelling" || (run && (run.cancelling || run.cancelRequested))) {
+      return { ok: true, task_id: taskId, accepted: true, already_terminal: false, state: "cancelling" };
+    }
+    const reason = typeof args.reason === "string" && args.reason.trim().length > 0
+      ? redactText(args.reason, []).replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 256)
+      : null;
+    if (!run || run.finalized) {
+      const finishedAt = this.#nowIso();
+      const turn = this.#latestTurn(record);
+      if (turn) {
+        turn.state = "cancelled";
+        turn.phase = "cancelled";
+        turn.outcome = "cancelled";
+        turn.stop_reason = "cancelled";
+        turn.forced_cancel = false;
+        turn.prompt_delivered = "unknown";
+        turn.completed_at = finishedAt;
+        turn.finished_at = finishedAt;
+        turn.diagnostics = { ...(isPlainObject(turn.diagnostics) ? turn.diagnostics : {}), forced_cancel: false, cancel_reason: reason };
+      }
+      record.lifecycle_state = "cancelled";
+      record.forced_cancel = false;
+      record.active_child = null;
+      record.active_turn_id = null;
+      this.#persist(record);
+      return { ok: true, task_id: taskId, accepted: true, already_terminal: false, state: "cancelled" };
+    }
+    run.cancelRequested = true;
+    run.cancelling = true;
+    run.cancelReason = reason;
+    this.#setLiveState(run, "cancelling");
+    try {
+      this.#coordinator.cancelTaskRequests(taskId);
+    } catch {
+      // Pending permission cleanup is best effort.
+    }
+    try {
+      if (run.permissions && typeof run.sessionId === "string" && run.sessionId.length > 0) {
+        run.permissions.cancelSessionPermissions(run.sessionId, "task_cancelled");
+      }
+    } catch {
+      // Session permission cleanup is best effort.
+    }
+    if (!run.cancelPromise && run.driver) {
+      run.cancelPromise = Promise.resolve()
+        .then(() => run.driver.cancel({ reason, graceMs: 3000 }))
+        .catch((error) => ({ cancelled: false, forcedCancel: true, error: v2PlainError(error) }));
+    }
+    this.#wakeRun(run);
+    return { ok: true, task_id: taskId, accepted: true, already_terminal: false, state: "cancelling" };
+  }
+}
+
 export function createConductorRuntime(options = {}) {
-  return new ConductorRuntime(options);
+  const legacy = new ConductorRuntime(options);
+  const core = new ConductorCoreV2(options);
+  return {
+    get store() {
+      return legacy.store;
+    },
+    get handlers() {
+      return {
+        ...legacy.handlers,
+        acp_discover_agents: (args) => core.handleDiscoverAgents(args),
+        acp_dispatch: (args) => core.handleDispatch(args),
+        acp_inspect: (args) => core.handleInspect(args),
+        acp_respond_permission: (args) => core.handleRespondPermission(args),
+        acp_cancel: (args) => core.handleCancel(args)
+      };
+    },
+    open: () => legacy.open(),
+    close: async () => {
+      await Promise.allSettled([legacy.close(), core.close()]);
+    }
+  };
 }

@@ -1,0 +1,637 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createConductorRuntime } from "../src/conductor/runtime.mjs";
+import { createLogger } from "../src/log.mjs";
+
+const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
+const FAKE_AGENT = path.join(ROOT, "test", "fixtures", "fake-acp-agent.mjs");
+const FAKE_CODEX = path.join(ROOT, "test", "fixtures", "fake-codex-cli.mjs");
+const LF = String.fromCharCode(10);
+const CRLF = String.fromCharCode(13, 10);
+const BS = String.fromCharCode(92);
+const silentLogger = createLogger({ stream: { write() { return true; } } });
+const TERMINAL = new Set(["completed", "cancelled", "failed", "interrupted", "unknown"]);
+
+function tempDir(t, prefix = "bac-v2-") {
+  const dir = fs.mkdtempSync(path.join(process.env.TEMP || process.env.TMP || "/tmp", prefix));
+  t.after(() => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Temporary test directory cleanup is best effort.
+    }
+  });
+  return dir;
+}
+
+function isolatedEnv(overrides = {}) {
+  const env = {};
+  for (const key of ["SystemRoot", "SystemDrive", "WINDIR", "ComSpec", "PATHEXT", "TEMP", "TMP"]) {
+    if (typeof process.env[key] === "string") env[key] = process.env[key];
+  }
+  return { ...env, ...overrides };
+}
+
+function windowsNodeShim(binDir, name, source) {
+  const pkgDir = path.join(binDir, "node_modules", name + "-cli");
+  fs.mkdirSync(pkgDir, { recursive: true });
+  const entry = path.join(pkgDir, "bin.mjs");
+  fs.writeFileSync(entry, source, "utf8");
+  const cmdPath = path.join(binDir, name + ".cmd");
+  const cmdLine = "@ECHO off" + CRLF + '"%~dp0' + BS + "node_modules" + BS + name + "-cli" + BS + 'bin.mjs" %*' + CRLF;
+  fs.writeFileSync(cmdPath, cmdLine, "utf8");
+  return cmdPath;
+}
+
+function installFakeCli(binDir, name, source) {
+  fs.mkdirSync(binDir, { recursive: true });
+  if (process.platform === "win32") {
+    return windowsNodeShim(binDir, name, source);
+  }
+  const scriptPath = path.join(binDir, name);
+  fs.writeFileSync(scriptPath, "#!" + process.execPath + LF + source, "utf8");
+  fs.chmodSync(scriptPath, 0o755);
+  return scriptPath;
+}
+
+function echoAgentSource() {
+  return [
+    'import { createInterface } from "node:readline";',
+    'const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });',
+    'function send(value) { process.stdout.write(JSON.stringify(value) + String.fromCharCode(10)); }',
+    'rl.on("line", (line) => {',
+    '  let message;',
+    '  try { message = JSON.parse(line); } catch { return; }',
+    '  if (!message || typeof message !== "object" || typeof message.method !== "string") return;',
+    '  const { id, method, params } = message;',
+    '  if (method === "initialize") {',
+    '    send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: false, audio: false, embeddedContext: false }, mcpCapabilities: { http: false, sse: false } }, agentInfo: { name: "echo-agent", title: "Echo ACP", version: "1.0.0" }, authMethods: [] } });',
+    '    return;',
+    '  }',
+    '  if (method === "session/new") { send({ jsonrpc: "2.0", id, result: { sessionId: "echo-session-1" } }); return; }',
+    '  if (method === "session/load") { send({ jsonrpc: "2.0", id, result: {} }); return; }',
+    '  if (method === "session/prompt") {',
+    '    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "const token = 1;" + String.fromCharCode(10) + "const apiKey = cfg.apiKey;" } } } });',
+    '    send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });',
+    '    return;',
+    '  }',
+    '  if (method === "session/cancel") return;',
+    '  if (method === "session/set_mode" || method === "session/set_config_option") { send({ jsonrpc: "2.0", id, result: {} }); }',
+    '});',
+    'rl.on("close", () => process.exit(0));'
+  ].join(LF);
+}
+
+function codexWrapperSource() {
+  return [
+    'import { spawn } from "node:child_process";',
+    'const args = process.argv.slice(2);',
+    'if (args.includes("--version")) { process.stdout.write("codex-cli 0.172.0" + String.fromCharCode(10)); process.exit(0); }',
+    'const child = spawn(process.execPath, [' + JSON.stringify(FAKE_CODEX) + ', ...args], { stdio: "inherit" });',
+    'child.on("exit", (code, signal) => { if (signal) { process.kill(process.pid, signal); return; } process.exit(code ?? 0); });'
+  ].join(LF);
+}
+
+function readJsonLines(filePath) {
+  if (!fs.existsSync(filePath)) return [];
+  return fs.readFileSync(filePath, "utf8")
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== "")
+    .map((line) => JSON.parse(line));
+}
+
+function taskDocument({ taskId, workspace, state, externalSessionId, launch, updatedAt, createdAt, turns }) {
+  const launchDef = launch ?? { command: process.execPath, args: [FAKE_AGENT, "--scenario", "normal"] };
+  return {
+    schema_version: 2,
+    task_id: taskId,
+    agent_id: "resume-agent",
+    profile_id: "resume-agent",
+    driver: "acp",
+    launch: launchDef,
+    cwd: workspace,
+    external_session_id: externalSessionId,
+    lifecycle_state: state,
+    permission_mode: "workspace-write",
+    model: null,
+    mode: null,
+    forced_cancel: false,
+    metadata: { bunny_item_id: "item-old", bunny_task_id: "task-old" },
+    active_child: null,
+    active_turn_id: null,
+    latest_turn_id: turns[turns.length - 1].turn_id,
+    last_error: null,
+    created_at: createdAt ?? updatedAt ?? "2026-12-19T00:00:00.000Z",
+    updated_at: updatedAt ?? "2026-12-19T00:00:05.000Z",
+    turns
+  };
+}
+
+function writeTaskFile(dataDir, document) {
+  fs.mkdirSync(path.join(dataDir, "tasks"), { recursive: true });
+  fs.writeFileSync(path.join(dataDir, "tasks", document.task_id + ".json"), JSON.stringify(document, null, 2), "utf8");
+}
+
+test("zero-config discovery dispatches through a PATH opencode shim and returns lossless code in one call", async (t) => {
+  const root = tempDir(t, "bac-v2-zero-");
+  const workspace = path.join(root, "workspace");
+  const dataDir = path.join(root, "data");
+  const binDir = path.join(root, "bin");
+  fs.mkdirSync(workspace, { recursive: true });
+  installFakeCli(binDir, "opencode", echoAgentSource());
+  const env = isolatedEnv({
+    PATH: binDir,
+    PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD"
+  });
+  const runtime = createConductorRuntime({ dataDir, env, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+  });
+
+  const dispatched = await runtime.handlers.acp_dispatch({
+    agent_id: "opencode",
+    cwd: workspace,
+    prompt: "写一段含 const token = 1 的代码",
+    wait_ms: 8000
+  });
+  assert.equal(dispatched.ok, true, JSON.stringify(dispatched));
+  assert.equal(dispatched.state, "completed");
+  assert.equal(dispatched.stop_reason, "end_turn");
+  assert.equal(dispatched.output_text, "const token = 1;" + LF + "const apiKey = cfg.apiKey;");
+  assert.equal(dispatched.truncated, false);
+  assert.deepEqual(dispatched.pending_permissions, []);
+  assert.equal(typeof dispatched.external_session_id, "string");
+  assert.ok(Number.isInteger(dispatched.next_cursor));
+  assert.equal(dispatched.next_result_cursor, null);
+
+  const inspected = await runtime.handlers.acp_inspect({ task_id: dispatched.task_id });
+  assert.equal(inspected.ok, true, JSON.stringify(inspected));
+  assert.equal(inspected.task.state, "completed");
+  assert.equal(inspected.task.active_child, null);
+  assert.equal(inspected.task.external_session_id, dispatched.external_session_id);
+  assert.equal(inspected.pending_permissions.length, 0);
+  assert.equal(inspected.result.final, true);
+  assert.equal(inspected.result.output_text, dispatched.output_text);
+
+  const discovered = await runtime.handlers.acp_discover_agents({ refresh: true });
+  assert.equal(discovered.ok, true, JSON.stringify(discovered));
+  assert.ok(discovered.available_ids.includes("opencode"));
+  const opencode = discovered.agents.find((agent) => agent.id === "opencode");
+  assert.ok(opencode);
+  assert.equal(opencode.driver, "acp");
+  assert.equal(opencode.available, true);
+
+  const custom = await runtime.handlers.acp_discover_agents({
+    custom_agent: { id: "echo-custom", name: "Echo Custom", driver: "acp", command: "opencode", args: ["acp"], env: {} }
+  });
+  assert.equal(custom.ok, true, JSON.stringify(custom));
+  const echoAgent = custom.agents.find((agent) => agent.id === "echo-custom");
+  assert.ok(echoAgent);
+  assert.equal(echoAgent.source, "custom");
+  assert.equal(echoAgent.available, true);
+});
+
+test("long running dispatch transitions to running and finishes through acp_inspect with events", async (t) => {
+  const root = tempDir(t, "bac-v2-slow-");
+  const workspace = path.join(root, "workspace");
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(workspace, { recursive: true });
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+  });
+
+  const started = await runtime.handlers.acp_dispatch({
+    agent_id: "slow-agent",
+    command: process.execPath,
+    args: [FAKE_AGENT, "--scenario", "slow-prompt", "--delay-ms", "300"],
+    cwd: workspace,
+    prompt: "slow task",
+    wait_ms: 80
+  });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.equal(started.state, "running");
+  assert.equal(typeof started.partial_output_text, "string");
+  assert.equal(typeof started.task_id, "string");
+
+  const busy = await runtime.handlers.acp_dispatch({ task_id: started.task_id, prompt: "too early" });
+  assert.equal(busy.ok, false);
+  assert.equal(busy.error.code, "task_busy");
+  assert.equal(busy.error.retryable, true);
+  assert.equal(busy.error.details.task_id, started.task_id);
+  assert.equal(busy.error.details.turn_id, started.turn_id);
+  assert.deepEqual(busy.error.details.pending_permissions, []);
+
+  const earlyTimeout = await runtime.handlers.acp_inspect({
+    task_id: started.task_id,
+    wait_ms: 30,
+    include_result: false
+  });
+  assert.equal(earlyTimeout.ok, true, JSON.stringify(earlyTimeout));
+  assert.equal(earlyTimeout.timed_out, true);
+  assert.equal(earlyTimeout.task.state, "running");
+  assert.equal(Object.prototype.hasOwnProperty.call(earlyTimeout, "result"), false);
+
+  const inspected = await runtime.handlers.acp_inspect({
+    task_id: started.task_id,
+    wait_ms: 8000,
+    include_events: true,
+    limit: 50
+  });
+  assert.equal(inspected.ok, true, JSON.stringify(inspected));
+  assert.equal(inspected.timed_out, false);
+  assert.equal(inspected.task.state, "completed");
+  assert.equal(inspected.result.final, true);
+  assert.equal(inspected.result.output_text, "");
+  assert.equal(inspected.result.has_more, false);
+  assert.ok(inspected.events.events.length >= 1);
+  const kinds = inspected.events.events.map((event) => event.kind);
+  assert.ok(kinds.includes("end_turn"));
+  for (const event of inspected.events.events) {
+    assert.ok(Number.isInteger(event.cursor));
+    assert.ok(Number.isInteger(event.seq));
+    assert.equal(typeof event.created_at, "string");
+  }
+});
+
+test("on-request permission suspends dispatch, wakes early and completes after acp_respond_permission", async (t) => {
+  const root = tempDir(t, "bac-v2-perm-");
+  const workspace = path.join(root, "workspace");
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(workspace, { recursive: true });
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+  });
+
+  const waiting = await runtime.handlers.acp_dispatch({
+    command: process.execPath,
+    args: [FAKE_AGENT, "--scenario", "permission-prompt"],
+    cwd: workspace,
+    prompt: "needs approval",
+    permission_mode: "on-request",
+    wait_ms: 6000
+  });
+  assert.equal(waiting.ok, true, JSON.stringify(waiting));
+  assert.equal(waiting.state, "waiting_permission");
+  assert.equal(waiting.pending_permissions.length, 1);
+  const pending = waiting.pending_permissions[0];
+  assert.equal(pending.task_id, waiting.task_id);
+  assert.equal(typeof pending.request_id, "string");
+  assert.equal(pending.kind, "execute");
+  assert.ok(Array.isArray(pending.available_decisions));
+  assert.ok(pending.available_decisions.some((decision) => decision.kind === "allow_always"));
+
+  const inspected = await runtime.handlers.acp_inspect({ task_id: waiting.task_id });
+  assert.equal(inspected.task.state, "waiting_permission");
+  assert.equal(inspected.pending_permissions.length, 1);
+  assert.equal(inspected.pending_permissions[0].request_id, pending.request_id);
+
+  const responded = await runtime.handlers.acp_respond_permission({
+    task_id: waiting.task_id,
+    request_id: pending.request_id,
+    decision: "allow_once",
+    wait_ms: 6000
+  });
+  assert.equal(responded.ok, true, JSON.stringify(responded));
+  assert.equal(responded.applied, true);
+  assert.equal(responded.state, "completed");
+  assert.equal(responded.timed_out, false);
+  assert.deepEqual(responded.pending_permissions, []);
+  assert.match(responded.output_text, /permissions handled/);
+
+  const duplicate = await runtime.handlers.acp_respond_permission({
+    task_id: waiting.task_id,
+    request_id: pending.request_id,
+    decision: "allow_once",
+    wait_ms: 0
+  });
+  assert.equal(duplicate.ok, false);
+  assert.equal(duplicate.error.code, "permission_request_not_found");
+});
+
+test("Codex non-standard CLI creates a task with thread_id and resumes by task_id", async (t) => {
+  const root = tempDir(t, "bac-v2-codex-");
+  const workspace = path.join(root, "workspace");
+  const dataDir = path.join(root, "data");
+  const binDir = path.join(root, "bin");
+  const tracePath = path.join(root, "codex-trace.jsonl");
+  fs.mkdirSync(workspace, { recursive: true });
+  installFakeCli(binDir, "codex", codexWrapperSource());
+  const env = isolatedEnv({
+    PATH: binDir,
+    PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD",
+    FAKE_CODEX_TRACE: tracePath,
+    FAKE_CODEX_THREAD_ID: "thread_e2e_1"
+  });
+  const runtime = createConductorRuntime({ dataDir, env, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+  });
+
+  const first = await runtime.handlers.acp_dispatch({
+    agent_id: "codex",
+    cwd: workspace,
+    prompt: "first codex turn",
+    wait_ms: 8000
+  });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(first.state, "completed");
+  assert.equal(first.external_session_id, "thread_e2e_1");
+  assert.equal(first.output_text, "Hello world");
+
+  const second = await runtime.handlers.acp_dispatch({
+    task_id: first.task_id,
+    prompt: [
+      { type: "text", text: "继续修改" },
+      { type: "resource_link", uri: "file:///workspace/spec.md", name: "spec" }
+    ],
+    wait_ms: 8000
+  });
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.equal(second.state, "completed");
+  assert.equal(second.external_session_id, "thread_e2e_1");
+  assert.notEqual(second.turn_id, first.turn_id);
+  assert.equal(second.output_text, "Hello world");
+
+  const trace = readJsonLines(tracePath);
+  assert.equal(trace.length, 2);
+  assert.deepEqual(trace[0].argv, [
+    "exec", "--json", "--skip-git-repo-check", "-C", workspace, "--sandbox", "workspace-write", "-"
+  ]);
+  assert.deepEqual(trace[1].argv, [
+    "exec", "--json", "--skip-git-repo-check", "-C", workspace, "--sandbox", "workspace-write",
+    "resume", "thread_e2e_1", "-"
+  ]);
+  assert.equal(trace[1].stdin, "继续修改" + LF + "[Resource: spec] (file:///workspace/spec.md)");
+
+  const inspected = await runtime.handlers.acp_inspect({ task_id: first.task_id });
+  assert.equal(inspected.task.driver, "codex");
+  assert.equal(inspected.task.turns.length, 2);
+  assert.deepEqual(inspected.task.turns.map((turn) => turn.turn_index), [1, 2]);
+  assert.ok(inspected.task.turns.every((turn) => turn.state === "completed"));
+});
+
+test("interrupted and forced-cancel tasks require force_resume and then resume the external session", async (t) => {
+  const root = tempDir(t, "bac-v2-resume-");
+  const workspace = path.join(root, "workspace");
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(workspace, { recursive: true });
+  const interruptedDoc = taskDocument({
+    taskId: "task_interrupted_1",
+    workspace,
+    state: "interrupted",
+    externalSessionId: "fake-session-1",
+    updatedAt: "2026-12-19T00:00:05.000Z",
+    turns: [{
+      turn_id: "turn_old_1",
+      turn_index: 1,
+      prompt: "old interrupted prompt",
+      state: "interrupted",
+      stop_reason: null,
+      output_text: "previous output",
+      tool_calls_summary: [],
+      usage: null,
+      error: null,
+      diagnostics: { interrupted_reason: "host_restarted" },
+      forced_cancel: false,
+      started_at: "2026-12-19T00:00:00.000Z",
+      completed_at: "2026-12-19T00:00:05.000Z"
+    }]
+  });
+  const forcedCancelDoc = taskDocument({
+    taskId: "task_forced_cancel_1",
+    workspace,
+    state: "cancelled",
+    externalSessionId: "fake-session-2",
+    updatedAt: "2026-12-19T00:01:05.000Z",
+    turns: [{
+      turn_id: "turn_old_2",
+      turn_index: 1,
+      prompt: "old forced cancel prompt",
+      state: "cancelled",
+      stop_reason: "cancelled",
+      output_text: "",
+      tool_calls_summary: [],
+      usage: null,
+      error: null,
+      diagnostics: { forced_cancel: true },
+      forced_cancel: true,
+      started_at: "2026-12-19T00:01:00.000Z",
+      completed_at: "2026-12-19T00:01:05.000Z"
+    }]
+  });
+  forcedCancelDoc.forced_cancel = true;
+  const missingSessionDoc = taskDocument({
+    taskId: "task_interrupted_nosession",
+    workspace,
+    state: "interrupted",
+    externalSessionId: null,
+    updatedAt: "2026-12-19T00:02:05.000Z",
+    turns: [{
+      turn_id: "turn_old_3",
+      turn_index: 1,
+      prompt: "old no session",
+      state: "interrupted",
+      stop_reason: null,
+      output_text: "",
+      tool_calls_summary: [],
+      usage: null,
+      error: null,
+      diagnostics: { interrupted_reason: "host_restarted" },
+      forced_cancel: false,
+      started_at: "2026-12-19T00:02:00.000Z",
+      completed_at: "2026-12-19T00:02:05.000Z"
+    }]
+  });
+  writeTaskFile(dataDir, interruptedDoc);
+  writeTaskFile(dataDir, forcedCancelDoc);
+  writeTaskFile(dataDir, missingSessionDoc);
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+  });
+
+  const confirmInterrupted = await runtime.handlers.acp_dispatch({
+    task_id: "task_interrupted_1",
+    prompt: "resume after interrupt"
+  });
+  assert.equal(confirmInterrupted.ok, false);
+  assert.equal(confirmInterrupted.error.code, "task_resume_confirmation_required");
+  assert.equal(confirmInterrupted.error.details.task_id, "task_interrupted_1");
+  assert.equal(confirmInterrupted.error.details.external_session_id, "fake-session-1");
+  assert.equal(confirmInterrupted.error.details.lifecycle_state, "interrupted");
+  assert.equal(confirmInterrupted.error.details.forced_cancel, false);
+  assert.equal(confirmInterrupted.error.details.last_turn_summary.turn_id, "turn_old_1");
+
+  const resumed = await runtime.handlers.acp_dispatch({
+    task_id: "task_interrupted_1",
+    prompt: "resume after interrupt",
+    force_resume: true,
+    wait_ms: 8000
+  });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal(resumed.state, "completed");
+  assert.equal(resumed.external_session_id, "fake-session-1");
+  assert.match(resumed.output_text, /hello from fake agent/);
+
+  const confirmForced = await runtime.handlers.acp_dispatch({
+    task_id: "task_forced_cancel_1",
+    prompt: "resume after forced cancel"
+  });
+  assert.equal(confirmForced.ok, false);
+  assert.equal(confirmForced.error.code, "task_resume_confirmation_required");
+  assert.equal(confirmForced.error.details.forced_cancel, true);
+  assert.equal(confirmForced.error.details.lifecycle_state, "cancelled");
+  assert.equal(confirmForced.error.details.external_session_id, "fake-session-2");
+
+  const resumedForced = await runtime.handlers.acp_dispatch({
+    task_id: "task_forced_cancel_1",
+    prompt: "resume after forced cancel",
+    force_resume: true,
+    wait_ms: 8000
+  });
+  assert.equal(resumedForced.ok, true, JSON.stringify(resumedForced));
+  assert.equal(resumedForced.state, "completed");
+  assert.equal(resumedForced.external_session_id, "fake-session-2");
+
+  const missingSession = await runtime.handlers.acp_dispatch({
+    task_id: "task_interrupted_nosession",
+    prompt: "resume without session",
+    force_resume: true
+  });
+  assert.equal(missingSession.ok, false);
+  assert.equal(missingSession.error.code, "external_session_id_missing");
+  assert.equal(missingSession.error.details.task_id, "task_interrupted_nosession");
+
+  const doc = JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", "task_interrupted_1.json"), "utf8"));
+  assert.equal(doc.lifecycle_state, "completed");
+  assert.equal(doc.turns.length, 2);
+  assert.equal(doc.turns[1].turn_index, 2);
+});
+
+test("acp_inspect list_history returns persisted task files ordered by updated_at and skips corrupt files", async (t) => {
+  const root = tempDir(t, "bac-v2-history-");
+  const workspace = path.join(root, "workspace");
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(workspace, { recursive: true });
+  for (const [taskId, updatedAt] of [
+    ["task_hist_a", "2026-12-19T00:00:01.000Z"],
+    ["task_hist_b", "2026-12-19T00:00:03.000Z"],
+    ["task_hist_c", "2026-12-19T00:00:02.000Z"]
+  ]) {
+    writeTaskFile(dataDir, taskDocument({
+      taskId,
+      workspace,
+      state: "completed",
+      externalSessionId: "session-" + taskId,
+      updatedAt,
+      turns: [{
+        turn_id: "turn_" + taskId,
+        turn_index: 1,
+        prompt: "done",
+        state: "completed",
+        stop_reason: "end_turn",
+        output_text: "output-" + taskId,
+        tool_calls_summary: [],
+        usage: null,
+        error: null,
+        diagnostics: null,
+        forced_cancel: false,
+        started_at: updatedAt,
+        completed_at: updatedAt
+      }]
+    }));
+  }
+  fs.writeFileSync(path.join(dataDir, "tasks", "corrupt-task.json"), "{not valid json", "utf8");
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+  });
+
+  const listed = await runtime.handlers.acp_inspect({ list_history: true, limit: 2 });
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  assert.deepEqual(listed.tasks.map((task) => task.task_id), ["task_hist_b", "task_hist_c"]);
+  for (const task of listed.tasks) {
+    assert.equal(task.state, "completed");
+    assert.equal(typeof task.updated_at, "string");
+  }
+
+  const implicitList = await runtime.handlers.acp_inspect({ limit: 10 });
+  assert.equal(implicitList.ok, true, JSON.stringify(implicitList));
+  assert.deepEqual(implicitList.tasks.map((task) => task.task_id), ["task_hist_b", "task_hist_c", "task_hist_a"]);
+
+  const listWithTaskId = await runtime.handlers.acp_inspect({ task_id: "task_hist_a", list_history: true });
+  assert.equal(listWithTaskId.ok, true);
+  assert.ok(Array.isArray(listWithTaskId.tasks));
+
+  const detail = await runtime.handlers.acp_inspect({ task_id: "task_hist_a", include_result: true });
+  assert.equal(detail.ok, true, JSON.stringify(detail));
+  assert.equal(detail.task.task_id, "task_hist_a");
+  assert.equal(detail.result.output_text, "output-task_hist_a");
+
+  const missing = await runtime.handlers.acp_inspect({ task_id: "task_missing_1" });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, "task_not_found");
+});
+
+test("acp_cancel settles pending permissions, stays cancelling until terminal and never reverts to running", async (t) => {
+  const root = tempDir(t, "bac-v2-cancel-");
+  const workspace = path.join(root, "workspace");
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(workspace, { recursive: true });
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+  });
+
+  const waiting = await runtime.handlers.acp_dispatch({
+    command: process.execPath,
+    args: [FAKE_AGENT, "--scenario", "permission-prompt"],
+    cwd: workspace,
+    prompt: "cancel while waiting",
+    permission_mode: "on-request",
+    wait_ms: 6000
+  });
+  assert.equal(waiting.state, "waiting_permission", JSON.stringify(waiting));
+  assert.equal(waiting.pending_permissions.length, 1);
+
+  const cancelled = await runtime.handlers.acp_cancel({ task_id: waiting.task_id, reason: "stop now" });
+  assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+  assert.equal(cancelled.accepted, true);
+  assert.equal(cancelled.already_terminal, false);
+  assert.equal(cancelled.state, "cancelling");
+
+  const repeat = await runtime.handlers.acp_cancel({ task_id: waiting.task_id });
+  assert.equal(repeat.ok, true);
+  assert.equal(repeat.accepted, true);
+  assert.equal(repeat.state, "cancelling");
+
+  const observedStates = new Set();
+  const deadline = Date.now() + 9000;
+  let finalState = null;
+  while (Date.now() < deadline) {
+    const inspected = await runtime.handlers.acp_inspect({ task_id: waiting.task_id, wait_ms: 500, include_result: false });
+    assert.equal(inspected.ok, true, JSON.stringify(inspected));
+    observedStates.add(inspected.task.state);
+    if (TERMINAL.has(inspected.task.state)) {
+      finalState = inspected.task.state;
+      assert.deepEqual(inspected.pending_permissions, []);
+      break;
+    }
+    assert.equal(inspected.task.state === "running", false, "cancelled task must not report running");
+    if (inspected.timed_out === false && inspected.task.state !== "cancelling" && TERMINAL.has(inspected.task.state) === false) {
+      assert.fail("unexpected state during cancel: " + inspected.task.state);
+    }
+  }
+  assert.ok(finalState === "cancelled" || finalState === "unknown", "unexpected final cancel state: " + String(finalState));
+  assert.equal(observedStates.has("running"), false);
+
+  const terminalAgain = await runtime.handlers.acp_cancel({ task_id: waiting.task_id });
+  assert.equal(terminalAgain.ok, true);
+  assert.equal(terminalAgain.accepted, false);
+  assert.equal(terminalAgain.already_terminal, true);
+});

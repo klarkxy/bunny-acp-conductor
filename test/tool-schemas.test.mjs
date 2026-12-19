@@ -5,42 +5,88 @@ import { PROMPT_MAX_BYTES, TOOLS, TOOL_BY_NAME, TOOL_NAMES } from "../src/tool-s
 import { validateToolInput } from "../src/tools.mjs";
 
 const EXPECTED_TOOLS = [
-  "acp_list_agents",
-  "acp_create_task",
-  "acp_follow_up",
-  "acp_get_status",
-  "acp_wait",
-  "acp_list_events",
-  "acp_get_result",
-  "acp_get_transcript",
-  "acp_cancel_task"
+  "acp_discover_agents",
+  "acp_dispatch",
+  "acp_inspect",
+  "acp_respond_permission",
+  "acp_cancel"
 ];
 
-const PROMPT = [{ type: "text", text: "Implement the requested change." }];
+const PROMPT_BLOCKS = [
+  { type: "text", text: "Implement the requested change." },
+  { type: "resource_link", uri: "file:///workspace/notes.txt", name: "notes" }
+];
 
 const VALID_INPUTS = {
-  acp_list_agents: [{}, { include_capabilities: false }],
-  acp_create_task: [{
-    bunny_item_id: "item-1",
-    bunny_task_id: "task-1",
-    agent_profile_id: "example-agent",
-    cwd: "/absolute/path/to/workspace",
-    prompt: PROMPT,
-    idempotency_key: "create-1"
-  }],
-  acp_follow_up: [{
-    task_id: "task-1",
-    prompt: PROMPT,
-    idempotency_key: "follow-1",
-    bunny_item_id: "item-1",
-    bunny_task_id: "task-1"
-  }],
-  acp_get_status: [{ task_id: "task-1", bunny_item_id: "item-1", bunny_task_id: "task-1" }],
-  acp_wait: [{ task_id: "task-1", after_cursor: 0, timeout_ms: 30000 }],
-  acp_list_events: [{ task_id: "task-1", after_cursor: 10, limit: 500 }],
-  acp_get_result: [{ task_id: "task-1", turn_id: "turn-1", cursor: "0", max_chars: 60000 }],
-  acp_get_transcript: [{ task_id: "task-1", turn_id: "turn-1", cursor: "12", limit: 100 }],
-  acp_cancel_task: [{ task_id: "task-1", reason: "user requested" }]
+  acp_discover_agents: [
+    {},
+    {
+      refresh: true,
+      custom_agent: {
+        id: "my-agent",
+        name: "My Agent",
+        driver: "acp",
+        command: "echo",
+        args: ["acp"],
+        env: { MY_AGENT_MODE: "test" }
+      }
+    }
+  ],
+  acp_dispatch: [
+    {
+      agent_id: "opencode",
+      cwd: "/workspace",
+      prompt: "hello",
+      wait_ms: 0,
+      max_chars: 32000,
+      metadata: { bunny_item_id: "item-1", bunny_task_id: "task-1", idempotency_key: "dispatch-1" }
+    },
+    {
+      command: "custom-cli",
+      args: ["--flag"],
+      driver: "codex",
+      cwd: "/workspace",
+      prompt: PROMPT_BLOCKS,
+      permission_mode: "on-request",
+      model: "model-x",
+      mode: "plan",
+      mcp_servers: [{ name: "example", command: "example-mcp" }],
+      wait_ms: 90000,
+      max_chars: 60000
+    },
+    {
+      task_id: "task-1",
+      prompt: "continue",
+      force_resume: true,
+      permission_mode: "readonly",
+      model: null,
+      mode: null,
+      cwd: "/workspace"
+    }
+  ],
+  acp_inspect: [
+    {},
+    { list_history: true, limit: 20 },
+    {
+      task_id: "task-1",
+      list_history: true,
+      limit: 100,
+      wait_ms: 5000,
+      include_events: true,
+      after_cursor: 3,
+      include_result: false,
+      result_cursor: "12",
+      max_chars: 1000
+    }
+  ],
+  acp_respond_permission: [
+    { task_id: "task-1", request_id: "perm_1", decision: "allow_once", wait_ms: 0 },
+    { task_id: "task-1", request_id: "perm_2", decision: "cancel" }
+  ],
+  acp_cancel: [
+    { task_id: "task-1" },
+    { task_id: "task-1", reason: "user requested" }
+  ]
 };
 
 function assertUnifiedError(error, expectedCode) {
@@ -50,14 +96,15 @@ function assertUnifiedError(error, expectedCode) {
   assert.equal(typeof error.message, "string");
   assert.ok(error.message.trim().length > 0);
   assert.equal(typeof error.retryable, "boolean");
-  assert.equal(error.retryable, false);
   assert.equal(typeof error.details, "object");
   assert.ok(error.details !== null && !Array.isArray(error.details));
 }
 
-test("tools/list exposes exactly the nine contract tools with strict object schemas", () => {
+test("tools/list exposes exactly the five v2 contract tools with strict object schemas", () => {
   assert.deepEqual(TOOL_NAMES, EXPECTED_TOOLS);
-  assert.equal(TOOLS.length, 9);
+  assert.equal(TOOLS.length, 5);
+  assert.equal(TOOL_BY_NAME.has("acp_create_task"), false);
+  assert.equal(TOOL_BY_NAME.has("acp_get_status"), false);
   for (const tool of TOOLS) {
     assert.equal(typeof tool.description, "string");
     assert.ok(tool.description.trim().length > 0);
@@ -67,126 +114,168 @@ test("tools/list exposes exactly the nine contract tools with strict object sche
   }
 });
 
-test("tool schemas require the contract fields for creation, follow-up, queries and cancellation", () => {
-  assert.deepEqual([...(TOOL_BY_NAME.get("acp_create_task").inputSchema.required)].sort(), [
-    "agent_profile_id",
-    "bunny_item_id",
-    "bunny_task_id",
-    "cwd",
-    "idempotency_key",
-    "prompt"
-  ]);
-  assert.deepEqual([...(TOOL_BY_NAME.get("acp_follow_up").inputSchema.required)].sort(), [
-    "idempotency_key",
-    "prompt",
+test("tool schemas require the v2 contract fields", () => {
+  assert.deepEqual([...(TOOL_BY_NAME.get("acp_dispatch").inputSchema.required)].sort(), ["prompt"]);
+  assert.deepEqual([...(TOOL_BY_NAME.get("acp_respond_permission").inputSchema.required)].sort(), [
+    "decision",
+    "request_id",
     "task_id"
   ]);
-  for (const name of ["acp_get_status", "acp_wait", "acp_list_events", "acp_get_result", "acp_get_transcript", "acp_cancel_task"]) {
-    const schema = TOOL_BY_NAME.get(name).inputSchema;
-    assert.ok(schema.required.includes("task_id"));
-    assert.ok(Object.prototype.hasOwnProperty.call(schema.properties, "bunny_item_id"));
-    assert.ok(Object.prototype.hasOwnProperty.call(schema.properties, "bunny_task_id"));
+  assert.deepEqual([...(TOOL_BY_NAME.get("acp_cancel").inputSchema.required)].sort(), ["task_id"]);
+  assert.deepEqual(TOOL_BY_NAME.get("acp_discover_agents").inputSchema.required ?? [], []);
+  assert.deepEqual(TOOL_BY_NAME.get("acp_inspect").inputSchema.required ?? [], []);
+  const dispatchProps = TOOL_BY_NAME.get("acp_dispatch").inputSchema.properties;
+  for (const field of [
+    "task_id", "agent_id", "command", "args", "driver", "resume_session_id", "force_resume",
+    "cwd", "prompt", "permission_mode", "model", "mode", "mcp_servers", "wait_ms", "max_chars", "metadata"
+  ]) {
+    assert.ok(Object.prototype.hasOwnProperty.call(dispatchProps, field), "missing dispatch property " + field);
   }
-  assert.deepEqual(TOOL_BY_NAME.get("acp_list_agents").inputSchema.required ?? [], []);
 });
 
-test("valid inputs pass validation for all nine tools", () => {
+test("valid inputs pass validation for all five tools", () => {
   for (const name of EXPECTED_TOOLS) {
     for (const input of VALID_INPUTS[name]) {
       const result = validateToolInput(name, input);
-      assert.equal(result.ok, true, `${name} should accept ${JSON.stringify(input)}`);
+      assert.equal(result.ok, true, name + " should accept " + JSON.stringify(input) + ": " + JSON.stringify(result.error));
       assert.deepEqual(result.value, input);
     }
   }
+  assert.equal(validateToolInput("acp_discover_agents", undefined).ok, true);
+  assert.equal(validateToolInput("acp_inspect", undefined).ok, true);
 });
 
-test("missing required fields and unexpected fields return invalid_params with readable paths", () => {
-  const missing = validateToolInput("acp_create_task", {});
+test("missing required fields, old tool names and unexpected fields return invalid_params", () => {
+  const missing = validateToolInput("acp_dispatch", {});
   assert.equal(missing.ok, false);
   assertUnifiedError(missing.error, ERROR_CODES.INVALID_PARAMS);
-  const paths = missing.error.details.errors.map((item) => item.path);
-  for (const field of ["bunny_item_id", "bunny_task_id", "agent_profile_id", "cwd", "prompt", "idempotency_key"]) {
-    assert.ok(paths.includes(`$.${field}`), `missing path for ${field}: ${paths.join(",")}`);
-  }
-  assert.equal(typeof missing.error.details.errors[0].message, "string");
+  assert.ok(missing.error.details.errors.some((item) => item.path === "$.prompt"));
 
-  const extra = validateToolInput("acp_cancel_task", { task_id: "task-1", unknown_field: true });
+  const respondMissing = validateToolInput("acp_respond_permission", { task_id: "task-1" });
+  assert.equal(respondMissing.ok, false);
+  assertUnifiedError(respondMissing.error, ERROR_CODES.INVALID_PARAMS);
+  const respondPaths = respondMissing.error.details.errors.map((item) => item.path);
+  assert.ok(respondPaths.includes("$.request_id"));
+  assert.ok(respondPaths.includes("$.decision"));
+
+  const extra = validateToolInput("acp_cancel", { task_id: "task-1", unknown_field: true });
   assert.equal(extra.ok, false);
   assertUnifiedError(extra.error, ERROR_CODES.INVALID_PARAMS);
   assert.ok(extra.error.details.errors.some((item) => item.path === "$.unknown_field"));
 
-  const followMissingKey = validateToolInput("acp_follow_up", { task_id: "task-1", prompt: PROMPT });
-  assert.equal(followMissingKey.ok, false);
-  assert.ok(followMissingKey.error.details.errors.some((item) => item.path === "$.idempotency_key"));
+  const legacy = validateToolInput("acp_create_task", {});
+  assert.equal(legacy.ok, false);
+  assertUnifiedError(legacy.error, ERROR_CODES.INVALID_PARAMS);
+  assert.deepEqual(legacy.error.details, { tool: "acp_create_task" });
+
+  const extraMetadata = validateToolInput("acp_dispatch", {
+    prompt: "hello",
+    metadata: { bunny_item_id: "item-1", unexpected: "x" }
+  });
+  assert.equal(extraMetadata.ok, false);
+  assert.ok(extraMetadata.error.details.errors.some((item) => item.path === "$.metadata.unexpected"));
 });
 
-test("ranges, patterns and types are enforced for query and cancellation parameters", () => {
+test("ranges, enums, patterns and types are enforced for all v2 parameters", () => {
   const cases = [
-    ["acp_get_status", { task_id: "" }, "$.task_id"],
-    ["acp_create_task", { ...VALID_INPUTS.acp_create_task[0], agent_profile_id: "Bad_Profile" }, "$.agent_profile_id"],
-    ["acp_create_task", { ...VALID_INPUTS.acp_create_task[0], idempotency_key: "x".repeat(129) }, "$.idempotency_key"],
-    ["acp_wait", { task_id: "task-1", after_cursor: -1 }, "$.after_cursor"],
-    ["acp_wait", { task_id: "task-1", timeout_ms: 30001 }, "$.timeout_ms"],
-    ["acp_list_events", { task_id: "task-1", limit: 0 }, "$.limit"],
-    ["acp_list_events", { task_id: "task-1", limit: 501 }, "$.limit"],
-    ["acp_get_result", { task_id: "task-1", cursor: "abc" }, "$.cursor"],
-    ["acp_get_result", { task_id: "task-1", max_chars: 60001 }, "$.max_chars"],
-    ["acp_get_transcript", { task_id: "task-1", limit: 100.5 }, "$.limit"],
-    ["acp_cancel_task", { task_id: "task-1", reason: "x".repeat(513) }, "$.reason"],
-    ["acp_list_agents", { include_capabilities: "yes" }, "$.include_capabilities"]
+    ["acp_discover_agents", { refresh: "yes" }, "$.refresh"],
+    ["acp_discover_agents", { custom_agent: {} }, "$.custom_agent.command"],
+    ["acp_discover_agents", { custom_agent: { command: "x", extra: 1 } }, "$.custom_agent.extra"],
+    ["acp_dispatch", { prompt: "hello", wait_ms: -1 }, "$.wait_ms"],
+    ["acp_dispatch", { prompt: "hello", wait_ms: 90001 }, "$.wait_ms"],
+    ["acp_dispatch", { prompt: "hello", wait_ms: 1.5 }, "$.wait_ms"],
+    ["acp_dispatch", { prompt: "hello", max_chars: 0 }, "$.max_chars"],
+    ["acp_dispatch", { prompt: "hello", max_chars: 60001 }, "$.max_chars"],
+    ["acp_dispatch", { prompt: "hello", permission_mode: "yolo" }, "$.permission_mode"],
+    ["acp_dispatch", { prompt: "hello", driver: "other" }, "$.driver"],
+    ["acp_dispatch", { prompt: "hello", metadata: { bunny_item_id: "x".repeat(129) } }, "$.metadata.bunny_item_id"],
+    ["acp_dispatch", { prompt: "hello", metadata: { idempotency_key: 5 } }, "$.metadata.idempotency_key"],
+    ["acp_inspect", { limit: 0 }, "$.limit"],
+    ["acp_inspect", { limit: 101 }, "$.limit"],
+    ["acp_inspect", { after_cursor: -1 }, "$.after_cursor"],
+    ["acp_inspect", { wait_ms: 90001 }, "$.wait_ms"],
+    ["acp_inspect", { result_cursor: "abc" }, "$.result_cursor"],
+    ["acp_inspect", { max_chars: 60001 }, "$.max_chars"],
+    ["acp_inspect", { task_id: "" }, "$.task_id"],
+    ["acp_respond_permission", { task_id: "task-1", request_id: "perm_1", decision: "approve" }, "$.decision"],
+    ["acp_respond_permission", { task_id: "task-1", request_id: "perm_1", decision: "allow_once", wait_ms: 90001 }, "$.wait_ms"],
+    ["acp_cancel", { task_id: "task-1", reason: "x".repeat(513) }, "$.reason"]
   ];
   for (const [name, input, expectedPath] of cases) {
     const result = validateToolInput(name, input);
-    assert.equal(result.ok, false, `${name} should reject ${JSON.stringify(input)}`);
+    assert.equal(result.ok, false, name + " should reject " + JSON.stringify(input));
     assertUnifiedError(result.error, ERROR_CODES.INVALID_PARAMS);
-    assert.ok(result.error.details.errors.some((item) => item.path === expectedPath), `expected ${expectedPath} in ${JSON.stringify(result.error.details)}`);
+    assert.ok(
+      result.error.details.errors.some((item) => item.path === expectedPath),
+      "expected " + expectedPath + " in " + JSON.stringify(result.error.details)
+    );
   }
+});
+
+test("acp_dispatch enforces task_id mutual exclusion and follow-up-only force_resume", () => {
+  for (const field of ["agent_id", "command", "args", "driver", "resume_session_id"]) {
+    const value = field === "args" ? ["--x"] : field === "driver" ? "acp" : "x";
+    const result = validateToolInput("acp_dispatch", { task_id: "task-1", prompt: "hello", [field]: value });
+    assert.equal(result.ok, false, "task_id must conflict with " + field);
+    assertUnifiedError(result.error, ERROR_CODES.INVALID_PARAMS);
+    assert.ok(result.error.details.errors.some((item) => item.path === "$." + field));
+  }
+  const forceResume = validateToolInput("acp_dispatch", { prompt: "hello", force_resume: true });
+  assert.equal(forceResume.ok, false);
+  assert.ok(forceResume.error.details.errors.some((item) => item.path === "$.force_resume"));
 });
 
 test("non-object arguments are rejected with invalid_params", () => {
   for (const value of [null, [], "text", 42]) {
-    const result = validateToolInput("acp_list_agents", value);
+    const result = validateToolInput("acp_discover_agents", value);
     assert.equal(result.ok, false);
     assertUnifiedError(result.error, ERROR_CODES.INVALID_PARAMS);
     assert.equal(result.error.details.errors[0].path, "$");
   }
-  const undefinedArgs = validateToolInput("acp_list_agents", undefined);
-  assert.equal(undefinedArgs.ok, true);
 });
 
-test("prompt validation rejects unsupported blocks, empty prompts and oversized prompts with dedicated codes", () => {
-  const base = VALID_INPUTS.acp_create_task[0];
+test("prompt validation accepts strings and content blocks and rejects invalid payloads", () => {
+  const base = { agent_id: "opencode", cwd: "/workspace" };
 
-  const unsupported = validateToolInput("acp_create_task", {
+  const emptyString = validateToolInput("acp_dispatch", { ...base, prompt: "   " });
+  assert.equal(emptyString.ok, false);
+  assertUnifiedError(emptyString.error, ERROR_CODES.INVALID_PARAMS);
+
+  const emptyArray = validateToolInput("acp_dispatch", { ...base, prompt: [] });
+  assert.equal(emptyArray.ok, false);
+  assertUnifiedError(emptyArray.error, ERROR_CODES.INVALID_PARAMS);
+
+  const badType = validateToolInput("acp_dispatch", { ...base, prompt: [{ type: "video", uri: "x" }] });
+  assert.equal(badType.ok, false);
+  assertUnifiedError(badType.error, ERROR_CODES.INVALID_PARAMS);
+
+  const badImage = validateToolInput("acp_dispatch", { ...base, prompt: [{ type: "image", mimeType: "image/png" }] });
+  assert.equal(badImage.ok, false);
+  assert.equal(badImage.error.code, "unsupported_prompt_block");
+
+  const badResourceLink = validateToolInput("acp_dispatch", { ...base, prompt: [{ type: "resource_link" }] });
+  assert.equal(badResourceLink.ok, false);
+  assert.equal(badResourceLink.error.code, "unsupported_prompt_block");
+
+  const image = validateToolInput("acp_dispatch", {
     ...base,
-    prompt: [{ type: "image", data: "AAAA" }]
+    prompt: [{ type: "image", mimeType: "image/png", data: "AAAA" }]
   });
-  assert.equal(unsupported.ok, false);
-  assertUnifiedError(unsupported.error, ERROR_CODES.UNSUPPORTED_CONTENT_BLOCK);
-  assert.deepEqual(unsupported.error.details, { index: 0, type: "image", supported: ["text"] });
+  assert.equal(image.ok, true, JSON.stringify(image.error));
 
-  for (const prompt of [[], [{ type: "text", text: "   " }]]) {
-    const empty = validateToolInput("acp_create_task", { ...base, prompt });
-    assert.equal(empty.ok, false);
-    assertUnifiedError(empty.error, ERROR_CODES.INVALID_PARAMS);
-  }
-
-  const oversized = validateToolInput("acp_follow_up", {
-    task_id: "task-1",
-    idempotency_key: "follow-1",
-    prompt: [{ type: "text", text: "a".repeat(PROMPT_MAX_BYTES + 1) }]
-  });
+  const oversized = validateToolInput("acp_dispatch", { ...base, prompt: "a".repeat(PROMPT_MAX_BYTES + 1) });
   assert.equal(oversized.ok, false);
   assert.equal(oversized.error.code, ERROR_CODES.PROMPT_TOO_LARGE);
   assert.equal(oversized.error.retryable, false);
   assert.equal(oversized.error.details.max_bytes, PROMPT_MAX_BYTES);
   assert.equal(oversized.error.details.actual_bytes, PROMPT_MAX_BYTES + 1);
 
-  const mixed = validateToolInput("acp_create_task", {
+  const oversizedBlocks = validateToolInput("acp_dispatch", {
     ...base,
-    prompt: [{ type: "text", text: "" }, { type: "text", text: "non-empty" }]
+    prompt: [{ type: "text", text: "a".repeat(PROMPT_MAX_BYTES + 1) }]
   });
-  assert.equal(mixed.ok, true);
+  assert.equal(oversizedBlocks.ok, false);
+  assert.equal(oversizedBlocks.error.code, ERROR_CODES.PROMPT_TOO_LARGE);
 });
 
 test("unknown tool names return invalid_params instead of throwing", () => {
@@ -220,39 +309,14 @@ test("error helpers always produce code, message, retryable and details", () => 
   assertUnifiedError(invalid, "invalid_params");
   assert.equal(invalid.details.errors.length, 1);
 
-  const notImpl = notImplemented("acp_wait");
+  const notImpl = notImplemented("acp_cancel");
   assert.equal(notImpl.ok, false);
   assertUnifiedError(notImpl.error, "not_implemented");
-  assert.deepEqual(notImpl.error.details, { tool: "acp_wait" });
+  assert.deepEqual(notImpl.error.details, { tool: "acp_cancel" });
 
   assert.deepEqual(errorResult(invalid), { ok: false, error: invalid });
   assert.throws(() => createError("", "x"), TypeError);
   assert.throws(() => createError("invalid_params", ""), TypeError);
   assert.throws(() => createError("invalid_params", "x", { retryable: "no" }), TypeError);
   assert.throws(() => createError("invalid_params", "x", { details: [] }), TypeError);
-});
-
-test("bunny identifiers enforce the 128-character ADR boundary", () => {
-  const createSchema = TOOL_BY_NAME.get("acp_create_task").inputSchema;
-  assert.equal(createSchema.properties.bunny_item_id.maxLength, 128);
-  assert.equal(createSchema.properties.bunny_task_id.maxLength, 128);
-
-  const base = VALID_INPUTS.acp_create_task[0];
-  for (const field of ["bunny_item_id", "bunny_task_id"]) {
-    const atLimit = validateToolInput("acp_create_task", { ...base, [field]: "x".repeat(128) });
-    assert.equal(atLimit.ok, true, field + " at 128 characters should pass");
-
-    const overLimit = validateToolInput("acp_create_task", { ...base, [field]: "x".repeat(129) });
-    assert.equal(overLimit.ok, false, field + " at 129 characters should fail");
-    assertUnifiedError(overLimit.error, ERROR_CODES.INVALID_PARAMS);
-    assert.ok(overLimit.error.details.errors.some((error) => error.path === "$." + field));
-  }
-
-  const followOverLimit = validateToolInput("acp_follow_up", {
-    ...VALID_INPUTS.acp_follow_up[0],
-    bunny_item_id: "i".repeat(129)
-  });
-  assert.equal(followOverLimit.ok, false);
-  assertUnifiedError(followOverLimit.error, ERROR_CODES.INVALID_PARAMS);
-  assert.ok(followOverLimit.error.details.errors.some((error) => error.path === "$.bunny_item_id"));
 });
