@@ -3,6 +3,7 @@ import path from "node:path";
 import { ERROR_CODES, createError, isPlainObject } from "./errors.mjs";
 import { EVENT_RETENTION_LIMITS } from "./limits.mjs";
 import { resolveDataDir } from "./paths.mjs";
+import { resolveCommandLaunch } from "./exec-resolve.mjs";
 
 export const CONFIG_SCHEMA_VERSION = 1;
 export const PROFILE_ID_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
@@ -101,6 +102,12 @@ function validateEnv(raw, fieldPath, errors) {
     if (validName) normalized[key] = value;
   }
   return normalized;
+}
+
+export function validateEnvConstants(raw, fieldPath = "$.env") {
+  const errors = [];
+  const value = validateEnv(raw, fieldPath, errors);
+  return { ok: errors.length === 0, value, errors };
 }
 
 function validatePermission(raw, fieldPath, errors) {
@@ -213,6 +220,7 @@ function validateProfile(raw, fieldPath, errors, seenIds) {
     "display_name",
     "command",
     "args",
+    "driver",
     "env_passthrough",
     "env",
     "allowed_cwd_roots",
@@ -291,6 +299,15 @@ function validateProfile(raw, fieldPath, errors, seenIds) {
     });
   }
 
+  let driver;
+  if (raw.driver !== undefined) {
+    if (raw.driver !== "acp" && raw.driver !== "codex") {
+      errors.push({ path: `${fieldPath}.driver`, message: 'must be "acp" or "codex"' });
+    } else {
+      driver = raw.driver;
+    }
+  }
+
   const env = validateEnv(raw.env, `${fieldPath}.env`, errors);
 
   let allowedCwdRoots = [];
@@ -314,7 +331,7 @@ function validateProfile(raw, fieldPath, errors, seenIds) {
   const maxConcurrentTurns = validateIntegerRange(raw.max_concurrent_turns, PROFILE_DEFAULTS.max_concurrent_turns, 1, 64, `${fieldPath}.max_concurrent_turns`, errors);
 
   if (errors.length > before) return null;
-  return {
+  const normalized = {
     profile_id: profileId,
     display_name: displayName,
     command,
@@ -327,6 +344,8 @@ function validateProfile(raw, fieldPath, errors, seenIds) {
     setup_timeout_ms: setupTimeoutMs,
     max_concurrent_turns: maxConcurrentTurns
   };
+  if (driver !== undefined) normalized.driver = driver;
+  return normalized;
 }
 
 function validateSettings(raw, errors) {
@@ -492,18 +511,6 @@ export function formatConfigErrors(errors) {
   return errors.map((error) => `${error.path}: ${error.message}`).join("; ");
 }
 
-function getEnvValue(env, name, platform) {
-  if (env === null || typeof env !== "object") return undefined;
-  if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
-  if (platform === "win32") {
-    const lower = name.toLowerCase();
-    for (const key of Object.keys(env)) {
-      if (key.toLowerCase() === lower) return env[key];
-    }
-  }
-  return undefined;
-}
-
 function setEnvValue(target, name, value, platform) {
   if (platform === "win32") {
     const lower = name.toLowerCase();
@@ -514,63 +521,12 @@ function setEnvValue(target, name, value, platform) {
   target[name] = value;
 }
 
-const WINDOWS_NATIVE_EXECUTABLE_EXTENSIONS = new Set([".exe", ".com"]);
-
-export function resolveExecutable(command, { env = process.env, platform = process.platform } = {}) {
-  if (typeof command !== "string" || command.length === 0) return null;
-  const isFile = (candidate) => {
-    try {
-      return fs.statSync(candidate).isFile();
-    } catch {
-      return false;
-    }
-  };
-  const isExecutable = (candidate) => {
-    if (!isFile(candidate)) return false;
-    if (platform === "win32") {
-      return WINDOWS_NATIVE_EXECUTABLE_EXTENSIONS.has(path.extname(candidate).toLowerCase());
-    }
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  };
-
-  if (isAbsolutePath(command)) {
-    const resolved = path.resolve(command);
-    return isExecutable(resolved) ? resolved : null;
+export function resolveExecutable(command, { env = process.env, platform = process.platform, cwd = process.cwd(), args = [] } = {}) {
+  try {
+    return resolveCommandLaunch({ command, args, env, cwd, platform }).resolvedPath;
+  } catch {
+    return null;
   }
-  if (command.includes("/") || command.includes("\\")) return null;
-
-  const pathValue = getEnvValue(env, "PATH", platform);
-  if (typeof pathValue !== "string" || pathValue.trim() === "") return null;
-  const delimiter = platform === "win32" ? ";" : ":";
-  const directories = pathValue
-    .split(delimiter)
-    .map((entry) => entry.trim().replace(/^"(.*)"$/, "$1"))
-    .filter((entry) => entry.length > 0);
-
-  let extensions = [""];
-  if (platform === "win32") {
-    const pathExt = getEnvValue(env, "PATHEXT", platform);
-    const extList = typeof pathExt === "string" && pathExt.trim() !== ""
-      ? pathExt.split(";").map((item) => item.trim()).filter(Boolean)
-      : [".COM", ".EXE", ".BAT", ".CMD"];
-    extensions = ["", ...extList];
-  }
-
-  const tried = new Set();
-  for (const directory of directories) {
-    for (const extension of extensions) {
-      const candidate = path.resolve(directory, `${command}${extension}`);
-      if (tried.has(candidate)) continue;
-      tried.add(candidate);
-      if (isExecutable(candidate)) return candidate;
-    }
-  }
-  return null;
 }
 
 function realPathSync(target) {
@@ -681,10 +637,19 @@ export function prepareLaunchPlan(rawProfile, { cwd, env = process.env, platform
     }
   }
 
-  const resolvedCommand = resolveExecutable(profile.command, { env, platform });
-  if (resolvedCommand === null) {
+  let launch;
+  try {
+    launch = resolveCommandLaunch({
+      command: profile.command,
+      args: profile.args,
+      env,
+      cwd: realCwd,
+      platform
+    });
+  } catch (error) {
+    const reason = error?.code === "invalid_command" ? "command_invalid" : "command_not_found";
     return launchError(ERROR_CODES.AGENT_UNAVAILABLE, "Agent command was not found or is not executable.", {
-      reason: "command_not_found",
+      reason,
       command: profile.command
     });
   }
@@ -695,11 +660,14 @@ export function prepareLaunchPlan(rawProfile, { cwd, env = process.env, platform
     ok: true,
     plan: {
       profile_id: profile.profile_id,
-      command: resolvedCommand,
-      args: [...profile.args],
+      command: launch.spawnCommand,
+      args: [...launch.spawnArgs],
       cwd: realCwd,
       env: childEnv,
-      shell: false
+      shell: false,
+      spawnOptions: { ...launch.spawnOptions },
+      resolvedPath: launch.resolvedPath,
+      shimType: launch.shimType
     }
   };
 }
