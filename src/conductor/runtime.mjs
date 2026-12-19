@@ -1789,7 +1789,8 @@ export class ConductorRuntime {
       const structured = toAcpError(error);
       const existingEntry = this.#connections.get(task.task_id);
       if (existingEntry) await this.#dropConnection(task.task_id, existingEntry);
-      await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured);
+      const preserveActiveChild = store.getTask(task.task_id)?.active_child != null;
+      await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { preserveActiveChild });
       throw this.#withTurnDetails(structured, {
         task_id: task.task_id,
         turn_id: turn.turn_id,
@@ -1836,9 +1837,12 @@ export class ConductorRuntime {
 
   async #captureChildStartTime(pid) {
     if (!Number.isInteger(pid) || pid <= 0) return null;
+    const capture = typeof this.#options.processStartTimeAsync === "function"
+      ? this.#options.processStartTimeAsync
+      : getProcessStartTimeAsync;
     let startedAt = null;
     try {
-      startedAt = await getProcessStartTimeAsync(pid, {
+      startedAt = await capture(pid, {
         platform: this.#platform(),
         timeoutMs: 1500
       });
@@ -2303,7 +2307,8 @@ export class ConductorRuntime {
       const trackedEntry = entry ?? this.#connections.get(task.task_id) ?? null;
       if (trackedEntry) await this.#dropConnection(task.task_id, trackedEntry);
       const snapshot = this.#errorSnapshots.get(error) ?? (trackedEntry ? this.#connectionSnapshot(trackedEntry.connection) : null);
-      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { entry: trackedEntry, snapshot });
+      const preserveActiveChild = store.getTask(task.task_id)?.active_child != null;
+      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { entry: trackedEntry, snapshot, preserveActiveChild });
       const latestTask = store.getTask(task.task_id);
       const latestTurn = store.getTurn(turn.turn_id);
       throw this.#withTurnDetails(structured, {
@@ -2515,7 +2520,7 @@ export class ConductorRuntime {
     return this.#finalizeDispatchDeadline({ store, taskId, turnId, structured, entry, snapshot });
   }
 
-  async #failPreparedTurn(store, taskId, turnId, structured, { entry = null, snapshot = null } = {}) {
+  async #failPreparedTurn(store, taskId, turnId, structured, { entry = null, snapshot = null, preserveActiveChild = false } = {}) {
     try {
       await this.#transitionToTerminal({
         store,
@@ -2524,7 +2529,8 @@ export class ConductorRuntime {
         to: "failed",
         patch: { error: errorObjectForStore(structured), prompt_delivered: false },
         entry,
-        snapshot
+        snapshot,
+        preserveActiveChild
       });
       return true;
     } catch (error) {

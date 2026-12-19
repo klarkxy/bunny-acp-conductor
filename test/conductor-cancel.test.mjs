@@ -1023,6 +1023,175 @@ test("unconfirmed termination keeps active_child so restart recovery can reap th
   assert.equal(recoveredDocument.turns[0].state, "unknown");
 });
 
+test("preparation failure keeps active_child when termination is unconfirmed so restart recovery can reap the child", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "init-hang",
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 1000
+  })]);
+  const originalTerminate = AcpConnection.prototype.terminate;
+  AcpConnection.prototype.terminate = async function patchedUnconfirmedTerminate() {
+    return {
+      confirmed: false,
+      method: "patched_unconfirmed",
+      pid: this.pid,
+      exit_code: null,
+      signal: null,
+      process_alive: true,
+      taskkill_code: null,
+      signal_sent: null
+    };
+  };
+  let runtime = makeRuntime(dataDir);
+  let recoveredRuntime = null;
+  let childPid = null;
+  t.after(async () => {
+    AcpConnection.prototype.terminate = originalTerminate;
+    if (Number.isInteger(childPid) && isProcessAlive(childPid)) {
+      try { process.kill(childPid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    await runtime.close();
+    if (recoveredRuntime) await recoveredRuntime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-prepare-unconfirmed",
+    idempotency_key: "prepare-unconfirmed-create"
+  }));
+  assert.equal(created.ok, false, JSON.stringify(created));
+  assert.equal(created.error.code, "request_timeout");
+  assert.equal(created.error.details.status, "failed");
+  const taskId = created.error.details.task_id;
+  const document = await waitFor(() => {
+    const candidate = readTaskDocument(dataDir, taskId);
+    return candidate?.lifecycle_state === "failed" && candidate?.active_child ? candidate : null;
+  }, { timeoutMs: 5000, description: "failed task keeps active_child without started_at null" });
+  childPid = document.active_child.pid;
+  assert.equal(Number.isInteger(childPid) && childPid > 0, true);
+  assert.equal(isProcessAlive(childPid), true);
+  await runtime.close();
+
+  recoveredRuntime = makeRuntime(dataDir);
+  const store = await recoveredRuntime.open();
+  await waitPidDead(childPid, 6000, "prepare failure orphan killed by recovery");
+  const recoveredTask = store.getTask(taskId);
+  assert.equal(recoveredTask.status, "failed");
+  assert.equal(recoveredTask.active_child, null);
+  const recoveredDocument = readTaskDocument(dataDir, taskId);
+  assert.equal(recoveredDocument.lifecycle_state, "failed");
+  assert.equal(recoveredDocument.active_child, null);
+});
+
+test("follow-up launch failure keeps active_child when termination of the live child is unconfirmed", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const other = path.join(root, "other");
+  fs.mkdirSync(other, { recursive: true });
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "slow-prompt",
+    delayMs: 800,
+    trace,
+    allowedCwdRoots: [workspace]
+  })]);
+  const originalTerminate = AcpConnection.prototype.terminate;
+  const originalClose = AcpConnection.prototype.close;
+  AcpConnection.prototype.terminate = async function patchedUnconfirmedTerminate() {
+    return {
+      confirmed: false,
+      method: "patched_unconfirmed",
+      pid: this.pid,
+      exit_code: null,
+      signal: null,
+      process_alive: true,
+      taskkill_code: null,
+      signal_sent: null
+    };
+  };
+  // Simulate a CLI that does not exit when stdin closes or termination is unconfirmed.
+  AcpConnection.prototype.close = async function patchedClose() {};
+  let runtime = makeRuntime(dataDir);
+  let recoveredRuntime = null;
+  let childPid = null;
+  t.after(async () => {
+    AcpConnection.prototype.terminate = originalTerminate;
+    AcpConnection.prototype.close = originalClose;
+    if (Number.isInteger(childPid) && isProcessAlive(childPid)) {
+      try { process.kill(childPid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    await runtime.close();
+    if (recoveredRuntime) await recoveredRuntime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-follow-plan-unconfirmed",
+    idempotency_key: "follow-plan-unconfirmed-create"
+  }));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const firstChild = await waitActiveChild(dataDir, created.task_id);
+  childPid = firstChild.pid;
+  await waitTaskStatus(runtime.store, created.task_id, "completed", 8000);
+  await waitFor(() => readActiveChild(dataDir, created.task_id) === null, {
+    timeoutMs: 4000,
+    description: "active_child cleared after first turn"
+  });
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    trace,
+    allowedCwdRoots: [other]
+  })]);
+  const failed = await runtime.handlers.acp_follow_up(followArgs(created.task_id, {
+    idempotency_key: "follow-plan-unconfirmed-follow"
+  }));
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(failed.error.code, "cwd_not_allowed");
+  assert.equal(isProcessAlive(childPid), true);
+  const failedDocument = readTaskDocument(dataDir, created.task_id);
+  assert.equal(failedDocument.lifecycle_state, "failed");
+  assert.equal(failedDocument.active_child?.pid, childPid);
+  assert.equal(failedDocument.active_child?.started_at, firstChild.started_at);
+  await runtime.close();
+
+  recoveredRuntime = makeRuntime(dataDir);
+  const store = await recoveredRuntime.open();
+  await waitPidDead(childPid, 6000, "follow-up plan failure orphan killed by recovery");
+  const recoveredTask = store.getTask(created.task_id);
+  assert.equal(recoveredTask.status, "failed");
+  assert.equal(recoveredTask.active_child, null);
+});
+
+test("slow process start-time capture does not consume the setup_timeout_ms budget", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "normal",
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 1000
+  })]);
+  const runtime = makeRuntime(dataDir, {
+    processStartTimeAsync: async () => {
+      await sleep(1300);
+      return new Date(Date.now() - 1300).toISOString();
+    }
+  });
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-slow-capture",
+    idempotency_key: "slow-capture-create"
+  }));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  await waitTaskStatus(runtime.store, created.task_id, "completed", 6000);
+  await waitFor(() => readActiveChild(dataDir, created.task_id) === null, {
+    timeoutMs: 4000,
+    description: "active_child cleared after slow-capture turn"
+  });
+});
+
 test("runtime close reaps the owned process tree and restart recovers interrupted without replay", async (t) => {
   const baseline = getTrackedProcessCount();
   const { root, workspace, dataDir } = setupRoot();

@@ -286,6 +286,59 @@ test("task-store persists one compact JSON file per task and never rewrites it f
   }
 });
 
+test("transitionTurn preserves active_child only with the explicit preserveActiveChild option", async (t) => {
+  const dataDir = tempDir(t);
+  const store = await openStore({ dataDir });
+  try {
+    async function completeTask(key, options) {
+      const created = await store.createTask({
+        agent_profile_id: "example-agent",
+        cwd: dataDir,
+        prompt_sha256: sha("a"),
+        prompt_bytes: 5,
+        prompt_summary: "hello",
+        bunny_item_id: "item-" + key,
+        bunny_task_id: "task-" + key,
+        idempotency_key: "create-" + key
+      });
+      const taskId = created.task.task_id;
+      const turnId = created.turn.turn_id;
+      await store.transitionTask({ task_id: taskId, to: "starting" });
+      await store.bindSession({ task_id: taskId, external_session_id: "sess-" + key });
+      await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatching" });
+      await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatched" });
+      await store.registerActiveChild(taskId, {
+        pid: process.pid,
+        started_at: new Date().toISOString(),
+        command: process.execPath
+      });
+      await store.transitionTurn(
+        { task_id: taskId, turn_id: turnId, to: "completed", patch: { stop_reason: "end_turn" } },
+        options
+      );
+      const task = store.getTask(taskId);
+      const disk = JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", taskId + ".json"), "utf8"));
+      return { task, disk };
+    }
+
+    const preserved = await completeTask("preserve", { preserveActiveChild: true });
+    assert.equal(preserved.task.status, "completed");
+    assert.equal(preserved.task.active_child?.pid, process.pid);
+    assert.equal(preserved.disk.active_child?.pid, process.pid);
+
+    const cleared = await completeTask("clear");
+    assert.equal(cleared.task.active_child, null);
+    assert.equal(cleared.disk.active_child, null);
+
+    await assert.rejects(
+      () => completeTask("invalid", { preserveActiveChild: "yes" }),
+      /Turn transition options are invalid/
+    );
+  } finally {
+    await store.close();
+  }
+});
+
 test("startup recovery validates active_child identity, kills the orphan and marks unfinished tasks interrupted", async (t) => {
   const dataDir = tempDir(t);
   const tasksDir = path.join(dataDir, "tasks");
