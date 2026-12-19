@@ -2,7 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { PermissionPolicy, PermissionController, cancelledDecision } from "../src/permissions.mjs";
+import {
+  DEFAULT_PERMISSION_MODE,
+  PermissionController,
+  PermissionCoordinator,
+  PermissionPolicy,
+  VALID_PERMISSION_MODES,
+  cancelledDecision,
+  isLocationInsideCwd
+} from "../src/permissions.mjs";
 import { createTempDir, removeTempDir } from "./fixtures/acp-test-helpers.mjs";
 
 const allowOnce = (optionId = "allow-once") => ({ optionId, name: "Allow once", kind: "allow_once" });
@@ -1194,4 +1202,544 @@ test("PermissionController keeps the tool-call cache at 512 LRU entries", async 
   const newest = makeContext(953);
   await controller.handleAgentRequest("session/request_permission", permissionParams("sess-lru", "call-512"), newest.context);
   assert.deepEqual(newest.outcomes, [{ outcome: { outcome: "selected", optionId: "allow-once-1" } }]);
+});
+
+function makeTimerHarness() {
+  let nextId = 1;
+  const timers = new Map();
+  const cleared = [];
+  return {
+    setTimeout(fn, ms) {
+      const id = nextId;
+      nextId += 1;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+      cleared.push(id);
+    },
+    fireAll() {
+      for (const [id, timer] of [...timers]) {
+        timers.delete(id);
+        timer.fn();
+      }
+    },
+    activeCount() {
+      return timers.size;
+    },
+    cleared
+  };
+}
+
+test("permission modes expose the four modes and default to workspace-write", (t) => {
+  const root = createTempDir("bac-perm-modes-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  assert.deepEqual([...VALID_PERMISSION_MODES].sort(), ["full-auto", "on-request", "readonly", "workspace-write"]);
+  assert.equal(DEFAULT_PERMISSION_MODE, "workspace-write");
+
+  const defaultPolicy = new PermissionPolicy({}, { cwd: workspace, platform: process.platform });
+  assert.equal(defaultPolicy.mode, "workspace-write");
+  const controller = new PermissionController({
+    profile: {},
+    taskId: "ct_default_mode",
+    cwd: workspace,
+    beforeRespond: () => Promise.resolve()
+  });
+  assert.equal(controller.permissionMode, "workspace-write");
+  assert.throws(
+    () => new PermissionPolicy("unsupported-mode", { cwd: workspace }),
+    (error) => error.code === "invalid_params" && error.details.reason === "config_invalid"
+  );
+  assert.throws(
+    () => new PermissionController({ profile: {}, permissionMode: "unsupported-mode", cwd: workspace }),
+    (error) => error.code === "invalid_params" && error.details.reason === "config_invalid"
+  );
+
+  const newFile = path.join(workspace, "src", "new-file.mjs");
+  const allowed = defaultPolicy.evaluate({
+    cachedToolCall: null,
+    requestToolCall: { kind: "edit", locations: [{ path: newFile }] },
+    options: [allowOnce("allow-new"), rejectOnce("reject-new")]
+  });
+  assert.equal(allowed.decision, "allowed");
+  assert.deepEqual(allowed.outcome, { outcome: "selected", optionId: "allow-new" });
+  assert.equal(allowed.policy, "workspace-write");
+});
+
+test("readonly mode allows only read-only kinds and never upgrades automatic rejects", (t) => {
+  const root = createTempDir("bac-perm-readonly-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const inside = path.join(workspace, "a.txt");
+  const policy = new PermissionPolicy("readonly", { cwd: workspace, platform: process.platform });
+  const options = [allowAlways("a-always"), allowOnce("a-once"), rejectOnce("r-once"), rejectAlways("r-always")];
+
+  for (const kind of ["read", "search", "think"]) {
+    const decision = policy.evaluate({
+      requestToolCall: { kind, locations: [{ path: inside }] },
+      options
+    });
+    assert.equal(decision.decision, "allowed");
+    assert.deepEqual(decision.outcome, { outcome: "selected", optionId: "a-once" });
+  }
+  const allowAlwaysOnly = policy.evaluate({
+    requestToolCall: { kind: "read", locations: [{ path: inside }] },
+    options: [allowAlways("a-always")]
+  });
+  assert.equal(allowAlwaysOnly.decision, "allowed");
+  assert.deepEqual(allowAlwaysOnly.outcome, { outcome: "selected", optionId: "a-always" });
+
+  for (const kind of ["edit", "delete", "move", "execute", "fetch", "other", undefined]) {
+    const requestToolCall = { locations: [{ path: inside }] };
+    if (kind !== undefined) requestToolCall.kind = kind;
+    const decision = policy.evaluate({ requestToolCall, options });
+    assert.equal(decision.decision, "denied", `kind=${String(kind)}`);
+    assert.deepEqual(decision.outcome, { outcome: "selected", optionId: "r-once" });
+  }
+  const onlyRejectAlways = policy.evaluate({
+    requestToolCall: { kind: "edit", locations: [{ path: inside }] },
+    options: [rejectAlways("r-always")]
+  });
+  assert.equal(onlyRejectAlways.decision, "denied");
+  assert.deepEqual(onlyRejectAlways.outcome, { outcome: "cancelled" });
+  assert.equal(onlyRejectAlways.option, null);
+});
+
+test("full-auto selects allow_once then allow_always without extra checks", (t) => {
+  const root = createTempDir("bac-perm-fullauto-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(workspace, { recursive: true });
+  const policy = new PermissionPolicy("full-auto", { cwd: workspace, platform: process.platform });
+
+  const picked = policy.evaluate({
+    requestToolCall: { kind: "execute", locations: [{ path: outside }] },
+    options: [allowAlways("a-always"), allowOnce("a-once"), rejectOnce("r-once")]
+  });
+  assert.equal(picked.decision, "allowed");
+  assert.deepEqual(picked.outcome, { outcome: "selected", optionId: "a-once" });
+  assert.equal(picked.policy, "full-auto");
+
+  const always = policy.evaluate({
+    requestToolCall: { toolCallId: "call-missing-kind" },
+    options: [allowAlways("a-always"), rejectOnce("r-once")]
+  });
+  assert.equal(always.decision, "allowed");
+  assert.deepEqual(always.outcome, { outcome: "selected", optionId: "a-always" });
+
+  const noAllow = policy.evaluate({
+    requestToolCall: { kind: "edit", locations: [{ path: outside }] },
+    options: [rejectOnce("r-once")]
+  });
+  assert.equal(noAllow.decision, "denied");
+  assert.deepEqual(noAllow.outcome, { outcome: "cancelled" });
+});
+
+test("workspace-write mode applies cwd boundaries, destructive command checks and sensitive read blocks", (t) => {
+  const root = createTempDir("bac-perm-wswrite-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  const outside = path.join(root, "outside");
+  const home = path.join(root, "home");
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
+  const inside = path.join(workspace, "a.txt");
+  const sibling = path.join(workspace + "-evil", "a.txt");
+  const policy = new PermissionPolicy({}, {
+    cwd: workspace,
+    platform: process.platform,
+    homeDir: home
+  });
+  const options = [allowOnce("a-once"), rejectOnce("r-once")];
+
+  const read = policy.evaluate({ requestToolCall: { kind: "read", locations: [{ path: inside }] }, options });
+  assert.equal(read.decision, "allowed");
+  const readNoLocations = policy.evaluate({ requestToolCall: { kind: "search" }, options });
+  assert.equal(readNoLocations.decision, "allowed");
+  const sensitiveRead = policy.evaluate({
+    requestToolCall: { kind: "read", locations: [{ path: path.join(home, ".ssh", "id_rsa") }] },
+    options
+  });
+  assert.equal(sensitiveRead.decision, "denied");
+  assert.equal(sensitiveRead.reason, "sensitive_location");
+
+  for (const kind of ["edit", "delete", "move"]) {
+    const insideEdit = policy.evaluate({
+      requestToolCall: { kind, locations: [{ path: path.join(workspace, "new", "file.mjs") }] },
+      options
+    });
+    assert.equal(insideEdit.decision, "allowed", `kind=${kind}`);
+    const outsideEdit = policy.evaluate({
+      requestToolCall: { kind, locations: [{ path: outside }] },
+      options
+    });
+    assert.equal(outsideEdit.decision, "denied");
+    assert.deepEqual(outsideEdit.outcome, { outcome: "selected", optionId: "r-once" });
+    const siblingEdit = policy.evaluate({
+      requestToolCall: { kind, locations: [{ path: sibling }] },
+      options
+    });
+    assert.equal(siblingEdit.decision, "denied");
+    const noLocations = policy.evaluate({ requestToolCall: { kind }, options });
+    assert.equal(noLocations.decision, "denied");
+  }
+
+  const allowedExecute = policy.evaluate({
+    requestToolCall: { kind: "execute", title: "Run npm test", rawInput: { command: "npm test" } },
+    options
+  });
+  assert.equal(allowedExecute.decision, "allowed");
+  for (const command of ["rm -rf /", "rm -rf ~", "mkfs.ext4 /dev/sda1", "dd if=/dev/zero of=/dev/sda"]) {
+    const deniedExecute = policy.evaluate({
+      requestToolCall: { kind: "execute", title: command, rawInput: { command } },
+      options
+    });
+    assert.equal(deniedExecute.decision, "denied", command);
+    assert.equal(deniedExecute.reason, "destructive_command");
+  }
+
+  const fetchInside = policy.evaluate({
+    requestToolCall: { kind: "fetch", locations: [{ path: inside }] },
+    options
+  });
+  assert.equal(fetchInside.decision, "allowed");
+  const fetchOutside = policy.evaluate({
+    requestToolCall: { kind: "fetch", locations: [{ path: outside }] },
+    options
+  });
+  assert.equal(fetchOutside.decision, "denied");
+  const otherNoLocations = policy.evaluate({ requestToolCall: { kind: "other" }, options });
+  assert.equal(otherNoLocations.decision, "allowed");
+  const missingKindNoLocations = policy.evaluate({ requestToolCall: { toolCallId: "call-x" }, options });
+  assert.equal(missingKindNoLocations.decision, "allowed");
+});
+
+test("on-request auto-allows cwd reads and edits and escalates everything else", (t) => {
+  const root = createTempDir("bac-perm-onrequest-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(workspace, { recursive: true });
+  const inside = path.join(workspace, "a.txt");
+  const outsidePath = path.join(outside, "a.txt");
+  const policy = new PermissionPolicy({ permission_mode: "on-request", cwd: workspace }, {
+    platform: process.platform
+  });
+  const options = [allowOnce("a-once"), rejectOnce("r-once")];
+
+  const insideRead = policy.evaluate({ requestToolCall: { kind: "read", locations: [{ path: inside }] }, options });
+  assert.equal(insideRead.decision, "allowed");
+  const noLocationRead = policy.evaluate({ requestToolCall: { kind: "think" }, options });
+  assert.equal(noLocationRead.decision, "allowed");
+  const outsideRead = policy.evaluate({
+    requestToolCall: { kind: "search", locations: [{ path: outsidePath }] },
+    options
+  });
+  assert.equal(outsideRead.decision, "pending");
+
+  const insideEdit = policy.evaluate({
+    requestToolCall: { kind: "edit", locations: [{ path: path.join(workspace, "new", "file.js") }] },
+    options
+  });
+  assert.equal(insideEdit.decision, "allowed");
+  const outsideEdit = policy.evaluate({
+    requestToolCall: { kind: "edit", locations: [{ path: outsidePath }] },
+    options
+  });
+  assert.equal(outsideEdit.decision, "pending");
+  const missingLocationsEdit = policy.evaluate({ requestToolCall: { kind: "edit" }, options });
+  assert.equal(missingLocationsEdit.decision, "pending");
+
+  for (const kind of ["delete", "move", "execute", "fetch", "other", undefined]) {
+    const requestToolCall = { locations: [{ path: inside }] };
+    if (kind !== undefined) requestToolCall.kind = kind;
+    const decision = policy.evaluate({ requestToolCall, options });
+    assert.equal(decision.decision, "pending", `kind=${String(kind)}`);
+    assert.equal(decision.outcome, null);
+  }
+});
+
+function createDirectoryLink(target, linkPath) {
+  if (process.platform === "win32") {
+    fs.symlinkSync(target, linkPath, "junction");
+  } else {
+    fs.symlinkSync(target, linkPath, "dir");
+  }
+}
+
+test("real path boundaries resolve new files and reject symlink escapes in workspace-write and on-request", (t) => {
+  const root = createTempDir("bac-perm-realpath-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(workspace, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(outside, "secret.txt"), "OUTSIDE", "utf8");
+  fs.writeFileSync(path.join(workspace, "inside.txt"), "INSIDE", "utf8");
+  const linkPath = path.join(workspace, "link");
+  createDirectoryLink(outside, linkPath);
+  const escapedNewFile = path.join(linkPath, "created-by-agent.mjs");
+  const insideNewFile = path.join(workspace, "src", "nested", "new-file.mjs");
+
+  assert.equal(isLocationInsideCwd(escapedNewFile, workspace), false);
+  assert.equal(isLocationInsideCwd(insideNewFile, workspace), true);
+  assert.equal(isLocationInsideCwd("src/relative-new.mjs", workspace), true);
+
+  const options = [allowOnce("a-once"), rejectOnce("r-once")];
+  const workspacePolicy = new PermissionPolicy({}, { cwd: workspace, platform: process.platform });
+  const rejected = workspacePolicy.evaluate({
+    requestToolCall: { kind: "edit", locations: [{ path: escapedNewFile }] },
+    options
+  });
+  assert.equal(rejected.decision, "denied");
+  assert.deepEqual(rejected.outcome, { outcome: "selected", optionId: "r-once" });
+  const allowed = workspacePolicy.evaluate({
+    requestToolCall: { kind: "edit", locations: [{ path: insideNewFile }] },
+    options
+  });
+  assert.equal(allowed.decision, "allowed");
+
+  const onRequestPolicy = new PermissionPolicy({ permission_mode: "on-request", cwd: workspace }, {
+    platform: process.platform
+  });
+  const escalated = onRequestPolicy.evaluate({
+    requestToolCall: { kind: "edit", locations: [{ path: escapedNewFile }] },
+    options
+  });
+  assert.equal(escalated.decision, "pending");
+  const insideAuto = onRequestPolicy.evaluate({
+    requestToolCall: { kind: "edit", locations: [{ path: insideNewFile }] },
+    options
+  });
+  assert.equal(insideAuto.decision, "allowed");
+});
+
+test("PermissionController handles uncached request toolCall metadata and merges cached fields", async (t) => {
+  const root = createTempDir("bac-perm-merge-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(workspace, { recursive: true });
+  const inside = path.join(workspace, "new-file.mjs");
+  const outsideFile = path.join(outside, "secret.txt");
+  const events = [];
+  const controller = new PermissionController({
+    profile: {},
+    taskId: "ct_merge",
+    cwd: workspace,
+    platform: process.platform,
+    auditSink: async (event) => { events.push(event); },
+    resolveTurnId: () => "trn_merge",
+    beforeRespond: () => Promise.resolve()
+  });
+
+  const first = makeContext(2001);
+  await controller.handleAgentRequest("session/request_permission", {
+    sessionId: "sess-merge",
+    toolCall: { toolCallId: "call-new", kind: "edit", title: "Create new file", locations: [{ path: inside }] },
+    options: [allowOnce("allow-new"), rejectOnce("reject-new")]
+  }, first.context);
+  assert.deepEqual(first.outcomes, [{ outcome: { outcome: "selected", optionId: "allow-new" } }]);
+  assert.equal(events[0].payload.decision, "allowed");
+  assert.equal(events[0].payload.reason, "workspace_inside_cwd");
+
+  // Request body fields take precedence, while missing fields fall back to the session/update cache.
+  controller.observeSessionUpdate("sess-merge", {
+    sessionUpdate: "tool_call",
+    toolCallId: "call-merged",
+    kind: "edit",
+    title: "Cached edit",
+    locations: [{ path: outsideFile }]
+  });
+  const second = makeContext(2002);
+  await controller.handleAgentRequest("session/request_permission", {
+    sessionId: "sess-merge",
+    toolCall: { toolCallId: "call-merged" },
+    options: [allowOnce("allow-merge"), rejectOnce("reject-merge")]
+  }, second.context);
+  assert.deepEqual(second.outcomes, [{ outcome: { outcome: "selected", optionId: "reject-merge" } }]);
+  assert.equal(events[1].payload.decision, "denied");
+
+  const third = makeContext(2003);
+  await controller.handleAgentRequest("session/request_permission", {
+    sessionId: "sess-merge",
+    toolCall: { toolCallId: "call-merged", kind: "read", locations: [{ path: inside }] },
+    options: [allowOnce("allow-merge-read"), rejectOnce("reject-merge-read")]
+  }, third.context);
+  assert.deepEqual(third.outcomes, [{ outcome: { outcome: "selected", optionId: "allow-merge-read" } }]);
+  assert.equal(events[2].payload.decision, "allowed");
+  assert.equal(events[2].payload.reason, "workspace_read_allowed");
+});
+
+test("PermissionCoordinator queues snapshots, maps manual decisions and clears timers", async (t) => {
+  const root = createTempDir("bac-perm-coord-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const timers = makeTimerHarness();
+  const coordinator = new PermissionCoordinator({
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    now: () => "2026-12-20T00:00:00.000Z"
+  });
+  const states = [];
+  const pending = coordinator.enqueuePendingRequest({
+    taskId: "task-1",
+    turnId: "turn-1",
+    requestId: 41,
+    toolCall: { toolCallId: "call-1", kind: "execute", title: "Run build", locations: [path.join(workspace, "build")] },
+    options: [allowOnce("allow-1")],
+    onStateChange: (state, snapshot) => states.push({ state, snapshot }),
+    timeoutMs: 5000
+  });
+  assert.equal(timers.activeCount(), 1);
+  const listed = coordinator.listPending("task-1");
+  assert.deepEqual(listed, [{
+    request_id: "41",
+    task_id: "task-1",
+    turn_id: "turn-1",
+    tool_call_id: "call-1",
+    kind: "execute",
+    title: "Run build",
+    locations: [path.join(workspace, "build")],
+    available_decisions: [{ option_id: "allow-1", kind: "allow_once", name: "Allow once" }],
+    created_at: "2026-12-20T00:00:00.000Z"
+  }]);
+  assert.deepEqual(coordinator.listPending("task-unknown"), []);
+  assert.equal(states[0].state, "waiting_permission");
+  assert.deepEqual(states[0].snapshot, listed[0]);
+
+  const outcome = coordinator.respond({ taskId: "task-1", requestId: "41", decision: "allow_always" });
+  assert.deepEqual(outcome, { outcome: "selected", optionId: "allow-1" });
+  assert.deepEqual(await pending, { outcome: { outcome: "selected", optionId: "allow-1" } });
+  assert.equal(timers.activeCount(), 0);
+  assert.equal(timers.cleared.length, 1);
+  assert.deepEqual(coordinator.listPending("task-1"), []);
+  assert.deepEqual(states.map((entry) => entry.state), ["waiting_permission", "running"]);
+  assert.equal(states[1].snapshot, null);
+  assert.throws(
+    () => coordinator.respond({ taskId: "task-1", requestId: "41", decision: "allow_once" }),
+    (error) => error.code === "permission_request_not_found"
+  );
+
+  const rejectFallback = coordinator.enqueuePendingRequest({
+    taskId: "task-1",
+    turnId: "turn-1",
+    requestId: 42,
+    toolCall: { toolCallId: "call-2", kind: "execute" },
+    options: [rejectOnce("reject-1")],
+    timeoutMs: 5000
+  });
+  assert.deepEqual(
+    coordinator.respond({ taskId: "task-1", requestId: 42, decision: "reject_always" }),
+    { outcome: "selected", optionId: "reject-1" }
+  );
+  assert.deepEqual(await rejectFallback, { outcome: { outcome: "selected", optionId: "reject-1" } });
+
+  const noReverseFallback = coordinator.enqueuePendingRequest({
+    taskId: "task-1",
+    turnId: "turn-1",
+    requestId: 43,
+    toolCall: { toolCallId: "call-3", kind: "execute" },
+    options: [allowAlways("allow-always-3")],
+    timeoutMs: 5000
+  });
+  assert.deepEqual(
+    coordinator.respond({ taskId: "task-1", requestId: 43, decision: "allow_once" }),
+    { outcome: "cancelled" }
+  );
+  assert.deepEqual(await noReverseFallback, { outcome: { outcome: "cancelled" } });
+
+  const cancelled = coordinator.enqueuePendingRequest({
+    taskId: "task-1",
+    turnId: "turn-1",
+    requestId: 44,
+    toolCall: { toolCallId: "call-4", kind: "execute" },
+    options: [allowOnce("allow-4")],
+    timeoutMs: 5000
+  });
+  assert.deepEqual(
+    coordinator.respond({ taskId: "task-1", requestId: 44, decision: "cancel" }),
+    { outcome: "cancelled" }
+  );
+  assert.deepEqual(await cancelled, { outcome: { outcome: "cancelled" } });
+  assert.equal(timers.activeCount(), 0);
+});
+
+test("PermissionCoordinator timeout rejects once and cancelTaskRequests isolates tasks and timers", async (t) => {
+  const root = createTempDir("bac-perm-coord-timeout-");
+  t.after(() => removeTempDir(root));
+  const timers = makeTimerHarness();
+  const coordinator = new PermissionCoordinator({
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout
+  });
+  const states = [];
+  const timed = coordinator.enqueuePendingRequest({
+    taskId: "task-timeout",
+    turnId: "turn-1",
+    requestId: 61,
+    toolCall: { toolCallId: "call-timeout", kind: "execute" },
+    options: [rejectAlways("reject-always"), rejectOnce("reject-once")],
+    onStateChange: (state) => states.push(state),
+    timeoutMs: 50
+  });
+  assert.equal(timers.activeCount(), 1);
+  timers.fireAll();
+  assert.deepEqual(await timed, { outcome: { outcome: "selected", optionId: "reject-once" } });
+  assert.deepEqual(coordinator.listPending("task-timeout"), []);
+  assert.deepEqual(states, ["waiting_permission", "running"]);
+  assert.equal(timers.activeCount(), 0);
+
+  const noReject = coordinator.enqueuePendingRequest({
+    taskId: "task-timeout",
+    turnId: "turn-1",
+    requestId: 62,
+    toolCall: { toolCallId: "call-timeout-2", kind: "execute" },
+    options: [allowOnce("allow-only")],
+    timeoutMs: 50
+  });
+  timers.fireAll();
+  assert.deepEqual(await noReject, { outcome: { outcome: "cancelled" } });
+
+  const first = coordinator.enqueuePendingRequest({
+    taskId: "task-a",
+    turnId: "turn-a",
+    requestId: 71,
+    toolCall: { toolCallId: "call-a", kind: "execute" },
+    options: [allowOnce("allow-a")],
+    timeoutMs: 5000
+  });
+  const second = coordinator.enqueuePendingRequest({
+    taskId: "task-a",
+    turnId: "turn-a",
+    requestId: 72,
+    toolCall: { toolCallId: "call-a-2", kind: "execute" },
+    options: [allowOnce("allow-a-2")],
+    timeoutMs: 5000
+  });
+  const third = coordinator.enqueuePendingRequest({
+    taskId: "task-b",
+    turnId: "turn-b",
+    requestId: 73,
+    toolCall: { toolCallId: "call-b", kind: "execute" },
+    options: [allowOnce("allow-b")],
+    timeoutMs: 5000
+  });
+  assert.equal(timers.activeCount(), 3);
+  assert.equal(coordinator.cancelTaskRequests("task-a"), 2);
+  assert.deepEqual(await first, { outcome: { outcome: "cancelled" } });
+  assert.deepEqual(await second, { outcome: { outcome: "cancelled" } });
+  assert.equal(timers.activeCount(), 1);
+  assert.deepEqual(coordinator.listPending("task-a"), []);
+  assert.equal(coordinator.listPending("task-b").length, 1);
+  coordinator.respond({ taskId: "task-b", requestId: 73, decision: "allow_once" });
+  assert.deepEqual(await third, { outcome: { outcome: "selected", optionId: "allow-b" } });
+  assert.equal(timers.activeCount(), 0);
 });
