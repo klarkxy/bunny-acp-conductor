@@ -788,9 +788,10 @@ test("CodexDriver preserves caller base args for generic cmd wrappers and append
       ""
     ].join("\n"), "utf8");
     fs.writeFileSync(cmdPath, "@echo off\r\n\"" + process.execPath + "\" \"" + scriptPath + "\" %*\r\n", "utf8");
+    const safeConfig = 'notify = ["python", "-a"]';
     const launchPlan = resolveCommandLaunch({
       command: cmdPath,
-      args: ["--base-marker"],
+      args: ["--base-marker", "--config", safeConfig],
       env: process.env,
       cwd: dir,
       platform: process.platform
@@ -810,12 +811,39 @@ test("CodexDriver preserves caller base args for generic cmd wrappers and append
     assert.equal(result.externalSessionId, "shim-thread");
     const trace = JSON.parse(fs.readFileSync(tracePath, "utf8"));
     assert.ok(trace.argv.includes("--base-marker"));
+    assert.ok(trace.argv.includes("--config"));
+    assert.ok(trace.argv.includes(safeConfig));
     assert.ok(trace.argv.includes("exec"));
     assert.ok(trace.argv.includes("--json"));
     assert.ok(trace.argv.includes("-m"));
     assert.ok(trace.argv.includes("model-shim"));
     assert.equal(trace.argv[trace.argv.length - 1], "-");
     assert.equal(trace.stdin, "shim prompt");
+
+    const rejectedTrace = path.join(dir, "cmd-rejected-trace.json");
+    const rejectedPlan = resolveCommandLaunch({
+      command: cmdPath,
+      args: ["--base-marker", "--config", safeConfig, "--full-auto"],
+      env: process.env,
+      cwd: dir,
+      platform: process.platform
+    });
+    rejectedPlan.env = mergeEnv({ VERIFY_TRACE: rejectedTrace });
+    const rejectedDriver = createAgentDriver({ driver: "codex", launchPlan: rejectedPlan });
+    try {
+      await assert.rejects(
+        rejectedDriver.runTurn({
+          cwd: dir,
+          promptBlocks: normalizePromptBlocks("rejected shim"),
+          externalSessionId: null,
+          permissionMode: "readonly"
+        }),
+        (error) => error.code === "invalid_params" && error.details.reason === "forbidden_flag" && error.details.flag === "--full-auto"
+      );
+      assert.equal(fs.existsSync(rejectedTrace), false);
+    } finally {
+      await rejectedDriver.close();
+    }
   } finally {
     if (driver) await driver.close();
     removeTempDir(dir);
@@ -837,9 +865,10 @@ test("CodexDriver preserves caller base args for generic ps1 wrappers and append
       "[Console]::Out.WriteLine('{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":0,\"cached_input_tokens\":0,\"output_tokens\":0}}')",
       ""
     ].join("\r\n"), "utf8");
+    const safeConfig = 'notify = ["python", "-a"]';
     const launchPlan = resolveCommandLaunch({
       command: ps1Path,
-      args: ["--base-marker"],
+      args: ["--base-marker", "--config", safeConfig],
       env: process.env,
       cwd: dir,
       platform: process.platform
@@ -860,6 +889,8 @@ test("CodexDriver preserves caller base args for generic ps1 wrappers and append
     const trace = JSON.parse(fs.readFileSync(tracePath, "utf8").replace(/^\uFEFF/, ""));
     const argv = Array.isArray(trace.argv) ? trace.argv : [trace.argv];
     assert.ok(argv.includes("--base-marker"));
+    assert.ok(argv.includes("--config"));
+    assert.ok(argv.includes(safeConfig));
     assert.ok(argv.includes("exec"));
     assert.ok(argv.includes("--json"));
     assert.ok(argv.includes("-m"));
@@ -867,6 +898,96 @@ test("CodexDriver preserves caller base args for generic ps1 wrappers and append
     assert.equal(argv[argv.length - 1], "-");
   } finally {
     if (driver) await driver.close();
+    removeTempDir(dir);
+  }
+});
+
+
+test("CodexDriver accepts safe TOML config values containing -a or --full-auto text", async () => {
+  const dir = createTempDir("bac-codex-safe-config-");
+  const values = [
+    'notify = ["python", "-a"]',
+    'notify = ["python", "--full-auto"]',
+    'notify = ["python", "-a", "--full-auto"]'
+  ];
+  try {
+    for (let index = 0; index < values.length; index += 1) {
+      const safeConfig = values[index];
+      const tracePath = path.join(dir, `safe-config-${index}.jsonl`);
+      const launchPlan = {
+        command: process.execPath,
+        args: [fakeCodexPath, "--config", safeConfig],
+        env: mergeEnv({ FAKE_CODEX_TRACE: tracePath })
+      };
+      const driver = createAgentDriver({ driver: "codex", launchPlan });
+      let spawned = null;
+      try {
+        const result = await driver.runTurn({
+          cwd: dir,
+          promptBlocks: normalizePromptBlocks("safe config"),
+          externalSessionId: null,
+          permissionMode: "readonly",
+          onChildSpawned: (info) => { spawned = info; },
+          onSessionUpdate: () => {}
+        });
+        assert.equal(result.stopReason, "end_turn", safeConfig);
+        assert.ok(spawned && spawned.pid > 0, safeConfig);
+        const trace = readJsonLines(tracePath);
+        assert.equal(trace.length, 1, safeConfig);
+        assert.deepEqual(trace[0].argv.slice(0, 3), ["--config", safeConfig, "exec"], safeConfig);
+      } finally {
+        await driver.close();
+      }
+    }
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test("CodexDriver still rejects real forbidden flags adjacent to safe config values", async () => {
+  const dir = createTempDir("bac-codex-adjacent-flags-");
+  const safeConfig = 'notify = ["python", "-a"]';
+  const cases = [
+    ["after config --full-auto", [fakeCodexPath, "--config", safeConfig, "--full-auto"]],
+    ["after config -a", [fakeCodexPath, "--config", safeConfig, "-a", "never"]],
+    ["before config --full-auto", [fakeCodexPath, "--full-auto", "--config", safeConfig]],
+    ["after config -a=", [fakeCodexPath, "--config", safeConfig, "-a=never"]],
+    ["after config -anever", [fakeCodexPath, "--config", safeConfig, "-anever"]]
+  ];
+  try {
+    for (let index = 0; index < cases.length; index += 1) {
+      const [label, args] = cases[index];
+      const tracePath = path.join(dir, `adjacent-${index}.jsonl`);
+      const launchPlan = {
+        command: process.execPath,
+        args,
+        env: mergeEnv({ FAKE_CODEX_TRACE: tracePath })
+      };
+      const driver = createAgentDriver({ driver: "codex", launchPlan });
+      let spawned = false;
+      try {
+        await assert.rejects(
+          driver.runTurn({
+            cwd: dir,
+            promptBlocks: normalizePromptBlocks("adjacent forbidden"),
+            externalSessionId: null,
+            permissionMode: "readonly",
+            onChildSpawned: () => { spawned = true; }
+          }),
+          (error) => {
+            assert.equal(error.code, "invalid_params", label);
+            assert.equal(error.details.reason, "forbidden_flag", label);
+            assert.match(error.details.flag, /full-auto|^-a/, label);
+            return true;
+          }
+        );
+        assert.equal(spawned, false, label);
+        assert.equal(fs.existsSync(tracePath), false, label);
+      } finally {
+        await driver.close();
+      }
+    }
+  } finally {
     removeTempDir(dir);
   }
 });

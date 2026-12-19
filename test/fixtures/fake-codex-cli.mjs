@@ -4,7 +4,9 @@ import { spawn } from "node:child_process";
 const args = process.argv.slice(2);
 const env = process.env;
 const scenario = env.FAKE_CODEX_SCENARIO || "normal";
-const resumeIndex = args.indexOf("resume");
+const execIndex = args.indexOf("exec");
+const codexArgs = execIndex === -1 ? null : args.slice(execIndex);
+const resumeIndex = codexArgs === null ? -1 : codexArgs.indexOf("resume");
 
 function fail(message, code = 2) {
   process.stderr.write(`fake-codex-cli: ${message}\n`);
@@ -12,21 +14,22 @@ function fail(message, code = 2) {
 }
 
 function validateArgs() {
-  for (const arg of args) {
+  if (codexArgs === null) fail("exec subcommand is required");
+  for (const arg of codexArgs) {
     if (arg === "--full-auto" || arg === "-a" || String(arg).startsWith("--full-auto=") || String(arg).startsWith("-a=")) {
       fail(`forbidden flag supplied: ${arg}`);
     }
   }
-  if (args[0] !== "exec") fail("first argument must be exec");
-  if (!args.includes("--json")) fail("--json is required");
-  if (!args.includes("--skip-git-repo-check")) fail("--skip-git-repo-check is required");
-  if (args[args.length - 1] !== "-") fail("stdin prompt marker - must be last");
-  const cIndex = args.indexOf("-C");
-  const sandboxIndex = args.indexOf("--sandbox");
-  if (cIndex === -1 || typeof args[cIndex + 1] !== "string" || args[cIndex + 1].length === 0) {
+  if (codexArgs[0] !== "exec") fail("first codex argument must be exec");
+  if (!codexArgs.includes("--json")) fail("--json is required");
+  if (!codexArgs.includes("--skip-git-repo-check")) fail("--skip-git-repo-check is required");
+  if (codexArgs[codexArgs.length - 1] !== "-") fail("stdin prompt marker - must be last");
+  const cIndex = codexArgs.indexOf("-C");
+  const sandboxIndex = codexArgs.indexOf("--sandbox");
+  if (cIndex === -1 || typeof codexArgs[cIndex + 1] !== "string" || codexArgs[cIndex + 1].length === 0) {
     fail("-C requires a cwd value");
   }
-  const sandboxValue = typeof args[sandboxIndex + 1] === "string" ? args[sandboxIndex + 1] : "";
+  const sandboxValue = typeof codexArgs[sandboxIndex + 1] === "string" ? codexArgs[sandboxIndex + 1] : "";
   if (sandboxIndex === -1 || !["read-only", "workspace-write", "danger-full-access"].includes(sandboxValue)) {
     fail("--sandbox requires a known sandbox mode");
   }
@@ -34,17 +37,17 @@ function validateArgs() {
     if (resumeIndex < cIndex || resumeIndex < sandboxIndex) {
       fail("global options must appear before resume");
     }
-    const threadId = args[resumeIndex + 1];
+    const threadId = codexArgs[resumeIndex + 1];
     if (typeof threadId !== "string" || threadId.length === 0 || threadId === "-") {
       fail("resume requires a thread id");
     }
-    if (args[args.length - 1] !== "-") fail("resume must place stdin marker last");
+    if (codexArgs[codexArgs.length - 1] !== "-") fail("resume must place stdin marker last");
   }
 }
 
 validateArgs();
 
-const resumeId = resumeIndex !== -1 ? args[resumeIndex + 1] : null;
+const resumeId = resumeIndex !== -1 ? codexArgs[resumeIndex + 1] : null;
 const threadId = resumeId || env.FAKE_CODEX_THREAD_ID || "thread_fake_1";
 let input = "";
 

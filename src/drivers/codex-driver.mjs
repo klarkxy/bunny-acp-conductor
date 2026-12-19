@@ -34,6 +34,23 @@ function clipChars(value, maxChars) {
   return text.slice(0, maxChars);
 }
 
+const CODEX_VALUE_OPTIONS = new Set([
+  "-c", "--config",
+  "-i", "--image",
+  "-m", "--model",
+  "-p", "--profile",
+  "-s", "--sandbox",
+  "-a", "--ask-for-approval",
+  "-C", "--cd",
+  "--add-dir",
+  "-o", "--output-last-message",
+  "--output-schema",
+  "--color",
+  "--enable", "--disable",
+  "--local-provider",
+  "resume"
+]);
+
 function isForbiddenCodexFlag(arg) {
   if (typeof arg !== "string") return false;
   if (arg === "--full-auto" || arg.startsWith("--full-auto=")) return true;
@@ -52,26 +69,59 @@ function tokenizeCommandLine(value) {
   return tokens;
 }
 
-function assertNoForbiddenCodexFlags(values, phase) {
-  for (const value of values) {
-    if (typeof value !== "string") continue;
-    if (isForbiddenCodexFlag(value)) {
+function assertNoForbiddenCodexArgv(argv, phase) {
+  let expectsValue = false;
+  for (const token of argv) {
+    if (typeof token !== "string") continue;
+    if (expectsValue) {
+      expectsValue = false;
+      continue;
+    }
+    if (isForbiddenCodexFlag(token)) {
       throw driverError(ERROR_CODES.INVALID_PARAMS, "Forbidden codex exec flag.", {
         reason: "forbidden_flag",
-        flag: value,
+        flag: token,
         phase
       });
     }
-    for (const token of tokenizeCommandLine(value)) {
-      if (isForbiddenCodexFlag(token)) {
-        throw driverError(ERROR_CODES.INVALID_PARAMS, "Forbidden codex exec flag.", {
-          reason: "forbidden_flag",
-          flag: token,
-          phase
-        });
-      }
-    }
+    if (CODEX_VALUE_OPTIONS.has(token)) expectsValue = true;
   }
+}
+
+function assertNoForbiddenCodexCommandLine(commandLine, phase) {
+  assertNoForbiddenCodexArgv(tokenizeCommandLine(commandLine), phase);
+}
+
+function assertNoForbiddenCodexLaunchPlan(launchPlan) {
+  if (!isPlainObject(launchPlan)) return;
+  if (launchPlan.shimType === "cmd-wrapper") {
+    const spawnArgs = Array.isArray(launchPlan.spawnArgs) ? launchPlan.spawnArgs : [];
+    if (spawnArgs.length > 0) {
+      assertNoForbiddenCodexArgv(spawnArgs.slice(0, -1), "launch_plan");
+      const combined = spawnArgs[spawnArgs.length - 1];
+      if (typeof combined === "string") assertNoForbiddenCodexCommandLine(combined, "launch_plan");
+    } else if (Array.isArray(launchPlan.args)) {
+      assertNoForbiddenCodexArgv(launchPlan.args, "launch_plan");
+    }
+  } else if (Array.isArray(launchPlan.spawnArgs)) {
+    assertNoForbiddenCodexArgv(launchPlan.spawnArgs, "launch_plan");
+  } else if (Array.isArray(launchPlan.args)) {
+    assertNoForbiddenCodexArgv(launchPlan.args, "launch_plan");
+  }
+  if (typeof launchPlan.command === "string" && launchPlan.command.length > 0) {
+    assertNoForbiddenCodexCommandLine(launchPlan.command, "launch_plan");
+  }
+}
+
+function assertNoForbiddenCodexSpawnSpec(spawnSpec, launchPlan) {
+  const spawnArgs = Array.isArray(spawnSpec.spawnArgs) ? spawnSpec.spawnArgs : [];
+  if (isPlainObject(launchPlan) && launchPlan.shimType === "cmd-wrapper" && spawnArgs.length > 0) {
+    assertNoForbiddenCodexArgv(spawnArgs.slice(0, -1), "spawn_args");
+    const combined = spawnArgs[spawnArgs.length - 1];
+    if (typeof combined === "string") assertNoForbiddenCodexCommandLine(combined, "spawn_args");
+    return;
+  }
+  assertNoForbiddenCodexArgv(spawnArgs, "spawn_args");
 }
 
 function quoteCmdArgument(value) {
@@ -330,21 +380,13 @@ export class CodexDriver {
     if (typeof model === "string" && model.length > 0) codexArgs.push("-m", model);
     if (resumed) codexArgs.push("resume", externalSessionId);
     codexArgs.push("-");
-    assertNoForbiddenCodexFlags(codexArgs, "codex_args");
+    assertNoForbiddenCodexArgv(codexArgs, "codex_args");
 
     const env = isPlainObject(this._launchPlan?.env) ? this._launchPlan.env : process.env;
     const platform = process.platform;
-    if (isPlainObject(this._launchPlan)) {
-      const baseValues = Array.isArray(this._launchPlan.spawnArgs)
-        ? this._launchPlan.spawnArgs
-        : (Array.isArray(this._launchPlan.args) ? this._launchPlan.args : []);
-      assertNoForbiddenCodexFlags(baseValues, "launch_plan");
-      if (typeof this._launchPlan.command === "string") {
-        assertNoForbiddenCodexFlags([this._launchPlan.command], "launch_plan");
-      }
-    }
+    assertNoForbiddenCodexLaunchPlan(this._launchPlan);
     const spawnSpec = resolveCodexSpawn(this._launchPlan, codexArgs, { cwd, env, platform });
-    assertNoForbiddenCodexFlags(spawnSpec.spawnArgs, "spawn_args");
+    assertNoForbiddenCodexSpawnSpec(spawnSpec, this._launchPlan);
     let child;
     try {
       child = spawn(spawnSpec.spawnCommand, spawnSpec.spawnArgs, {
