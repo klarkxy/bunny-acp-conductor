@@ -403,3 +403,97 @@ test("stdio close during an in-flight follow-up restore waits for the handler, r
   assert.equal(turns[1].prompt_delivered, false);
   assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 1);
 });
+
+test("stdio MCP server exposes acp_cancel_task with asynchronous idempotent cancellation", async (t) => {
+  const root = createTempDir("bac-conductor-mcp-cancel-");
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const dataDir = path.join(root, "data");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const trace = path.join(root, "trace.jsonl");
+  fs.writeFileSync(
+    path.join(dataDir, "config.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      profiles: [makeFakeProfile(workspace, {
+        profileId: "fake-acp",
+        scenario: "cancel-ignored",
+        trace,
+        allowedCwdRoots: [workspace],
+        cancel_grace_ms: 1000
+      })]
+    }, null, 2),
+    "utf8"
+  );
+  const server = startServer({ dataDir });
+  t.after(async () => {
+    if (server.child.exitCode === null) server.child.kill();
+    removeTempDir(root);
+  });
+  server.send({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "0" } }
+  });
+  await server.waitForId(1);
+  server.send({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "acp_create_task",
+      arguments: {
+        bunny_item_id: "item-mcp-cancel",
+        bunny_task_id: "task-mcp-cancel",
+        agent_profile_id: "fake-acp",
+        cwd: workspace,
+        prompt: [{ type: "text", text: "cancel me via mcp" }],
+        idempotency_key: "mcp-cancel-create"
+      }
+    }
+  });
+  const createdResponse = await server.waitForId(2);
+  assert.equal(createdResponse.result.isError, false, JSON.stringify(createdResponse));
+  const created = createdResponse.result.structuredContent;
+  assert.equal(created.ok, true);
+  server.send({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "acp_cancel_task",
+      arguments: { task_id: created.task_id, reason: "mcp cancel" }
+    }
+  });
+  const cancelResponse = await server.waitForId(3);
+  assert.equal(cancelResponse.result.isError, false, JSON.stringify(cancelResponse));
+  const cancel = cancelResponse.result.structuredContent;
+  assert.equal(cancel.ok, true);
+  assert.equal(cancel.accepted, true);
+  assert.equal(cancel.status, "cancelling");
+  assert.equal(cancel.already_terminal, false);
+  await waitFor(() => readStateTask(dataDir, created.task_id)?.status === "cancelled", {
+    timeoutMs: 6000,
+    description: "MCP-cancelled task to reach cancelled"
+  });
+  const turn = readStateTurn(dataDir, created.turn_id);
+  assert.equal(turn.phase, "cancelled");
+  assert.equal(turn.forced_cancel, true);
+  assert.equal(turn.prompt_delivered, "unknown");
+  server.send({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: {
+      name: "acp_cancel_task",
+      arguments: { task_id: created.task_id }
+    }
+  });
+  const repeatResponse = await server.waitForId(4);
+  const repeat = repeatResponse.result.structuredContent;
+  assert.equal(repeat.ok, true);
+  assert.equal(repeat.accepted, false);
+  assert.equal(repeat.already_terminal, true);
+  assert.equal(repeat.status, "cancelled");
+});

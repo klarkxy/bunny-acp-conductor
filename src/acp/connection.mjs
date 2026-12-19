@@ -12,26 +12,27 @@ import {
   validateTransportOptions
 } from "./jsonrpc.mjs";
 import { ByteTailBuffer, truncateTextBytes } from "./text.mjs";
+import { FORCE_TERMINATE_CONFIRM_MS, killProcessTreeSync, terminateProcessTree } from "./process-tree.mjs";
 
 const DEFAULT_STDERR_LIMIT_BYTES = 16384;
 const DEFAULT_GRACEFUL_SHUTDOWN_MS = 2000;
 const DEFAULT_KILL_TIMEOUT_MS = 1000;
 const DEFAULT_EXIT_STREAM_DRAIN_MS = 1000;
 
-const ownedChildren = new Set();
+const ownedChildren = new Map();
 let exitHookInstalled = false;
 
 function installExitHook() {
   if (exitHookInstalled) return;
   exitHookInstalled = true;
   process.once("exit", () => {
-    for (const child of ownedChildren) {
+    for (const [child, meta] of ownedChildren) {
       if (child.exitCode === null && child.signalCode === null) {
-        try {
-          child.kill();
-        } catch {
-          // Best effort during process shutdown.
-        }
+        killProcessTreeSync(meta.pid, {
+          platform: meta.platform,
+          child,
+          timeoutMs: 2000
+        });
       }
     }
   });
@@ -124,6 +125,9 @@ export class AcpConnection {
     this._exitListeners = new Set();
     this._diagnosticListeners = new Set();
     this._closePromise = null;
+    this._processGroup = platform !== "win32";
+    this._forceTerminating = false;
+    this._terminationPromise = null;
     if (typeof onDiagnostic === "function") this._diagnosticListeners.add(onDiagnostic);
 
     let child;
@@ -133,7 +137,8 @@ export class AcpConnection {
         env: plan.env,
         shell: false,
         stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true
+        windowsHide: true,
+        detached: platform !== "win32"
       });
     } catch (error) {
       throw new AcpError(createError(
@@ -168,7 +173,7 @@ export class AcpConnection {
 
     this._child = child;
     this.pid = Number.isInteger(child.pid) ? child.pid : null;
-    ownedChildren.add(child);
+    ownedChildren.set(child, { pid: this.pid, platform });
     installExitHook();
 
     try {
@@ -341,9 +346,15 @@ export class AcpConnection {
 
   _handleStreamClosed() {
     // stdout ended or an oversized line was read: tear down the owned process tree.
-    if (this._state === "closed" || this._state === "exiting" || this._pendingExit || this._closePromise) return;
+    if (this._state === "closed" || this._state === "exiting" || this._pendingExit || this._closePromise || this._forceTerminating) return;
     try {
-      if (this._child.exitCode === null && this._child.signalCode === null) this._child.kill();
+      if (this._child.exitCode === null && this._child.signalCode === null) {
+        killProcessTreeSync(this.pid, {
+          platform: this._launchPlatform,
+          child: this._child,
+          timeoutMs: 2000
+        });
+      }
     } catch {
       // Best effort; the exit event finalizes state.
     }
@@ -504,6 +515,37 @@ export class AcpConnection {
     });
   }
 
+  terminate({ confirmTimeoutMs = FORCE_TERMINATE_CONFIRM_MS } = {}) {
+    if (this._terminationPromise) return this._terminationPromise;
+    this._terminationPromise = this._performTerminate(confirmTimeoutMs);
+    return this._terminationPromise;
+  }
+
+  async _performTerminate(confirmTimeoutMs) {
+    this._forceTerminating = true;
+    if (this._exitInfo) {
+      return {
+        confirmed: true,
+        method: "already_exited",
+        pid: this.pid,
+        exit_code: this._exitInfo.code,
+        signal: this._exitInfo.signal,
+        process_alive: false,
+        taskkill_code: null,
+        signal_sent: null
+      };
+    }
+    if (this._state !== "closed") this._state = "closing";
+    const result = await terminateProcessTree(this.pid, {
+      platform: this._launchPlatform,
+      child: this._child,
+      confirmTimeoutMs,
+      processGroup: this._processGroup,
+      logger: this._logger
+    });
+    return result;
+  }
+
   close({ gracefulMs = this._gracefulShutdownMs, killTimeoutMs = this._killTimeoutMs } = {}) {
     if (this._closePromise) return this._closePromise;
     this._closePromise = this._performClose(gracefulMs, killTimeoutMs);
@@ -531,18 +573,10 @@ export class AcpConnection {
     }
     if (gracefulMs > 0 && await this._waitForExit(gracefulMs)) return;
     if (this._exitInfo) return;
-    try {
-      child.kill();
-    } catch {
-      // Escalate to forced termination / local finalization below.
-    }
-    if (killTimeoutMs > 0 && await this._waitForExit(killTimeoutMs)) return;
+    const termination = await this.terminate({ confirmTimeoutMs: Math.max(250, killTimeoutMs > 0 ? killTimeoutMs : 250) });
     if (this._exitInfo) return;
-    try {
-      child.kill("SIGKILL");
-    } catch {
-      // SIGKILL is not supported on Windows; child.kill() already requested termination.
-    }
+    if (termination.confirmed && await this._waitForExit(500)) return;
+    if (this._exitInfo) return;
     if (await this._waitForExit(250)) return;
     if (this._pendingExit && this._exitConvergePromise) {
       await this._exitConvergePromise;

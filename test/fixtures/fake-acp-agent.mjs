@@ -15,6 +15,16 @@ const stderrBytes = Number(argValue("--stderr-bytes") ?? "0");
 const eventBytes = Number(argValue("--event-bytes") ?? "0");
 const stopReason = argValue("--stop-reason") ?? "end_turn";
 const uniqueSessions = args.includes("--unique-sessions");
+const grandchildPidFile = argValue("--grandchild-pid-file");
+const stayAliveScenarios = new Set([
+  "hang",
+  "init-hang",
+  "prompt-hang",
+  "session-new-hang",
+  "cancel-ignored",
+  "cancel-ignored-updates",
+  "cancel-permission-after-cancel"
+]);
 
 function trace(entry) {
   if (!tracePath) return;
@@ -53,8 +63,20 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-if (scenario === "hang") {
+if (stayAliveScenarios.has(scenario)) {
   setInterval(() => {}, 1000);
+}
+
+if (grandchildPidFile) {
+  const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    stdio: "ignore",
+    windowsHide: true
+  });
+  try {
+    fs.writeFileSync(grandchildPidFile, String(grandchild.pid), "utf8");
+  } catch {
+    // The pid file is a test-only diagnostic channel.
+  }
 }
 
 if (scenario === "grandchild-holds-pipes") {
@@ -77,6 +99,8 @@ let sessionCounter = 0;
 let sessionCwd = "";
 const knownSessions = new Set();
 const pendingClientRequests = new Map();
+let activePrompt = null;
+const cancelScenarioState = { cancelPromptDone: false };
 
 function requestClient(method, params, id) {
   return new Promise((resolve) => {
@@ -110,6 +134,149 @@ async function awaitClientResponse(promise, timeoutMs = 5000) {
     promise,
     delay(timeoutMs).then(() => ({ timeout: true }))
   ]);
+}
+
+function handleSessionCancel() {
+  const current = activePrompt;
+  if (!current) return;
+  activePrompt = null;
+  if (typeof current.onCancel === "function") {
+    try {
+      Promise.resolve(current.onCancel()).catch(() => {});
+    } catch {
+      // Cancel handlers are test-only scenario logic.
+    }
+  }
+}
+
+async function runCancelPrompt(id, promptSessionId) {
+  const finish = (message) => {
+    send(message);
+  };
+  const respondResult = (value) => finish({ jsonrpc: "2.0", id, result: { stopReason: value } });
+  const respondError = (code, message) => finish({ jsonrpc: "2.0", id, error: { code, message } });
+  if (scenario === "cancel-responsive") {
+    notify("session/update", {
+      sessionId: promptSessionId,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-pending-1",
+        kind: "read",
+        status: "pending",
+        title: "Read notes.txt",
+        locations: [{ path: sessionCwd + "/notes.txt" }]
+      }
+    });
+    notify("session/update", {
+      sessionId: promptSessionId,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-completed-1",
+        kind: "read",
+        status: "completed",
+        title: "Read done.txt",
+        locations: [{ path: sessionCwd + "/done.txt" }]
+      }
+    });
+    requestClient("session/request_permission", {
+      sessionId: promptSessionId,
+      toolCall: { toolCallId: "call-pending-1", kind: "read", locations: [{ path: sessionCwd + "/notes.txt" }] },
+      options: [{ optionId: "allow-once-c1", name: "Allow once", kind: "allow_once" }]
+    }, 871);
+  } else if (scenario === "cancel-ignored" || scenario === "cancel-ignored-updates" || scenario === "cancel-permission-after-cancel") {
+    notify("session/update", {
+      sessionId: promptSessionId,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-ignored-1",
+        kind: "read",
+        status: "in_progress",
+        title: "Long read",
+        locations: [{ path: sessionCwd + "/notes.txt" }]
+      }
+    });
+  }
+  await new Promise((resolve) => {
+    activePrompt = {
+      id,
+      sessionId: promptSessionId,
+      onCancel: () => {
+        if (scenario === "cancel-responsive") {
+          notify("session/update", {
+            sessionId: promptSessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "cancel acknowledged" } }
+          });
+          respondResult("cancelled");
+          cancelScenarioState.cancelPromptDone = true;
+          const lateDelay = delayMs > 0 ? delayMs : 40;
+          setTimeout(() => {
+            notify("session/update", {
+              sessionId: promptSessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "late after cancel response" } }
+            });
+          }, lateDelay);
+          resolve();
+          return;
+        }
+        if (scenario === "cancel-end-turn") {
+          respondResult("end_turn");
+          cancelScenarioState.cancelPromptDone = true;
+          resolve();
+          return;
+        }
+        if (scenario === "cancel-error") {
+          respondError(-32602, "Invalid params");
+          cancelScenarioState.cancelPromptDone = true;
+          resolve();
+          return;
+        }
+        if (scenario === "cancel-error-cancelled") {
+          respondError(-32800, "Request cancelled");
+          cancelScenarioState.cancelPromptDone = true;
+          resolve();
+          return;
+        }
+        if (scenario === "cancel-crash") {
+          process.exit(9);
+        }
+        if (scenario === "cancel-ignored") {
+          notify("session/update", {
+            sessionId: promptSessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "cancel ignored" } }
+          });
+          return;
+        }
+        if (scenario === "cancel-ignored-updates") {
+          notify("session/update", {
+            sessionId: promptSessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "cancel received before grace" } }
+          });
+          const updateDelay = delayMs > 0 ? delayMs : 1100;
+          setTimeout(() => {
+            notify("session/update", {
+              sessionId: promptSessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "update after force start" } }
+            });
+          }, updateDelay);
+          return;
+        }
+        if (scenario === "cancel-permission-after-cancel") {
+          setTimeout(() => {
+            send({
+              jsonrpc: "2.0",
+              id: 872,
+              method: "session/request_permission",
+              params: {
+                sessionId: promptSessionId,
+                toolCall: { toolCallId: "call-ignored-1", kind: "read", locations: [{ path: sessionCwd + "/notes.txt" }] },
+                options: [{ optionId: "reject-once-late", name: "Reject once", kind: "reject_once" }]
+              }
+            });
+          }, 30);
+        }
+      }
+    };
+  });
 }
 
 function initializeResponse() {
@@ -169,6 +336,7 @@ async function handleMessage(message) {
   const isRequest = id !== undefined && id !== null;
 
   if (method === "initialize") {
+    if (scenario === "init-hang") return;
     if (scenario === "exit-after-init-response") {
       const response = initializeResponse();
       writeAndExit({ jsonrpc: "2.0", id, result: response.result }, 0);
@@ -219,6 +387,7 @@ async function handleMessage(message) {
   }
 
   if (method === "session/new") {
+    if (scenario === "session-new-hang") return;
     if (scenario === "auth-required-session-new") {
       sendError(id, -32000, "Authentication required");
       return;
@@ -313,6 +482,17 @@ async function handleMessage(message) {
 
   if (method === "session/prompt") {
     const activeSessionId = params?.sessionId;
+    if (scenario === "prompt-hang") {
+      await new Promise(() => {});
+      return;
+    }
+    if (scenario === "cancel-responsive" || scenario === "cancel-end-turn" || scenario === "cancel-error" || scenario === "cancel-error-cancelled" || scenario === "cancel-crash" || scenario === "cancel-ignored" || scenario === "cancel-ignored-updates" || scenario === "cancel-permission-after-cancel") {
+      const reusable = scenario === "cancel-responsive" || scenario === "cancel-end-turn" || scenario === "cancel-error" || scenario === "cancel-error-cancelled";
+      if (!(reusable && cancelScenarioState.cancelPromptDone)) {
+        await runCancelPrompt(id, activeSessionId);
+        return;
+      }
+    }
     if (scenario === "no-updates") {
       sendResult(id, { stopReason });
       return;
@@ -773,10 +953,15 @@ rl.on("line", (line) => {
     trace({ direction: "received", message });
     return;
   }
+  if (message && typeof message === "object" && message.method === "session/cancel") {
+    trace({ direction: "received", message });
+    handleSessionCancel();
+    return;
+  }
   chain = chain.then(() => handleMessage(message)).catch(() => {});
 });
 rl.on("close", () => {
-  if (scenario === "hang") return;
+  if (stayAliveScenarios.has(scenario)) return;
   process.stdout.write("", () => {
     process.exit(0);
   });

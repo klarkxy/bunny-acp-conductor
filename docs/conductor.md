@@ -49,7 +49,7 @@
 - **跨 task 并行**：不同 task 各自拥有独立子进程与外部会话；同一 profile 的非终态 turn 数量在 `createTask`/`followUp` 事务内按 `max_concurrent_turns` 原子校验，超过返回 `profile_concurrency_limit`，不排队、不自动重试。
 - **崩溃与不重放**：进程崩溃后由存储启动恢复把 `dispatching`/`dispatched` 且无终态结果的 turn 置为 `interrupted`（`prompt_delivered=unknown`）；`prepared` 且未接受取消的 turn 置为 `failed`（`prompt_delivered=false`）。重试同创建幂等键返回已恢复状态；新续派键返回 `task_not_followable`；任何路径都不自动重放 prompt。
 - **prompt 内容**：首版仅接受 `text` 块（至少一个非空块、合并文本 ≤256 KiB）；其他内容块（含 `image`、`audio`、`resource`、`resource_link`）返回 `unsupported_content_block`，并在能力校验中记录对应 `promptCapabilities` 探测结果。
-- **结果与事件**：本 Issue 只落库 turn 基础状态与请求记录；归一化事件流、状态查询/等待工具由 Issue #7 实现，终态结果分页与取消/超时收尾分别由后续 Issue 实现。
+- **结果与事件**：本 Issue 只落库 turn 基础状态与请求记录；归一化事件流、状态查询/等待工具由 Issue #7 实现，取消、超时收尾与进程树回收由 Issue #9 实现（见 [cancellation.md](./cancellation.md)），终态结果分页由 Issue #8 实现。
 
 ## 定向测试
 

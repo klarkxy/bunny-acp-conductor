@@ -1791,7 +1791,11 @@ export class ConductorStore {
           task.updated_at = now;
         }
       } else if (to === "unknown") {
-        requireTaskStatus(["starting", "running", "cancelling"], "unknown_requires_starting_running_or_cancelling_task");
+        if (from === "prepared") {
+          requireTaskStatus(["cancelling"], "prepared_unknown_requires_cancelling_task");
+        } else {
+          requireTaskStatus(["starting", "running", "cancelling"], "unknown_requires_starting_running_or_cancelling_task");
+        }
         rejectForcedCancel();
         rejectNullTerminalFields();
         if (patch.prompt_delivered !== undefined && patch.prompt_delivered !== "unknown") {

@@ -64,7 +64,7 @@ export const TASK_TRANSITIONS = Object.freeze({
 });
 
 export const TURN_TRANSITIONS = Object.freeze({
-  prepared: Object.freeze(["dispatching", "failed", "cancelled"]),
+  prepared: Object.freeze(["dispatching", "failed", "cancelled", "unknown"]),
   dispatching: Object.freeze(["dispatched", "unknown"]),
   dispatched: Object.freeze(["completed", "cancelled", "failed", "unknown"]),
   completed: Object.freeze([]),

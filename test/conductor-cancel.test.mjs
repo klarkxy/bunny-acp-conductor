@@ -1,0 +1,1263 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { createConductorRuntime } from "../src/conductor/runtime.mjs";
+import { createLogger } from "../src/log.mjs";
+import { AcpConnection, getTrackedProcessCount } from "../src/acp/index.mjs";
+import { openStore } from "../src/store.mjs";
+import { computeRequestFingerprint } from "../src/store/domain.mjs";
+import { getProcessStartTime } from "../src/store/process-info.mjs";
+import {
+  createTempDir,
+  removeTempDir,
+  makeFakeProfile,
+  readTrace,
+  waitFor,
+  sleep,
+  isProcessAlive,
+  createLogCapture
+} from "./fixtures/acp-test-helpers.mjs";
+
+const silentLogger = createLogger({ stream: { write() { return true; } } });
+
+function writeConfig(dataDir, profiles, settings) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const config = { schemaVersion: 1, profiles };
+  if (settings !== undefined) config.settings = settings;
+  fs.writeFileSync(path.join(dataDir, "config.json"), JSON.stringify(config, null, 2), "utf8");
+}
+
+function setupRoot(prefix = "bac-cancel-") {
+  const root = createTempDir(prefix);
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const dataDir = path.join(root, "data");
+  return { root, workspace, dataDir };
+}
+
+function makeRuntime(dataDir, options = {}) {
+  return createConductorRuntime({ dataDir, logger: silentLogger, ...options });
+}
+
+function createArgs(workspace, overrides = {}) {
+  return {
+    bunny_item_id: "item-1",
+    bunny_task_id: "task-1",
+    agent_profile_id: "fake-acp",
+    cwd: workspace,
+    prompt: [{ type: "text", text: "hello" }],
+    idempotency_key: "create-1",
+    ...overrides
+  };
+}
+
+function followArgs(taskId, overrides = {}) {
+  return {
+    task_id: taskId,
+    prompt: [{ type: "text", text: "follow up" }],
+    idempotency_key: "follow-1",
+    ...overrides
+  };
+}
+
+async function waitTaskStatus(store, taskId, status, timeoutMs = 8000) {
+  await waitFor(() => store.getTask(taskId)?.status === status, {
+    timeoutMs,
+    description: "task " + taskId + " status " + status
+  });
+  return store.getTask(taskId);
+}
+
+async function waitTurnPhase(store, turnId, phase, timeoutMs = 8000) {
+  await waitFor(() => store.getTurn(turnId)?.phase === phase, {
+    timeoutMs,
+    description: "turn " + turnId + " phase " + phase
+  });
+  return store.getTurn(turnId);
+}
+
+async function collectEvents(runtime, taskId) {
+  const events = [];
+  let afterCursor = 0;
+  for (let pageIndex = 0; pageIndex < 50; pageIndex += 1) {
+    const page = await runtime.handlers.acp_list_events({ task_id: taskId, after_cursor: afterCursor, limit: 500 });
+    assert.equal(page.ok, true, JSON.stringify(page));
+    events.push(...page.events);
+    if (!page.has_more) break;
+    afterCursor = page.next_cursor;
+  }
+  return events;
+}
+
+function registryPath(dataDir) {
+  return path.join(dataDir, "store", "processes.json");
+}
+
+function readRegistry(dataDir) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(registryPath(dataDir), "utf8"));
+    return parsed && typeof parsed.processes === "object" ? parsed.processes : {};
+  } catch {
+    return {};
+  }
+}
+
+async function waitRegistryRecord(dataDir, taskId, { timeoutMs = 5000, requireStartedAt = true } = {}) {
+  let record = null;
+  await waitFor(() => {
+    const processes = readRegistry(dataDir);
+    const candidate = processes[taskId];
+    if (!candidate || !Number.isInteger(candidate.pid)) return false;
+    if (requireStartedAt && typeof candidate.started_at !== "string") return false;
+    record = candidate;
+    return true;
+  }, { timeoutMs, description: "process registry record for " + taskId });
+  return record;
+}
+
+async function waitPidDead(pid, timeoutMs = 5000, description = "pid " + pid + " dead") {
+  await waitFor(() => !isProcessAlive(pid), { timeoutMs, description });
+}
+
+function readPidFile(pidFile) {
+  try {
+    const value = Number(fs.readFileSync(pidFile, "utf8").trim());
+    return Number.isInteger(value) && value > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function spawnSleeper() {
+  return spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    stdio: "ignore",
+    windowsHide: true
+  });
+}
+
+test("acp_cancel_task confirms cancellation, premarks unfinished tool calls and keeps the session usable", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-responsive",
+    trace,
+    uniqueSessions: true,
+    env: { CANCEL_SAMPLE: "cancel-exact-secret" },
+    allowedCwdRoots: [workspace]
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-responsive",
+    idempotency_key: "responsive-create"
+  }));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  await waitFor(async () => {
+    const events = await collectEvents(runtime, created.task_id);
+    return events.some((event) => event.type === "tool_call" && event.payload?.toolCallId === "call-pending-1");
+  }, { timeoutMs: 5000, description: "fake cancel-responsive prompt ready" });
+
+  const cancelled = await runtime.handlers.acp_cancel_task({
+    task_id: created.task_id,
+    bunny_item_id: "item-1",
+    bunny_task_id: "task-responsive",
+    reason: "operator stop cancel-exact-secret token=rawSecret123"
+  });
+  assert.equal(cancelled.ok, true, JSON.stringify(cancelled));
+  assert.equal(cancelled.accepted, true);
+  assert.equal(cancelled.status, "cancelling");
+  assert.equal(cancelled.already_terminal, false);
+  assert.equal(typeof cancelled.cancel_requested_at, "string");
+  assert.equal(cancelled.cancel_grace_ms, 10000);
+
+  const task = await waitTaskStatus(runtime.store, created.task_id, "cancelled");
+  const turn = runtime.store.getTurn(created.turn_id);
+  assert.equal(turn.phase, "cancelled");
+  assert.equal(turn.forced_cancel, false);
+  assert.equal(turn.stop_reason, "cancelled");
+  assert.equal(turn.prompt_delivered, true);
+  assert.equal(turn.error, null);
+  assert.equal(task.prompt_delivered, true);
+  assert.equal(task.last_error, null);
+  assert.equal(typeof task.cancel_requested_at, "string");
+
+  await waitFor(async () => {
+    const events = await collectEvents(runtime, created.task_id);
+    return events.some((event) => event.payload?.content?.text === "late after cancel response");
+  }, { timeoutMs: 4000, description: "late update after cancelled response" });
+
+  const events = await collectEvents(runtime, created.task_id);
+  const requested = events.find((event) => event.type === "cancel_requested");
+  assert.ok(requested, "cancel_requested event must exist");
+  assert.equal(requested.turn_id, created.turn_id);
+  assert.equal(requested.late, false);
+  assert.equal(typeof requested.payload.reason, "string");
+  assert.equal(requested.payload.reason.includes("cancel-exact-secret"), false);
+  assert.equal(requested.payload.reason.includes("rawSecret123"), false);
+  assert.match(requested.payload.reason, /\[REDACTED\]/);
+  assert.equal(requested.payload.cancel_grace_ms, 10000);
+
+  const premarked = events.filter((event) => event.type === "tool_call_update" && event.payload?.premarked === true);
+  assert.equal(premarked.length, 1, JSON.stringify(premarked));
+  assert.equal(premarked[0].payload.toolCallId, "call-pending-1");
+  assert.equal(premarked[0].payload.status, "cancelled");
+  assert.equal(premarked[0].turn_id, created.turn_id);
+  assert.equal(premarked[0].late, false);
+  assert.equal(events.some((event) => event.payload?.toolCallId === "call-completed-1" && event.payload?.status === "cancelled"), false);
+
+  const late = events.find((event) => event.payload?.content?.text === "late after cancel response");
+  assert.equal(late.late, true);
+  assert.equal(late.turn_id, null);
+  assert.equal(runtime.store.getTask(created.task_id).status, "cancelled");
+
+  const eventCount = events.length;
+  const repeat = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(repeat.ok, true);
+  assert.equal(repeat.accepted, false);
+  assert.equal(repeat.already_terminal, true);
+  assert.equal(repeat.status, "cancelled");
+  await sleep(40);
+  assert.equal((await collectEvents(runtime, created.task_id)).length, eventCount);
+  assert.equal(readTrace(trace).filter((message) => message.method === "session/cancel").length, 1);
+
+  const missing = await runtime.handlers.acp_cancel_task({ task_id: "ct_missing" });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, "task_not_found");
+  const mismatch = await runtime.handlers.acp_cancel_task({ task_id: created.task_id, bunny_item_id: "other-item" });
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.error.code, "task_mapping_mismatch");
+
+  const followed = await runtime.handlers.acp_follow_up(followArgs(created.task_id, {
+    prompt: [{ type: "text", text: "hello after cancel" }],
+    idempotency_key: "responsive-follow"
+  }));
+  assert.equal(followed.ok, true, JSON.stringify(followed));
+  assert.equal(followed.external_session_id, created.external_session_id);
+  assert.equal(followed.status, "running");
+  const secondTurn = await waitTurnPhase(runtime.store, followed.turn_id, "completed");
+  assert.equal(secondTurn.stop_reason, "end_turn");
+  const messages = readTrace(trace);
+  assert.equal(messages.filter((message) => message.method === "initialize").length, 1);
+  assert.equal(messages.filter((message) => message.method === "session/new").length, 1);
+  assert.equal(messages.filter((message) => message.method === "session/prompt").length, 2);
+  assert.equal(messages.filter((message) => message.method === "session/cancel").length, 1);
+});
+
+test("repeated cancel is idempotent while an ignoring agent is force-terminated with its process tree and diagnostics", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  const grandchildPidFile = path.join(root, "grandchild.pid");
+  const capture = createLogCapture();
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-ignored",
+    trace,
+    grandchildPidFile,
+    allowedCwdRoots: [workspace],
+    cancel_grace_ms: 1000
+  })]);
+  const runtime = createConductorRuntime({ dataDir, logger: createLogger({ stream: capture.stream }) });
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-ignored",
+    idempotency_key: "ignored-create"
+  }));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  await waitFor(async () => {
+    const events = await collectEvents(runtime, created.task_id);
+    return events.some((event) => event.type === "tool_call" && event.payload?.toolCallId === "call-ignored-1");
+  }, { timeoutMs: 5000, description: "fake cancel-ignored prompt ready" });
+  const record = await waitRegistryRecord(dataDir, created.task_id);
+  const grandchildPid = await waitFor(() => readPidFile(grandchildPidFile), { timeoutMs: 4000, description: "grandchild pid file" });
+  assert.equal(isProcessAlive(record.pid), true);
+  assert.equal(isProcessAlive(grandchildPid), true);
+
+  const first = await runtime.handlers.acp_cancel_task({ task_id: created.task_id, reason: "stop ignoring" });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(first.accepted, true);
+  assert.equal(first.status, "cancelling");
+  assert.equal(first.already_terminal, false);
+  assert.equal(first.cancel_grace_ms, 1000);
+  const second = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(second.ok, true);
+  assert.equal(second.status, "cancelling");
+  assert.equal(second.already_terminal, false);
+
+  const task = await waitTaskStatus(runtime.store, created.task_id, "cancelled", 9000);
+  const turn = runtime.store.getTurn(created.turn_id);
+  assert.equal(turn.phase, "cancelled");
+  assert.equal(turn.forced_cancel, true);
+  assert.equal(turn.prompt_delivered, "unknown");
+  assert.equal(turn.stop_reason, null);
+  assert.equal(turn.reason, "cancel_grace_expired");
+  assert.equal(task.prompt_delivered, "unknown");
+  assert.equal(task.last_error, null);
+
+  await waitPidDead(record.pid, 4000, "agent pid dead after forced cancel");
+  await waitPidDead(grandchildPid, 4000, "grandchild pid dead after forced cancel");
+  await waitFor(() => !readRegistry(dataDir)[created.task_id], { timeoutMs: 3000, description: "process registry record removed" });
+
+  const events = await collectEvents(runtime, created.task_id);
+  const diagnostics = events.find((event) => event.type === "cancel_diagnostics");
+  assert.ok(diagnostics, "cancel_diagnostics event must exist");
+  assert.equal(diagnostics.payload.outcome, "cancelled");
+  assert.equal(diagnostics.payload.forced_cancel, true);
+  assert.equal(diagnostics.payload.prompt_delivered, "unknown");
+  assert.equal(diagnostics.payload.reason, "cancel_grace_expired");
+  assert.equal(diagnostics.payload.grace_ms, 1000);
+  assert.equal(diagnostics.payload.forced_termination.confirmed, true);
+  assert.equal(diagnostics.payload.forced_termination.pid, record.pid);
+  assert.equal(diagnostics.payload.forced_termination.process_alive, false);
+  assert.equal(typeof diagnostics.payload.forced_termination.stderr_summary, "object");
+  const ignored = events.find((event) => event.payload?.content?.text === "cancel ignored");
+  assert.ok(ignored);
+  assert.equal(ignored.turn_id, created.turn_id);
+  assert.equal(ignored.late, false);
+
+  const logs = capture.records();
+  assert.ok(logs.some((entry) => entry.event === "task_cancel_requested"));
+  assert.ok(logs.some((entry) => entry.event === "task_cancel_forced"));
+  const messages = readTrace(trace);
+  assert.equal(messages.filter((message) => message.method === "session/prompt").length, 1);
+  assert.equal(messages.filter((message) => message.method === "session/cancel").length, 1);
+
+  const follow = await runtime.handlers.acp_follow_up(followArgs(created.task_id, { idempotency_key: "ignored-follow" }));
+  assert.equal(follow.ok, false);
+  assert.equal(follow.error.code, "task_not_followable");
+  const repeat = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(repeat.ok, true);
+  assert.equal(repeat.accepted, false);
+  assert.equal(repeat.already_terminal, true);
+  assert.equal(readTrace(trace).filter((message) => message.method === "session/cancel").length, 1);
+});
+
+test("updates arriving after forced termination begins are recorded as late events without changing the terminal state", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-ignored-updates",
+    delayMs: 1200,
+    trace,
+    allowedCwdRoots: [workspace],
+    cancel_grace_ms: 1000
+  })]);
+  const originalTerminate = AcpConnection.prototype.terminate;
+  let terminateCalls = 0;
+  AcpConnection.prototype.terminate = function patchedTerminate(options) {
+    terminateCalls += 1;
+    return sleep(800).then(() => originalTerminate.call(this, options));
+  };
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    AcpConnection.prototype.terminate = originalTerminate;
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-late-force",
+    idempotency_key: "late-force-create"
+  }));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  await waitFor(async () => {
+    const events = await collectEvents(runtime, created.task_id);
+    return events.some((event) => event.type === "tool_call" && event.payload?.toolCallId === "call-ignored-1");
+  }, { timeoutMs: 5000, description: "fake cancel-ignored-updates prompt ready" });
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(cancel.ok, true);
+  const task = await waitTaskStatus(runtime.store, created.task_id, "cancelled", 10000);
+  assert.equal(task.prompt_delivered, "unknown");
+  const turn = runtime.store.getTurn(created.turn_id);
+  assert.equal(turn.forced_cancel, true);
+  assert.equal(turn.reason, "cancel_grace_expired");
+  assert.ok(terminateCalls >= 1);
+  await waitFor(async () => {
+    const events = await collectEvents(runtime, created.task_id);
+    return events.some((event) => event.payload?.content?.text === "update after force start");
+  }, { timeoutMs: 5000, description: "post-force late update persisted" });
+  const events = await collectEvents(runtime, created.task_id);
+  const beforeGrace = events.find((event) => event.payload?.content?.text === "cancel received before grace");
+  assert.ok(beforeGrace);
+  assert.equal(beforeGrace.turn_id, created.turn_id);
+  assert.equal(beforeGrace.late, false);
+  const afterForce = events.find((event) => event.payload?.content?.text === "update after force start");
+  assert.ok(afterForce);
+  assert.equal(afterForce.turn_id, null);
+  assert.equal(afterForce.late, true);
+  assert.equal(runtime.store.getTask(created.task_id).status, "cancelled");
+  assert.equal(runtime.store.getTurn(created.turn_id).forced_cancel, true);
+});
+
+test("an agent crash during cancellation converges to unknown without replay", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-crash",
+    trace,
+    allowedCwdRoots: [workspace],
+    cancel_grace_ms: 1000
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-crash-cancel",
+    idempotency_key: "crash-cancel-create"
+  }));
+  assert.equal(created.ok, true);
+  await sleep(40);
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(cancel.ok, true);
+  const task = await waitTaskStatus(runtime.store, created.task_id, "unknown");
+  const turn = runtime.store.getTurn(created.turn_id);
+  assert.equal(turn.phase, "unknown");
+  assert.equal(turn.prompt_delivered, "unknown");
+  assert.equal(turn.forced_cancel, null);
+  assert.equal(turn.reason, "prompt_response_unknown");
+  assert.equal(task.prompt_delivered, "unknown");
+  assert.equal(task.last_error.code, "process_exited");
+  const follow = await runtime.handlers.acp_follow_up(followArgs(created.task_id, { idempotency_key: "crash-cancel-follow" }));
+  assert.equal(follow.ok, false);
+  assert.equal(follow.error.code, "task_not_followable");
+  const messages = readTrace(trace);
+  assert.equal(messages.filter((message) => message.method === "session/prompt").length, 1);
+  assert.equal(messages.filter((message) => message.method === "session/cancel").length, 1);
+  await waitFor(() => Object.keys(readRegistry(dataDir)).length === 0, { timeoutMs: 3000, description: "registry cleared after crash" });
+});
+
+test("a non-cancelled stop reason received during cancellation is preserved as completed", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-end-turn",
+    trace,
+    allowedCwdRoots: [workspace],
+    cancel_grace_ms: 1000
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-end-turn",
+    idempotency_key: "end-turn-create"
+  }));
+  assert.equal(created.ok, true);
+  await sleep(40);
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(cancel.ok, true);
+  const task = await waitTaskStatus(runtime.store, created.task_id, "completed");
+  const turn = runtime.store.getTurn(created.turn_id);
+  assert.equal(turn.phase, "completed");
+  assert.equal(turn.stop_reason, "end_turn");
+  assert.equal(turn.forced_cancel, null);
+  assert.equal(turn.prompt_delivered, true);
+  assert.equal(task.prompt_delivered, true);
+  const followed = await runtime.handlers.acp_follow_up(followArgs(created.task_id, {
+    prompt: [{ type: "text", text: "after completed cancellation" }],
+    idempotency_key: "end-turn-follow"
+  }));
+  assert.equal(followed.ok, true, JSON.stringify(followed));
+  const secondTurn = await waitTurnPhase(runtime.store, followed.turn_id, "completed");
+  assert.equal(secondTurn.stop_reason, "end_turn");
+  const messages = readTrace(trace);
+  assert.equal(messages.filter((message) => message.method === "session/prompt").length, 2);
+  assert.equal(messages.filter((message) => message.method === "session/cancel").length, 1);
+});
+
+test("a JSON-RPC error received during cancellation fails the turn with prompt_delivered=true", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-error",
+    trace,
+    allowedCwdRoots: [workspace],
+    cancel_grace_ms: 1000
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-cancel-error",
+    idempotency_key: "cancel-error-create"
+  }));
+  assert.equal(created.ok, true);
+  await sleep(40);
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(cancel.ok, true);
+  const task = await waitTaskStatus(runtime.store, created.task_id, "failed");
+  const turn = runtime.store.getTurn(created.turn_id);
+  assert.equal(turn.phase, "failed");
+  assert.equal(turn.forced_cancel, null);
+  assert.equal(turn.prompt_delivered, true);
+  assert.equal(turn.error.code, "agent_error");
+  assert.equal(turn.error.details.jsonrpc_code, -32602);
+  assert.equal(task.prompt_delivered, true);
+  const follow = await runtime.handlers.acp_follow_up(followArgs(created.task_id, { idempotency_key: "cancel-error-follow" }));
+  assert.equal(follow.ok, false);
+  assert.equal(follow.error.code, "task_not_followable");
+});
+
+test("a -32800 JSON-RPC cancellation error confirms cancellation and allows follow-up", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-error-cancelled",
+    trace,
+    allowedCwdRoots: [workspace],
+    cancel_grace_ms: 1000
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-cancel-32800",
+    idempotency_key: "cancel-32800-create"
+  }));
+  assert.equal(created.ok, true);
+  await sleep(40);
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(cancel.ok, true);
+  const task = await waitTaskStatus(runtime.store, created.task_id, "cancelled");
+  const turn = runtime.store.getTurn(created.turn_id);
+  assert.equal(turn.phase, "cancelled");
+  assert.equal(turn.forced_cancel, false);
+  assert.equal(turn.stop_reason, "cancelled");
+  assert.equal(turn.prompt_delivered, true);
+  assert.equal(task.prompt_delivered, true);
+  const followed = await runtime.handlers.acp_follow_up(followArgs(created.task_id, {
+    prompt: [{ type: "text", text: "after 32800" }],
+    idempotency_key: "cancel-32800-follow"
+  }));
+  assert.equal(followed.ok, true, JSON.stringify(followed));
+  const secondTurn = await waitTurnPhase(runtime.store, followed.turn_id, "completed");
+  assert.equal(secondTurn.stop_reason, "end_turn");
+  const messages = readTrace(trace);
+  assert.equal(messages.filter((message) => message.method === "session/prompt").length, 2);
+  assert.equal(messages.filter((message) => message.method === "session/cancel").length, 1);
+});
+
+test("pre-dispatch cancellation during the initialize handshake reaps the process before any session exists", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "init-hang",
+    trace,
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 8000
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const store = await runtime.open();
+  const createPromise = runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-init-hang",
+    idempotency_key: "init-hang-create"
+  }));
+  await waitFor(() => store.listTasksByBunny("item-1", "task-init-hang").length === 1, {
+    timeoutMs: 5000,
+    description: "task created before initialize hang"
+  });
+  const snapshot = store.listTasksByBunny("item-1", "task-init-hang")[0];
+  await waitFor(() => readTrace(trace).some((message) => message.method === "initialize"), {
+    timeoutMs: 5000,
+    description: "initialize request in flight"
+  });
+  const record = await waitRegistryRecord(dataDir, snapshot.task_id);
+  assert.equal(isProcessAlive(record.pid), true);
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: snapshot.task_id });
+  assert.equal(cancel.ok, true);
+  assert.equal(cancel.status, "cancelling");
+  const createResult = await createPromise;
+  assert.equal(createResult.ok, false);
+  assert.equal(createResult.error.details.prompt_delivered, false);
+  assert.ok(["cancelled", "cancelling"].includes(createResult.error.details.status), JSON.stringify(createResult));
+  const task = await waitTaskStatus(store, snapshot.task_id, "cancelled");
+  const turn = store.getTurn(snapshot.current_turn_id);
+  assert.equal(turn.phase, "cancelled");
+  assert.equal(turn.forced_cancel, true);
+  assert.equal(turn.prompt_delivered, false);
+  assert.equal(turn.reason, "cancelled_before_dispatch");
+  assert.equal(task.prompt_delivered, false);
+  assert.equal(store.getBinding(snapshot.task_id), null);
+  await waitPidDead(record.pid);
+  const messages = readTrace(trace);
+  assert.equal(messages.filter((message) => message.method === "session/new").length, 0);
+  assert.equal(messages.filter((message) => message.method === "session/prompt").length, 0);
+  assert.equal(messages.filter((message) => message.method === "session/cancel").length, 0);
+});
+
+test("pre-dispatch cancellation during session setup reaps the process, keeps retry safety and sends no session/cancel or prompt", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "session-new-hang",
+    trace,
+    uniqueSessions: true,
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 8000
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const args = createArgs(workspace, {
+    bunny_task_id: "task-pre-dispatch",
+    idempotency_key: "pre-dispatch-create"
+  });
+  const store = await runtime.open();
+  const createPromise = runtime.handlers.acp_create_task(args);
+  await waitFor(() => store.listTasksByBunny("item-1", "task-pre-dispatch").length === 1, {
+    timeoutMs: 5000,
+    description: "task created before session_new hang"
+  });
+  const taskSnapshot = store.listTasksByBunny("item-1", "task-pre-dispatch")[0];
+  await waitFor(() => readTrace(trace).some((message) => message.method === "session/new"), {
+    timeoutMs: 5000,
+    description: "session/new request in flight"
+  });
+  const record = await waitRegistryRecord(dataDir, taskSnapshot.task_id);
+  assert.equal(isProcessAlive(record.pid), true);
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: taskSnapshot.task_id });
+  assert.equal(cancel.ok, true, JSON.stringify(cancel));
+  assert.equal(cancel.accepted, true);
+  assert.equal(cancel.status, "cancelling");
+  const createResult = await createPromise;
+  assert.equal(createResult.ok, false);
+  assert.equal(createResult.error.details.task_id, taskSnapshot.task_id);
+  assert.equal(createResult.error.details.prompt_delivered, false);
+  assert.ok(["cancelled", "cancelling"].includes(createResult.error.details.status), JSON.stringify(createResult));
+
+  const task = await waitTaskStatus(runtime.store, taskSnapshot.task_id, "cancelled");
+  const turn = runtime.store.getTurn(taskSnapshot.current_turn_id);
+  assert.equal(turn.phase, "cancelled");
+  assert.equal(turn.forced_cancel, true);
+  assert.equal(turn.prompt_delivered, false);
+  assert.equal(turn.stop_reason, null);
+  assert.equal(turn.reason, "cancelled_before_dispatch");
+  assert.equal(task.prompt_delivered, false);
+  assert.equal(runtime.store.getBinding(taskSnapshot.task_id), null);
+  await waitPidDead(record.pid);
+  const messages = readTrace(trace);
+  assert.equal(messages.filter((message) => message.method === "session/cancel").length, 0);
+  assert.equal(messages.filter((message) => message.method === "session/prompt").length, 0);
+
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "normal",
+    trace,
+    uniqueSessions: true,
+    allowedCwdRoots: [workspace]
+  })]);
+  const retried = await runtime.handlers.acp_create_task(args);
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.equal(retried.reused, false);
+  assert.equal(retried.reattempt, true);
+  assert.equal(retried.previous_task_id, taskSnapshot.task_id);
+  assert.notEqual(retried.task_id, taskSnapshot.task_id);
+  await waitTurnPhase(runtime.store, retried.turn_id, "completed");
+  assert.equal(runtime.store.getTask(taskSnapshot.task_id).superseded_by_task_id, retried.task_id);
+});
+
+test("pre-dispatch cancellation during follow-up restore keeps the binding and allows a later follow-up", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "normal",
+    trace,
+    uniqueSessions: true,
+    allowedCwdRoots: [workspace]
+  })]);
+  let runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-pre-follow",
+    idempotency_key: "pre-follow-create"
+  }));
+  assert.equal(created.ok, true);
+  await waitTurnPhase(runtime.store, created.turn_id, "completed");
+  await runtime.close();
+
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "resume-no-response",
+    trace,
+    uniqueSessions: true,
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 8000
+  })]);
+  runtime = makeRuntime(dataDir);
+  const followPromise = runtime.handlers.acp_follow_up(followArgs(created.task_id, {
+    prompt: [{ type: "text", text: "resume gets cancelled" }],
+    idempotency_key: "pre-follow-cancelled"
+  }));
+  await waitFor(() => readTrace(trace).some((message) => message.method === "session/resume"), {
+    timeoutMs: 5000,
+    description: "session/resume request in flight"
+  });
+  const secondTurn = runtime.store.listTurns(created.task_id)[1];
+  assert.equal(secondTurn.phase, "prepared");
+  assert.equal(runtime.store.getTask(created.task_id).status, "starting");
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(cancel.ok, true);
+  const followResult = await followPromise;
+  assert.equal(followResult.ok, false);
+  assert.equal(followResult.error.details.prompt_delivered, false);
+  const task = await waitTaskStatus(runtime.store, created.task_id, "cancelled");
+  const cancelledTurn = runtime.store.getTurn(secondTurn.turn_id);
+  assert.equal(cancelledTurn.phase, "cancelled");
+  assert.equal(cancelledTurn.forced_cancel, true);
+  assert.equal(cancelledTurn.prompt_delivered, false);
+  assert.equal(cancelledTurn.reason, "cancelled_before_dispatch");
+  assert.equal(task.prompt_delivered, false);
+  const binding = runtime.store.getBinding(created.task_id);
+  assert.ok(binding);
+  assert.equal(binding.external_session_id, created.external_session_id);
+
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "normal",
+    trace,
+    uniqueSessions: true,
+    allowedCwdRoots: [workspace]
+  })]);
+  const followed = await runtime.handlers.acp_follow_up(followArgs(created.task_id, {
+    prompt: [{ type: "text", text: "follow after pre-dispatch cancel" }],
+    idempotency_key: "pre-follow-after-cancel"
+  }));
+  assert.equal(followed.ok, true, JSON.stringify(followed));
+  assert.equal(followed.external_session_id, created.external_session_id);
+  const thirdTurn = await waitTurnPhase(runtime.store, followed.turn_id, "completed");
+  assert.equal(thirdTurn.stop_reason, "end_turn");
+  const messages = readTrace(trace);
+  assert.equal(messages.filter((message) => message.method === "session/prompt").length, 2);
+});
+
+test("cancel accepted while dispatching waits for the dispatch write, then cancels through session/cancel", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-responsive",
+    trace,
+    uniqueSessions: true,
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 5000
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const store = await runtime.open();
+  const originalTransition = store.transitionTurn.bind(store);
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  let held = false;
+  store.transitionTurn = async (input) => {
+    const result = await originalTransition(input);
+    if (!held && input.to === "dispatching") {
+      held = true;
+      await gate;
+    }
+    return result;
+  };
+  const createPromise = runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-dispatching-cancel",
+    idempotency_key: "dispatching-cancel-create"
+  }));
+  await waitFor(() => {
+    const tasks = store.listTasksByBunny("item-1", "task-dispatching-cancel");
+    if (tasks.length !== 1) return false;
+    const turn = store.getTurn(tasks[0].current_turn_id);
+    return turn?.phase === "dispatching";
+  }, { timeoutMs: 5000, description: "turn persisted dispatching while beforeWrite is held" });
+  const taskSnapshot = store.listTasksByBunny("item-1", "task-dispatching-cancel")[0];
+  const turnId = taskSnapshot.current_turn_id;
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: taskSnapshot.task_id });
+  assert.equal(cancel.ok, true);
+  assert.equal(cancel.status, "cancelling");
+  assert.equal(readTrace(trace).filter((message) => message.method === "session/cancel").length, 0);
+  assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 0);
+  releaseGate();
+  const createResult = await createPromise;
+  assert.equal(createResult.ok, true, JSON.stringify(createResult));
+  assert.equal(createResult.status, "cancelling");
+  const task = await waitTaskStatus(store, taskSnapshot.task_id, "cancelled");
+  const turn = store.getTurn(turnId);
+  assert.equal(turn.phase, "cancelled");
+  assert.equal(turn.forced_cancel, false);
+  assert.equal(turn.stop_reason, "cancelled");
+  assert.equal(turn.prompt_delivered, true);
+  assert.equal(task.prompt_delivered, true);
+  const methods = readTrace(trace).filter((message) => typeof message.method === "string").map((message) => message.method);
+  const promptIndex = methods.indexOf("session/prompt");
+  const cancelIndex = methods.indexOf("session/cancel");
+  assert.ok(promptIndex >= 0 && cancelIndex > promptIndex, JSON.stringify(methods));
+});
+
+test("cancel during dispatching with setup_timeout expiry converges unknown and reaps the process without writing the prompt", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-responsive",
+    trace,
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 1000
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const store = await runtime.open();
+  const originalTransition = store.transitionTurn.bind(store);
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  let held = false;
+  store.transitionTurn = async (input) => {
+    const result = await originalTransition(input);
+    if (!held && input.to === "dispatching") {
+      held = true;
+      await gate;
+    }
+    return result;
+  };
+  try {
+    const createPromise = runtime.handlers.acp_create_task(createArgs(workspace, {
+      bunny_task_id: "task-dispatching-timeout",
+      idempotency_key: "dispatching-timeout-create"
+    }));
+    await waitFor(() => {
+      const tasks = store.listTasksByBunny("item-1", "task-dispatching-timeout");
+      if (tasks.length !== 1) return false;
+      const turn = store.getTurn(tasks[0].current_turn_id);
+      return turn?.phase === "dispatching";
+    }, { timeoutMs: 4000, description: "turn persisted dispatching before timeout cancel" });
+    const taskSnapshot = store.listTasksByBunny("item-1", "task-dispatching-timeout")[0];
+    const record = await waitRegistryRecord(dataDir, taskSnapshot.task_id);
+    const cancel = await runtime.handlers.acp_cancel_task({ task_id: taskSnapshot.task_id });
+    assert.equal(cancel.ok, true);
+    assert.equal(cancel.status, "cancelling");
+    const task = await waitTaskStatus(store, taskSnapshot.task_id, "unknown", 5000);
+    const turn = store.getTurn(taskSnapshot.current_turn_id);
+    assert.equal(turn.phase, "unknown");
+    assert.equal(turn.prompt_delivered, "unknown");
+    assert.equal(turn.reason, "prompt_dispatch_unknown");
+    assert.equal(task.prompt_delivered, "unknown");
+    assert.equal(turn.forced_cancel, null);
+    await waitPidDead(record.pid);
+    releaseGate();
+    const createResult = await createPromise;
+    assert.equal(createResult.ok, false);
+    assert.equal(createResult.error.code, "request_timeout");
+    assert.equal(createResult.error.details.status, "unknown");
+    assert.equal(createResult.error.details.prompt_delivered, "unknown");
+    assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 0);
+    assert.equal(readTrace(trace).filter((message) => message.method === "session/cancel").length, 0);
+  } finally {
+    releaseGate();
+  }
+});
+
+test("unconfirmed forced termination converges to unknown with diagnostics", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-ignored",
+    trace,
+    allowedCwdRoots: [workspace],
+    cancel_grace_ms: 1000
+  })]);
+  const originalTerminate = AcpConnection.prototype.terminate;
+  AcpConnection.prototype.terminate = async function patchedTerminate(options) {
+    const result = await originalTerminate.call(this, options);
+    return { ...result, confirmed: false, process_alive: true };
+  };
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    AcpConnection.prototype.terminate = originalTerminate;
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-unconfirmed",
+    idempotency_key: "unconfirmed-create"
+  }));
+  assert.equal(created.ok, true);
+  await waitFor(async () => {
+    const events = await collectEvents(runtime, created.task_id);
+    return events.some((event) => event.type === "tool_call" && event.payload?.toolCallId === "call-ignored-1");
+  }, { timeoutMs: 5000, description: "fake cancel-ignored prompt ready" });
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(cancel.ok, true);
+  const task = await waitTaskStatus(runtime.store, created.task_id, "unknown", 9000);
+  const turn = runtime.store.getTurn(created.turn_id);
+  assert.equal(turn.phase, "unknown");
+  assert.equal(turn.prompt_delivered, "unknown");
+  assert.equal(turn.reason, "forced_cancel_exit_unconfirmed");
+  assert.equal(turn.forced_cancel, null);
+  assert.equal(turn.error.code, "process_exited");
+  assert.equal(turn.error.details.phase, "cancel");
+  assert.equal(turn.error.details.reason, "forced_cancel_exit_unconfirmed");
+  assert.equal(turn.error.details.retry_safe, false);
+  assert.equal(turn.error.details.forced_termination.confirmed, false);
+  assert.equal(task.prompt_delivered, "unknown");
+  const events = await collectEvents(runtime, created.task_id);
+  const diagnostics = events.find((event) => event.type === "cancel_diagnostics");
+  assert.ok(diagnostics);
+  assert.equal(diagnostics.payload.outcome, "unknown");
+  assert.equal(diagnostics.payload.forced_termination.confirmed, false);
+});
+
+test("runtime close reaps the owned process tree and restart recovers interrupted without replay", async (t) => {
+  const baseline = getTrackedProcessCount();
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  const grandchildPidFile = path.join(root, "grandchild.pid");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "prompt-hang",
+    trace,
+    grandchildPidFile,
+    allowedCwdRoots: [workspace]
+  })]);
+  let runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const args = createArgs(workspace, {
+    bunny_task_id: "task-close-reap",
+    idempotency_key: "close-reap-create"
+  });
+  const created = await runtime.handlers.acp_create_task(args);
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const record = await waitRegistryRecord(dataDir, created.task_id);
+  const grandchildPid = await waitFor(() => readPidFile(grandchildPidFile), { timeoutMs: 4000, description: "grandchild pid file for close test" });
+  assert.equal(isProcessAlive(record.pid), true);
+  assert.equal(isProcessAlive(grandchildPid), true);
+  await runtime.close();
+  assert.equal(getTrackedProcessCount(), baseline);
+  await waitPidDead(record.pid);
+  await waitPidDead(grandchildPid);
+  await waitFor(() => Object.keys(readRegistry(dataDir)).length === 0, { timeoutMs: 3000, description: "registry cleared on runtime close" });
+  assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 1);
+
+  runtime = makeRuntime(dataDir);
+  const store = await runtime.open();
+  const recoveredTask = store.getTask(created.task_id);
+  assert.ok(["interrupted", "unknown"].includes(recoveredTask.status), recoveredTask.status);
+  assert.equal(recoveredTask.prompt_delivered, "unknown");
+  const recoveredTurn = store.getTurn(created.turn_id);
+  assert.equal(recoveredTurn.phase, recoveredTask.status);
+  assert.equal(recoveredTurn.prompt_delivered, "unknown");
+  const retry = await runtime.handlers.acp_create_task(args);
+  assert.equal(retry.ok, true);
+  assert.equal(retry.reused, true);
+  assert.equal(retry.status, recoveredTask.status);
+  const follow = await runtime.handlers.acp_follow_up(followArgs(created.task_id, { idempotency_key: "close-reap-follow" }));
+  assert.equal(follow.ok, false);
+  assert.equal(follow.error.code, "task_not_followable");
+  assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 1);
+});
+
+test("startup cleanup terminates only recorded legacy processes with a matching start time", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "normal",
+    allowedCwdRoots: [workspace]
+  })]);
+  const promptSha = "a".repeat(64);
+  const seedStore = await openStore({ dataDir });
+  const seeded = await seedStore.createTask({
+    bunny_item_id: "item-legacy",
+    bunny_task_id: "task-legacy",
+    agent_profile_id: "fake-acp",
+    cwd: workspace,
+    idempotency_key: "legacy-create",
+    request_fingerprint: computeRequestFingerprint({
+      agent_profile_id: "fake-acp",
+      cwd: workspace,
+      prompt_sha256: promptSha
+    }),
+    prompt_sha256: promptSha,
+    prompt_bytes: 5,
+    prompt_summary: "hello"
+  });
+  await seedStore.transitionTask({ task_id: seeded.task.task_id, to: "starting" });
+  await seedStore.transitionTurn({ task_id: seeded.task.task_id, turn_id: seeded.turn.turn_id, to: "dispatching" });
+  await seedStore.transitionTurn({ task_id: seeded.task.task_id, turn_id: seeded.turn.turn_id, to: "dispatched" });
+  await seedStore.close();
+
+  const legacyOwned = spawnSleeper();
+  const unrelated = spawnSleeper();
+  t.after(() => {
+    for (const child of [legacyOwned, unrelated]) {
+      try {
+        process.kill(child.pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  });
+  await waitFor(() => Number.isInteger(legacyOwned.pid) && isProcessAlive(legacyOwned.pid), { timeoutMs: 3000, description: "owned sleeper alive" });
+  await waitFor(() => Number.isInteger(unrelated.pid) && isProcessAlive(unrelated.pid), { timeoutMs: 3000, description: "unrelated sleeper alive" });
+  const ownedStartedAt = await waitFor(() => getProcessStartTime(legacyOwned.pid), { timeoutMs: 5000, description: "owned sleeper start time" });
+  const unrelatedStartedAt = await waitFor(() => getProcessStartTime(unrelated.pid), { timeoutMs: 5000, description: "unrelated sleeper start time" });
+  const registryDocument = {
+    schemaVersion: 1,
+    updated_at: new Date().toISOString(),
+    processes: {
+      [seeded.task.task_id]: {
+        task_id: seeded.task.task_id,
+        pid: legacyOwned.pid,
+        profile_id: "fake-acp",
+        started_at: ownedStartedAt,
+        recorded_at: new Date().toISOString()
+      },
+      ct_unrelated: {
+        task_id: "ct_unrelated",
+        pid: unrelated.pid,
+        profile_id: "fake-acp",
+        // Shifted outside the start-time tolerance so PID reuse protection must skip it.
+        started_at: new Date(Date.parse(unrelatedStartedAt) - 60000).toISOString(),
+        recorded_at: new Date().toISOString()
+      }
+    }
+  };
+  fs.mkdirSync(path.dirname(registryPath(dataDir)), { recursive: true });
+  fs.writeFileSync(registryPath(dataDir), JSON.stringify(registryDocument, null, 2), "utf8");
+
+  const capture = createLogCapture();
+  const runtime = createConductorRuntime({ dataDir, logger: createLogger({ stream: capture.stream }) });
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const store = await runtime.open();
+  await waitPidDead(legacyOwned.pid, 4000, "recorded legacy process killed");
+  assert.equal(isProcessAlive(unrelated.pid), true);
+  const remainingRegistry = readRegistry(dataDir);
+  assert.equal(remainingRegistry[seeded.task.task_id], undefined);
+  assert.equal(remainingRegistry.ct_unrelated, undefined);
+  const recoveredTask = store.getTask(seeded.task.task_id);
+  assert.equal(recoveredTask.status, "interrupted");
+  assert.equal(recoveredTask.prompt_delivered, "unknown");
+  const recoveredTurn = store.getTurn(seeded.turn.turn_id);
+  assert.equal(recoveredTurn.phase, "interrupted");
+  assert.equal(recoveredTurn.prompt_delivered, "unknown");
+  const logs = capture.records();
+  assert.ok(logs.some((entry) => entry.event === "legacy_process_cleaned"), JSON.stringify(logs));
+  assert.ok(logs.some((entry) => entry.event === "legacy_process_skipped"), JSON.stringify(logs));
+});
+
+test("permission requests arriving after cancellation are answered cancelled with session_cancelling audit", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-permission-after-cancel",
+    trace,
+    allowedCwdRoots: [workspace],
+    cancel_grace_ms: 1000
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-permission-cancel",
+    idempotency_key: "permission-cancel-create"
+  }));
+  assert.equal(created.ok, true);
+  await waitFor(async () => {
+    const events = await collectEvents(runtime, created.task_id);
+    return events.some((event) => event.type === "tool_call" && event.payload?.toolCallId === "call-ignored-1");
+  }, { timeoutMs: 5000, description: "fake cancel-permission prompt ready" });
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(cancel.ok, true);
+  await waitFor(async () => {
+    const events = await collectEvents(runtime, created.task_id);
+    return events.some((event) => event.type === "permission_decision" && event.payload?.tool_call?.tool_call_id === "call-ignored-1");
+  }, { timeoutMs: 4000, description: "permission decision during cancellation" });
+  const events = await collectEvents(runtime, created.task_id);
+  const decision = events.find((event) => event.type === "permission_decision" && event.payload?.tool_call?.tool_call_id === "call-ignored-1");
+  assert.equal(decision.payload.decision, "cancelled");
+  assert.equal(decision.payload.policy, "cancelled");
+  assert.equal(decision.payload.reason, "session_cancelling");
+  assert.deepEqual(decision.payload.outcome, { outcome: "cancelled" });
+  assert.equal(decision.late, false);
+  const task = await waitTaskStatus(runtime.store, created.task_id, "cancelled", 9000);
+  assert.equal(task.prompt_delivered, "unknown");
+  assert.equal(runtime.store.getTurn(created.turn_id).forced_cancel, true);
+});
+
+test("pre-dispatch cancellation with unconfirmed termination converges the prepared turn to unknown", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "session-new-hang",
+    trace,
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 8000
+  })]);
+  const originalTerminate = AcpConnection.prototype.terminate;
+  AcpConnection.prototype.terminate = async function patchedTerminate(options) {
+    const result = await originalTerminate.call(this, options);
+    return { ...result, confirmed: false, process_alive: true };
+  };
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    AcpConnection.prototype.terminate = originalTerminate;
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const store = await runtime.open();
+  const createPromise = runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-pre-unconfirmed",
+    idempotency_key: "pre-unconfirmed-create"
+  }));
+  await waitFor(() => store.listTasksByBunny("item-1", "task-pre-unconfirmed").length === 1, {
+    timeoutMs: 5000,
+    description: "task created before unconfirmed pre-dispatch cancel"
+  });
+  const snapshot = store.listTasksByBunny("item-1", "task-pre-unconfirmed")[0];
+  await waitFor(() => readTrace(trace).some((message) => message.method === "session/new"), {
+    timeoutMs: 5000,
+    description: "session/new request in flight before cancel"
+  });
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: snapshot.task_id });
+  assert.equal(cancel.ok, true);
+  const createResult = await createPromise;
+  assert.equal(createResult.ok, false);
+  assert.ok([false, "unknown"].includes(createResult.error.details.prompt_delivered), JSON.stringify(createResult));
+  const task = await waitTaskStatus(store, snapshot.task_id, "unknown");
+  const turn = store.getTurn(snapshot.current_turn_id);
+  assert.equal(turn.phase, "unknown");
+  assert.equal(turn.prompt_delivered, "unknown");
+  assert.equal(turn.reason, "cancel_termination_unconfirmed");
+  assert.equal(turn.forced_cancel, null);
+  assert.equal(turn.error.code, "process_exited");
+  assert.equal(turn.error.details.reason, "cancel_termination_unconfirmed");
+  assert.equal(turn.error.details.retry_safe, false);
+  assert.equal(task.prompt_delivered, "unknown");
+  assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 0);
+});
+
+test("store allows cancelling prepared turns to converge unknown while rejecting other prepared-to-unknown paths", async (t) => {
+  const root = createTempDir("bac-cancel-store-");
+  t.after(() => removeTempDir(root));
+  const store = await openStore({ dataDir: path.join(root, "data") });
+  t.after(() => store.close());
+  const input = {
+    bunny_item_id: "item-store",
+    bunny_task_id: "task-store",
+    agent_profile_id: "example-agent",
+    cwd: path.join(root, "ws"),
+    idempotency_key: "store-cancel-idem",
+    request_fingerprint: computeRequestFingerprint({
+      agent_profile_id: "example-agent",
+      cwd: path.join(root, "ws"),
+      prompt_sha256: "a".repeat(64)
+    }),
+    prompt_sha256: "a".repeat(64),
+    prompt_bytes: 5,
+    prompt_summary: "hello"
+  };
+  const cancelling = await store.createTask(input);
+  await store.transitionTask({ task_id: cancelling.task.task_id, to: "starting" });
+  await store.transitionTask({ task_id: cancelling.task.task_id, to: "cancelling" });
+  const converged = await store.transitionTurn({
+    task_id: cancelling.task.task_id,
+    turn_id: cancelling.turn.turn_id,
+    to: "unknown",
+    patch: {
+      error: { code: "process_exited", message: "termination unconfirmed", retryable: false, details: { phase: "cancel" } },
+      prompt_delivered: "unknown",
+      reason: "cancel_termination_unconfirmed"
+    }
+  });
+  assert.equal(converged.turn.phase, "unknown");
+  assert.equal(converged.turn.prompt_delivered, "unknown");
+  assert.equal(converged.task.status, "unknown");
+
+  const starting = await store.createTask({ ...input, bunny_task_id: "task-store-starting", idempotency_key: "store-cancel-idem-2" });
+  await store.transitionTask({ task_id: starting.task.task_id, to: "starting" });
+  await assert.rejects(
+    () => store.transitionTurn({
+      task_id: starting.task.task_id,
+      turn_id: starting.turn.turn_id,
+      to: "unknown",
+      patch: { prompt_delivered: "unknown" }
+    }),
+    (error) => error.code === "invalid_state_transition" && error.details.from === "prepared"
+  );
+});
+
+test("forced cancellation reaps helper grandchildren and leaves no tracked processes", { timeout: 20000 }, async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  const grandchildPidFile = path.join(root, "helper-grandchild.pid");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-ignored",
+    trace,
+    grandchildPidFile,
+    allowedCwdRoots: [workspace],
+    cancel_grace_ms: 1000
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-helper-tree",
+    idempotency_key: "helper-tree-create"
+  }));
+  assert.equal(created.ok, true);
+  const record = await waitRegistryRecord(dataDir, created.task_id);
+  const grandchildPid = await waitFor(() => readPidFile(grandchildPidFile), { timeoutMs: 4000, description: "helper grandchild pid" });
+  await sleep(20);
+  const cancel = await runtime.handlers.acp_cancel_task({ task_id: created.task_id });
+  assert.equal(cancel.ok, true);
+  await waitTaskStatus(runtime.store, created.task_id, "cancelled", 9000);
+  await waitPidDead(record.pid);
+  await waitPidDead(grandchildPid);
+  assert.equal(getTrackedProcessCount(), 0);
+});

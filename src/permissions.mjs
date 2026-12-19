@@ -406,6 +406,13 @@ function applyToolCallFields(entry, update) {
       entry.locationsValid = false;
     }
   }
+  if (Object.prototype.hasOwnProperty.call(update, "status") && update.status !== undefined) {
+    if (typeof update.status === "string" && update.status.length > 0 && update.status.length <= 64) {
+      entry.status = update.status;
+    } else {
+      entry.status = null;
+    }
+  }
 }
 
 export class PermissionController {
@@ -475,12 +482,12 @@ export class PermissionController {
     const key = permissionCacheKey(sessionId, toolCallId);
     let entry = this._toolCalls.get(key) ?? null;
     if (updateKind === "tool_call") {
-      entry = { sessionId, kind: null, kindValid: true, title: null, locations: [], locationsValid: true };
+      entry = { sessionId, toolCallId, kind: null, kindValid: true, title: null, locations: [], locationsValid: true, status: null };
       applyToolCallFields(entry, update);
     } else if (entry) {
       applyToolCallFields(entry, update);
     } else {
-      entry = { sessionId, kind: null, kindValid: true, title: null, locations: [], locationsValid: true };
+      entry = { sessionId, toolCallId, kind: null, kindValid: true, title: null, locations: [], locationsValid: true, status: null };
       applyToolCallFields(entry, update);
     }
     this._toolCalls.delete(key);
@@ -513,6 +520,19 @@ export class PermissionController {
     const entry = this._pending.get(requestId);
     if (!entry) return false;
     return this.#cancelEntry(entry, reason);
+  }
+
+  markUnfinishedToolCallsCancelled(sessionId) {
+    if (typeof sessionId !== "string" || sessionId.length === 0) return [];
+    const terminalStatuses = new Set(["completed", "failed", "cancelled"]);
+    const cancelled = [];
+    for (const entry of this._toolCalls.values()) {
+      if (entry.sessionId !== sessionId) continue;
+      if (terminalStatuses.has(entry.status)) continue;
+      entry.status = "cancelled";
+      if (typeof entry.toolCallId === "string") cancelled.push(entry.toolCallId);
+    }
+    return cancelled;
   }
 
   async handleAgentRequest(method, params, context) {
