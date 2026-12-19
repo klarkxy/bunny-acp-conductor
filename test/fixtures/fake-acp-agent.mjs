@@ -16,6 +16,7 @@ const eventBytes = Number(argValue("--event-bytes") ?? "0");
 const stopReason = argValue("--stop-reason") ?? "end_turn";
 const uniqueSessions = args.includes("--unique-sessions");
 const grandchildPidFile = argValue("--grandchild-pid-file");
+const crashMarker = argValue("--crash-marker");
 const stayAliveScenarios = new Set([
   "hang",
   "init-hang",
@@ -96,6 +97,7 @@ if (stderrBytes > 0) {
 }
 
 let sessionCounter = 0;
+let promptCounter = 0;
 let sessionCwd = "";
 const knownSessions = new Set();
 const pendingClientRequests = new Map();
@@ -482,6 +484,85 @@ async function handleMessage(message) {
 
   if (method === "session/prompt") {
     const activeSessionId = params?.sessionId;
+    if (scenario === "e2e-multi-turn") {
+      promptCounter += 1;
+      const secret = process.env.E2E_MARKER_VALUE ?? "";
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `turn ${promptCounter} alpha ` } }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `turn ${promptCounter} beta ${secret}` } }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "planning next step" } }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: `call-e2e-${promptCounter}`,
+          kind: "read",
+          status: "in_progress",
+          title: `Read notes.txt for turn ${promptCounter}`,
+          locations: [{ path: sessionCwd + "/notes.txt", line: 1 }]
+        }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: `call-e2e-${promptCounter}`,
+          status: "failed",
+          rawOutput: `turn ${promptCounter} output ${secret}`
+        }
+      });
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "future_unknown_update", value: promptCounter, secret }
+      });
+      notify("x/unknown_notification", { sessionId: activeSessionId, secret });
+      sendResult(id, { stopReason });
+      return;
+    }
+    if (scenario === "crash-once") {
+      if (crashMarker && !fs.existsSync(crashMarker)) {
+        try {
+          fs.writeFileSync(crashMarker, "crashed-once", "utf8");
+        } catch {
+          // The crash marker is a test-only diagnostic channel.
+        }
+        process.exit(7);
+      }
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "restarted after crash" } }
+      });
+      sendResult(id, { stopReason });
+      return;
+    }
+    if (scenario === "unknown-messages") {
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "future_unknown_update", nested: { value: 1 } }
+      });
+      notify("session/update", { sessionId: activeSessionId, update: "not-an-object" });
+      notify("x/unknown_notification", { sessionId: activeSessionId });
+      const requestPromise = registerClientRequest(991);
+      send({ jsonrpc: "2.0", id: 991, method: "vendor/unknown_request", params: { sessionId: activeSessionId } });
+      const requestResponse = await awaitClientResponse(requestPromise, 3000);
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "unknown messages handled " + JSON.stringify(requestResponse) }
+        }
+      });
+      sendResult(id, { stopReason });
+      return;
+    }
     if (scenario === "prompt-hang") {
       await new Promise(() => {});
       return;

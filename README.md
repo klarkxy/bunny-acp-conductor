@@ -19,6 +19,7 @@ Bunny ACP Conductor 是 Bunny 的 ACP client 插件。它通过 Agent Client Pro
 - [状态回传与事件流查询](./docs/status-events.md)
 - [取消、超时与进程收尾](./docs/cancellation.md)
 - [结果回收、诊断与 transcript](./docs/results.md)
+- [真实 ACP Agent 兼容矩阵](./docs/agent-matrix.md)
 
 ## 许可证
 
