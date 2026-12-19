@@ -431,8 +431,6 @@ export class AcpDriver {
           run.cancelOutcome = { cancelled: true, forcedCancel: false };
           return run.cancelOutcome;
         }
-        run.cancelOutcome = { cancelled: false, forcedCancel: false };
-        return run.cancelOutcome;
       }
       run.forcedCancel = true;
       let termination = null;

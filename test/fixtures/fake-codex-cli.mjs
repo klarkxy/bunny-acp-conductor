@@ -63,6 +63,12 @@ function writeRaw(text) {
   });
 }
 
+function writeBuffer(buffer) {
+  return new Promise((resolve) => {
+    process.stdout.write(buffer, () => resolve());
+  });
+}
+
 function writeLine(value) {
   return writeRaw(`${JSON.stringify(value)}\n`);
 }
@@ -158,6 +164,41 @@ async function runNonzero() {
   process.exitCode = Number(env.FAKE_CODEX_EXIT_CODE || "3");
 }
 
+async function runUtf8Split() {
+  const startedLine = Buffer.from(`${JSON.stringify({ type: "thread.started", thread_id: threadId })}\n`, "utf8");
+  const startedMid = Math.max(1, Math.floor(startedLine.length / 2));
+  await writeBuffer(startedLine.subarray(0, startedMid));
+  await sleep(20);
+  await writeBuffer(startedLine.subarray(startedMid));
+  await sleep(10);
+  await writeLine({ type: "turn.started" });
+  const text = "前缀🙂中文";
+  const updatedLine = Buffer.from(`${JSON.stringify({
+    type: "item.updated",
+    item: { id: "item_utf8", type: "agent_message", text }
+  })}\n`, "utf8");
+  const emojiOffset = updatedLine.indexOf(Buffer.from("🙂", "utf8"));
+  const splitAt = emojiOffset + 2;
+  await writeBuffer(updatedLine.subarray(0, splitAt));
+  await sleep(20);
+  await writeBuffer(updatedLine.subarray(splitAt));
+  await sleep(10);
+  const completedLine = Buffer.from(`${JSON.stringify({
+    type: "item.completed",
+    item: { id: "item_utf8", type: "agent_message", text }
+  })}\n`, "utf8");
+  const completedMid = Math.floor(completedLine.length / 2);
+  await writeBuffer(completedLine.subarray(0, completedMid));
+  await sleep(20);
+  await writeBuffer(completedLine.subarray(completedMid));
+  await sleep(10);
+  await writeLine({
+    type: "turn.completed",
+    usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 2 }
+  });
+  process.exitCode = 0;
+}
+
 async function runSlow() {
   if (env.FAKE_CODEX_GRANDCHILD_PID_FILE) {
     const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
@@ -190,6 +231,7 @@ async function main() {
   if (scenario === "auth") return runAuth();
   if (scenario === "nonzero") return runNonzero();
   if (scenario === "slow") return runSlow();
+  if (scenario === "utf8-split") return runUtf8Split();
   return runNormal();
 }
 

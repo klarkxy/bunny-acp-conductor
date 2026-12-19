@@ -47,13 +47,13 @@ function makeCodexDriver(env = {}) {
 
 function makeFakeAcpPath(dir) {
   const target = path.join(dir, "fake-acp-driver.mjs");
-  fs.writeFileSync(target, "import fs from \"node:fs\";\nimport { createInterface } from \"node:readline\";\nconst tracePath = process.env.FAKE_ACP_TRACE;\nfunction trace(message) {\n  if (!tracePath) return;\n  try { fs.appendFileSync(tracePath, JSON.stringify({ message }) + \"\\n\", \"utf8\"); } catch {}\n}\nfunction send(message) { trace(message); process.stdout.write(JSON.stringify(message) + \"\\n\"); }\nfunction result(id, value) { send({ jsonrpc: \"2.0\", id, result: value }); }\nfunction error(id, code, message) { send({ jsonrpc: \"2.0\", id, error: { code, message } }); }\nfunction notify(method, params) { send({ jsonrpc: \"2.0\", method, params }); }\nconst rl = createInterface({ input: process.stdin, crlfDelay: Infinity });\nlet pendingPrompt = null;\nlet pendingPermissionResolve = null;\nlet sessionCounter = 0;\nlet slowPrompt = false;\nfunction permissionDecision() {\n  return new Promise((resolve) => { pendingPermissionResolve = resolve; });\n}\nasync function handle(message) {\n  if (message && typeof message === \"object\" && typeof message.method !== \"string\") {\n    trace(message);\n    if (message.id === 900 && pendingPermissionResolve) {\n      const resolve = pendingPermissionResolve;\n      pendingPermissionResolve = null;\n      resolve(message.error ? { error: message.error } : message.result);\n    }\n    return;\n  }\n  if (!message || typeof message.method !== \"string\") return;\n  trace(message);\n  const { id, method, params } = message;\n  if (method === \"initialize\") {\n    result(id, {\n      protocolVersion: 1,\n      agentCapabilities: {\n        loadSession: true,\n        promptCapabilities: {\n          image: process.env.FAKE_ACP_IMAGE === \"1\",\n          audio: false,\n          embeddedContext: process.env.FAKE_ACP_EMBEDDED === \"1\"\n        },\n        mcpCapabilities: { http: false, sse: false }\n      },\n      agentInfo: { name: \"fake-acp-driver\", title: \"Fake ACP Driver\", version: \"1.0.0\" },\n      authMethods: []\n    });\n    return;\n  }\n  if (method === \"session/new\") {\n    sessionCounter += 1;\n    result(id, { sessionId: \"acp-session-\" + sessionCounter });\n    return;\n  }\n  if (method === \"session/load\") {\n    if (process.env.FAKE_ACP_LOAD_UNSUPPORTED === \"1\") {\n      error(id, -32601, \"Method not found\");\n      return;\n    }\n    notify(\"session/update\", {\n      sessionId: params.sessionId,\n      update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"replayed \" } }\n    });\n    result(id, {});\n    return;\n  }\n  if (method === \"session/set_mode\") {\n    if (process.env.FAKE_ACP_NO_MODE === \"1\") { error(id, -32601, \"Method not found\"); return; }\n    result(id, {});\n    return;\n  }\n  if (method === \"session/set_config_option\") {\n    if (process.env.FAKE_ACP_NO_MODEL === \"1\") { error(id, -32601, \"Method not found\"); return; }\n    result(id, {});\n    return;\n  }\n  if (method === \"session/prompt\") {\n    if (process.env.FAKE_ACP_SLOW_PROMPT === \"1\") {\n      slowPrompt = true;\n      pendingPrompt = { id, sessionId: params.sessionId };\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"tool_call\", toolCallId: \"slow-tool\", kind: \"read\", status: \"in_progress\", title: \"Slow read\" }\n      });\n      return;\n    }\n    if (process.env.FAKE_ACP_PERMISSION === \"1\") {\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"acp says hello\" } }\n      });\n      send({\n        jsonrpc: \"2.0\",\n        id: 900,\n        method: \"session/request_permission\",\n        params: {\n          sessionId: params.sessionId,\n          toolCall: { toolCallId: \"tool-1\", kind: \"edit\", title: \"Edit file\" },\n          options: [\n            { optionId: \"allow_once\", name: \"Allow once\", kind: \"allow_once\" },\n            { optionId: \"reject_once\", name: \"Reject once\", kind: \"reject_once\" }\n          ]\n        }\n      });\n      const decision = await permissionDecision();\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \" decision=\" + JSON.stringify(decision) } }\n      });\n      result(id, { stopReason: \"end_turn\" });\n      return;\n    }\n    notify(\"session/update\", {\n      sessionId: params.sessionId,\n      update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"acp says hello\" } }\n    });\n    result(id, { stopReason: process.env.FAKE_ACP_STOP_REASON || \"end_turn\" });\n    return;\n  }\n}\nlet chain = Promise.resolve();\nrl.on(\"line\", (line) => {\n  const trimmed = line.trim();\n  if (!trimmed) return;\n  let message;\n  try { message = JSON.parse(trimmed); } catch { return; }\n  if (message && message.method === \"session/cancel\") {\n    trace(message);\n    if (pendingPrompt && process.env.FAKE_ACP_CANCEL_RESPOND === \"1\") {\n      const current = pendingPrompt;\n      pendingPrompt = null;\n      result(current.id, { stopReason: \"cancelled\" });\n    }\n    return;\n  }\n  if (message && typeof message === \"object\" && typeof message.method !== \"string\") {\n    handle(message);\n    return;\n  }\n  chain = chain.then(() => handle(message)).catch(() => {});\n});\nrl.on(\"close\", () => {\n  if (slowPrompt) return;\n  process.stdout.write(\"\", () => process.exit(0));\n});\n", "utf8");
+  fs.writeFileSync(target, "import fs from \"node:fs\";\nimport { createInterface } from \"node:readline\";\nconst tracePath = process.env.FAKE_ACP_TRACE;\nfunction trace(message) {\n  if (!tracePath) return;\n  try { fs.appendFileSync(tracePath, JSON.stringify({ message }) + \"\\n\", \"utf8\"); } catch {}\n}\nfunction send(message) { trace(message); process.stdout.write(JSON.stringify(message) + \"\\n\"); }\nfunction result(id, value) { send({ jsonrpc: \"2.0\", id, result: value }); }\nfunction error(id, code, message) { send({ jsonrpc: \"2.0\", id, error: { code, message } }); }\nfunction notify(method, params) { send({ jsonrpc: \"2.0\", method, params }); }\nconst rl = createInterface({ input: process.stdin, crlfDelay: Infinity });\nlet pendingPrompt = null;\nlet pendingPermissionResolve = null;\nlet sessionCounter = 0;\nlet slowPrompt = false;\nfunction permissionDecision() {\n  return new Promise((resolve) => { pendingPermissionResolve = resolve; });\n}\nasync function handle(message) {\n  if (message && typeof message === \"object\" && typeof message.method !== \"string\") {\n    trace(message);\n    if (message.id === 900 && pendingPermissionResolve) {\n      const resolve = pendingPermissionResolve;\n      pendingPermissionResolve = null;\n      resolve(message.error ? { error: message.error } : message.result);\n    }\n    return;\n  }\n  if (!message || typeof message.method !== \"string\") return;\n  trace(message);\n  const { id, method, params } = message;\n  if (method === \"initialize\") {\n    result(id, {\n      protocolVersion: 1,\n      agentCapabilities: {\n        loadSession: true,\n        promptCapabilities: {\n          image: process.env.FAKE_ACP_IMAGE === \"1\",\n          audio: false,\n          embeddedContext: process.env.FAKE_ACP_EMBEDDED === \"1\"\n        },\n        mcpCapabilities: { http: false, sse: false }\n      },\n      agentInfo: { name: \"fake-acp-driver\", title: \"Fake ACP Driver\", version: \"1.0.0\" },\n      authMethods: []\n    });\n    return;\n  }\n  if (method === \"session/new\") {\n    sessionCounter += 1;\n    result(id, { sessionId: \"acp-session-\" + sessionCounter });\n    return;\n  }\n  if (method === \"session/load\") {\n    if (process.env.FAKE_ACP_LOAD_UNSUPPORTED === \"1\") {\n      error(id, -32601, \"Method not found\");\n      return;\n    }\n    notify(\"session/update\", {\n      sessionId: params.sessionId,\n      update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"replayed \" } }\n    });\n    result(id, {});\n    return;\n  }\n  if (method === \"session/set_mode\") {\n    if (process.env.FAKE_ACP_NO_MODE === \"1\") { error(id, -32601, \"Method not found\"); return; }\n    result(id, {});\n    return;\n  }\n  if (method === \"session/set_config_option\") {\n    if (process.env.FAKE_ACP_NO_MODEL === \"1\") { error(id, -32601, \"Method not found\"); return; }\n    result(id, {});\n    return;\n  }\n  if (method === \"session/prompt\") {\n    if (process.env.FAKE_ACP_SLOW_PROMPT === \"1\") {\n      slowPrompt = true;\n      pendingPrompt = { id, sessionId: params.sessionId };\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"tool_call\", toolCallId: \"slow-tool\", kind: \"read\", status: \"in_progress\", title: \"Slow read\" }\n      });\n      return;\n    }\n    if (process.env.FAKE_ACP_PERMISSION === \"1\") {\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"acp says hello\" } }\n      });\n      send({\n        jsonrpc: \"2.0\",\n        id: 900,\n        method: \"session/request_permission\",\n        params: {\n          sessionId: params.sessionId,\n          toolCall: { toolCallId: \"tool-1\", kind: \"edit\", title: \"Edit file\" },\n          options: [\n            { optionId: \"allow_once\", name: \"Allow once\", kind: \"allow_once\" },\n            { optionId: \"reject_once\", name: \"Reject once\", kind: \"reject_once\" }\n          ]\n        }\n      });\n      const decision = await permissionDecision();\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \" decision=\" + JSON.stringify(decision) } }\n      });\n      result(id, { stopReason: \"end_turn\" });\n      return;\n    }\n    notify(\"session/update\", {\n      sessionId: params.sessionId,\n      update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"acp says hello\" } }\n    });\n    result(id, { stopReason: process.env.FAKE_ACP_STOP_REASON || \"end_turn\" });\n    return;\n  }\n}\nlet chain = Promise.resolve();\nrl.on(\"line\", (line) => {\n  const trimmed = line.trim();\n  if (!trimmed) return;\n  let message;\n  try { message = JSON.parse(trimmed); } catch { return; }\n  if (message && message.method === \"session/cancel\") {\n    trace(message);\n    if (pendingPrompt && process.env.FAKE_ACP_CANCEL_RESPOND === \"1\") {\n      const current = pendingPrompt;\n      pendingPrompt = null;\n      result(current.id, { stopReason: process.env.FAKE_ACP_CANCEL_STOP_REASON || \"cancelled\" });\n    }\n    return;\n  }\n  if (message && typeof message === \"object\" && typeof message.method !== \"string\") {\n    handle(message);\n    return;\n  }\n  chain = chain.then(() => handle(message)).catch(() => {});\n});\nrl.on(\"close\", () => {\n  if (slowPrompt) return;\n  process.stdout.write(\"\", () => process.exit(0));\n});\n", "utf8");
   return target;
 }
 
 function makeAcpDriver(dir, env = {}) {
   const fakePath = dir.mockAcpPath ?? path.join(dir, "fake-acp-driver.mjs");
-  if (!fs.existsSync(fakePath)) fs.writeFileSync(fakePath, "import fs from \"node:fs\";\nimport { createInterface } from \"node:readline\";\nconst tracePath = process.env.FAKE_ACP_TRACE;\nfunction trace(message) {\n  if (!tracePath) return;\n  try { fs.appendFileSync(tracePath, JSON.stringify({ message }) + \"\\n\", \"utf8\"); } catch {}\n}\nfunction send(message) { trace(message); process.stdout.write(JSON.stringify(message) + \"\\n\"); }\nfunction result(id, value) { send({ jsonrpc: \"2.0\", id, result: value }); }\nfunction error(id, code, message) { send({ jsonrpc: \"2.0\", id, error: { code, message } }); }\nfunction notify(method, params) { send({ jsonrpc: \"2.0\", method, params }); }\nconst rl = createInterface({ input: process.stdin, crlfDelay: Infinity });\nlet pendingPrompt = null;\nlet pendingPermissionResolve = null;\nlet sessionCounter = 0;\nlet slowPrompt = false;\nfunction permissionDecision() {\n  return new Promise((resolve) => { pendingPermissionResolve = resolve; });\n}\nasync function handle(message) {\n  if (message && typeof message === \"object\" && typeof message.method !== \"string\") {\n    trace(message);\n    if (message.id === 900 && pendingPermissionResolve) {\n      const resolve = pendingPermissionResolve;\n      pendingPermissionResolve = null;\n      resolve(message.error ? { error: message.error } : message.result);\n    }\n    return;\n  }\n  if (!message || typeof message.method !== \"string\") return;\n  trace(message);\n  const { id, method, params } = message;\n  if (method === \"initialize\") {\n    result(id, {\n      protocolVersion: 1,\n      agentCapabilities: {\n        loadSession: true,\n        promptCapabilities: {\n          image: process.env.FAKE_ACP_IMAGE === \"1\",\n          audio: false,\n          embeddedContext: process.env.FAKE_ACP_EMBEDDED === \"1\"\n        },\n        mcpCapabilities: { http: false, sse: false }\n      },\n      agentInfo: { name: \"fake-acp-driver\", title: \"Fake ACP Driver\", version: \"1.0.0\" },\n      authMethods: []\n    });\n    return;\n  }\n  if (method === \"session/new\") {\n    sessionCounter += 1;\n    result(id, { sessionId: \"acp-session-\" + sessionCounter });\n    return;\n  }\n  if (method === \"session/load\") {\n    if (process.env.FAKE_ACP_LOAD_UNSUPPORTED === \"1\") {\n      error(id, -32601, \"Method not found\");\n      return;\n    }\n    notify(\"session/update\", {\n      sessionId: params.sessionId,\n      update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"replayed \" } }\n    });\n    result(id, {});\n    return;\n  }\n  if (method === \"session/set_mode\") {\n    if (process.env.FAKE_ACP_NO_MODE === \"1\") { error(id, -32601, \"Method not found\"); return; }\n    result(id, {});\n    return;\n  }\n  if (method === \"session/set_config_option\") {\n    if (process.env.FAKE_ACP_NO_MODEL === \"1\") { error(id, -32601, \"Method not found\"); return; }\n    result(id, {});\n    return;\n  }\n  if (method === \"session/prompt\") {\n    if (process.env.FAKE_ACP_SLOW_PROMPT === \"1\") {\n      slowPrompt = true;\n      pendingPrompt = { id, sessionId: params.sessionId };\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"tool_call\", toolCallId: \"slow-tool\", kind: \"read\", status: \"in_progress\", title: \"Slow read\" }\n      });\n      return;\n    }\n    if (process.env.FAKE_ACP_PERMISSION === \"1\") {\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"acp says hello\" } }\n      });\n      send({\n        jsonrpc: \"2.0\",\n        id: 900,\n        method: \"session/request_permission\",\n        params: {\n          sessionId: params.sessionId,\n          toolCall: { toolCallId: \"tool-1\", kind: \"edit\", title: \"Edit file\" },\n          options: [\n            { optionId: \"allow_once\", name: \"Allow once\", kind: \"allow_once\" },\n            { optionId: \"reject_once\", name: \"Reject once\", kind: \"reject_once\" }\n          ]\n        }\n      });\n      const decision = await permissionDecision();\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \" decision=\" + JSON.stringify(decision) } }\n      });\n      result(id, { stopReason: \"end_turn\" });\n      return;\n    }\n    notify(\"session/update\", {\n      sessionId: params.sessionId,\n      update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"acp says hello\" } }\n    });\n    result(id, { stopReason: process.env.FAKE_ACP_STOP_REASON || \"end_turn\" });\n    return;\n  }\n}\nlet chain = Promise.resolve();\nrl.on(\"line\", (line) => {\n  const trimmed = line.trim();\n  if (!trimmed) return;\n  let message;\n  try { message = JSON.parse(trimmed); } catch { return; }\n  if (message && message.method === \"session/cancel\") {\n    trace(message);\n    if (pendingPrompt && process.env.FAKE_ACP_CANCEL_RESPOND === \"1\") {\n      const current = pendingPrompt;\n      pendingPrompt = null;\n      result(current.id, { stopReason: \"cancelled\" });\n    }\n    return;\n  }\n  if (message && typeof message === \"object\" && typeof message.method !== \"string\") {\n    handle(message);\n    return;\n  }\n  chain = chain.then(() => handle(message)).catch(() => {});\n});\nrl.on(\"close\", () => {\n  if (slowPrompt) return;\n  process.stdout.write(\"\", () => process.exit(0));\n});\n", "utf8");
+  if (!fs.existsSync(fakePath)) fs.writeFileSync(fakePath, "import fs from \"node:fs\";\nimport { createInterface } from \"node:readline\";\nconst tracePath = process.env.FAKE_ACP_TRACE;\nfunction trace(message) {\n  if (!tracePath) return;\n  try { fs.appendFileSync(tracePath, JSON.stringify({ message }) + \"\\n\", \"utf8\"); } catch {}\n}\nfunction send(message) { trace(message); process.stdout.write(JSON.stringify(message) + \"\\n\"); }\nfunction result(id, value) { send({ jsonrpc: \"2.0\", id, result: value }); }\nfunction error(id, code, message) { send({ jsonrpc: \"2.0\", id, error: { code, message } }); }\nfunction notify(method, params) { send({ jsonrpc: \"2.0\", method, params }); }\nconst rl = createInterface({ input: process.stdin, crlfDelay: Infinity });\nlet pendingPrompt = null;\nlet pendingPermissionResolve = null;\nlet sessionCounter = 0;\nlet slowPrompt = false;\nfunction permissionDecision() {\n  return new Promise((resolve) => { pendingPermissionResolve = resolve; });\n}\nasync function handle(message) {\n  if (message && typeof message === \"object\" && typeof message.method !== \"string\") {\n    trace(message);\n    if (message.id === 900 && pendingPermissionResolve) {\n      const resolve = pendingPermissionResolve;\n      pendingPermissionResolve = null;\n      resolve(message.error ? { error: message.error } : message.result);\n    }\n    return;\n  }\n  if (!message || typeof message.method !== \"string\") return;\n  trace(message);\n  const { id, method, params } = message;\n  if (method === \"initialize\") {\n    result(id, {\n      protocolVersion: 1,\n      agentCapabilities: {\n        loadSession: true,\n        promptCapabilities: {\n          image: process.env.FAKE_ACP_IMAGE === \"1\",\n          audio: false,\n          embeddedContext: process.env.FAKE_ACP_EMBEDDED === \"1\"\n        },\n        mcpCapabilities: { http: false, sse: false }\n      },\n      agentInfo: { name: \"fake-acp-driver\", title: \"Fake ACP Driver\", version: \"1.0.0\" },\n      authMethods: []\n    });\n    return;\n  }\n  if (method === \"session/new\") {\n    sessionCounter += 1;\n    result(id, { sessionId: \"acp-session-\" + sessionCounter });\n    return;\n  }\n  if (method === \"session/load\") {\n    if (process.env.FAKE_ACP_LOAD_UNSUPPORTED === \"1\") {\n      error(id, -32601, \"Method not found\");\n      return;\n    }\n    notify(\"session/update\", {\n      sessionId: params.sessionId,\n      update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"replayed \" } }\n    });\n    result(id, {});\n    return;\n  }\n  if (method === \"session/set_mode\") {\n    if (process.env.FAKE_ACP_NO_MODE === \"1\") { error(id, -32601, \"Method not found\"); return; }\n    result(id, {});\n    return;\n  }\n  if (method === \"session/set_config_option\") {\n    if (process.env.FAKE_ACP_NO_MODEL === \"1\") { error(id, -32601, \"Method not found\"); return; }\n    result(id, {});\n    return;\n  }\n  if (method === \"session/prompt\") {\n    if (process.env.FAKE_ACP_SLOW_PROMPT === \"1\") {\n      slowPrompt = true;\n      pendingPrompt = { id, sessionId: params.sessionId };\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"tool_call\", toolCallId: \"slow-tool\", kind: \"read\", status: \"in_progress\", title: \"Slow read\" }\n      });\n      return;\n    }\n    if (process.env.FAKE_ACP_PERMISSION === \"1\") {\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"acp says hello\" } }\n      });\n      send({\n        jsonrpc: \"2.0\",\n        id: 900,\n        method: \"session/request_permission\",\n        params: {\n          sessionId: params.sessionId,\n          toolCall: { toolCallId: \"tool-1\", kind: \"edit\", title: \"Edit file\" },\n          options: [\n            { optionId: \"allow_once\", name: \"Allow once\", kind: \"allow_once\" },\n            { optionId: \"reject_once\", name: \"Reject once\", kind: \"reject_once\" }\n          ]\n        }\n      });\n      const decision = await permissionDecision();\n      notify(\"session/update\", {\n        sessionId: params.sessionId,\n        update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \" decision=\" + JSON.stringify(decision) } }\n      });\n      result(id, { stopReason: \"end_turn\" });\n      return;\n    }\n    notify(\"session/update\", {\n      sessionId: params.sessionId,\n      update: { sessionUpdate: \"agent_message_chunk\", content: { type: \"text\", text: \"acp says hello\" } }\n    });\n    result(id, { stopReason: process.env.FAKE_ACP_STOP_REASON || \"end_turn\" });\n    return;\n  }\n}\nlet chain = Promise.resolve();\nrl.on(\"line\", (line) => {\n  const trimmed = line.trim();\n  if (!trimmed) return;\n  let message;\n  try { message = JSON.parse(trimmed); } catch { return; }\n  if (message && message.method === \"session/cancel\") {\n    trace(message);\n    if (pendingPrompt && process.env.FAKE_ACP_CANCEL_RESPOND === \"1\") {\n      const current = pendingPrompt;\n      pendingPrompt = null;\n      result(current.id, { stopReason: process.env.FAKE_ACP_CANCEL_STOP_REASON || \"cancelled\" });\n    }\n    return;\n  }\n  if (message && typeof message === \"object\" && typeof message.method !== \"string\") {\n    handle(message);\n    return;\n  }\n  chain = chain.then(() => handle(message)).catch(() => {});\n});\nrl.on(\"close\", () => {\n  if (slowPrompt) return;\n  process.stdout.write(\"\", () => process.exit(0));\n});\n", "utf8");
   const launchPlan = resolveCommandLaunch({
     command: process.execPath,
     args: [fakePath]
@@ -639,6 +639,234 @@ test("AcpDriver cancel premarks unfinished tool calls, confirms graceful cancell
   } finally {
     if (driver) await driver.close();
     if (runPromise) await runPromise.catch(() => {});
+    removeTempDir(dir);
+  }
+});
+
+
+test("CodexDriver preserves multibyte UTF-8 and JSON lines split across stdout chunks", async () => {
+  const dir = createTempDir("bac-codex-utf8-");
+  const events = [];
+  const sessionIds = [];
+  let driver = null;
+  try {
+    driver = makeCodexDriver({ FAKE_CODEX_SCENARIO: "utf8-split" });
+    const result = await driver.runTurn({
+      cwd: dir,
+      promptBlocks: normalizePromptBlocks("utf8 split"),
+      externalSessionId: null,
+      permissionMode: "workspace-write",
+      onSessionId: (id) => sessionIds.push(id),
+      onSessionUpdate: (event) => events.push(event)
+    });
+    assert.equal(result.externalSessionId, "thread_fake_1");
+    assert.equal(result.stopReason, "end_turn");
+    assert.deepEqual(sessionIds, ["thread_fake_1"]);
+    const chunks = events
+      .filter((event) => event.type === "agent_message_chunk")
+      .map((event) => event.payload.content.text);
+    assert.equal(chunks.join(""), "前缀🙂中文");
+    assert.equal(chunks.some((chunk) => chunk.includes("\uFFFD")), false);
+  } finally {
+    if (driver) await driver.close();
+    removeTempDir(dir);
+  }
+});
+
+test("AcpDriver cancel force-terminates the process tree when grace receives a non-cancelled stopReason", async () => {
+  const dir = createTempDir("bac-acp-noncancel-");
+  const tracePath = path.join(dir, "acp-trace.jsonl");
+  const events = [];
+  let spawned = null;
+  let driver = null;
+  let runPromise = null;
+  try {
+    driver = makeAcpDriver(dir, {
+      FAKE_ACP_TRACE: tracePath,
+      FAKE_ACP_SLOW_PROMPT: "1",
+      FAKE_ACP_CANCEL_RESPOND: "1",
+      FAKE_ACP_CANCEL_STOP_REASON: "end_turn"
+    });
+    runPromise = driver.runTurn({
+      cwd: dir,
+      promptBlocks: normalizePromptBlocks("slow acp end turn"),
+      externalSessionId: null,
+      permissionMode: "workspace-write",
+      onChildSpawned: (info) => { spawned = info; },
+      onSessionUpdate: (event) => events.push(event)
+    });
+    await waitFor(() => spawned && events.some((event) => event.type === "tool_call"), {
+      timeoutMs: 5000,
+      description: "AcpDriver tool_call before cancelling an agent that answers end_turn"
+    });
+    const cancelResult = await driver.cancel({ reason: "non_cancelled_response", graceMs: 1000 });
+    assert.deepEqual(cancelResult, { cancelled: true, forcedCancel: true });
+    const runResult = await runPromise;
+    runPromise = null;
+    assert.equal(runResult.stopReason, "end_turn");
+    await waitFor(() => !isProcessAlive(spawned.pid), {
+      timeoutMs: 5000,
+      description: "AcpDriver process cleanup after non-cancelled response during cancel"
+    });
+    const messages = readJsonLines(tracePath).map((entry) => entry.message);
+    assert.ok(messages.some((message) => message.method === "session/cancel"));
+  } finally {
+    if (driver) await driver.close();
+    if (runPromise) await runPromise.catch(() => {});
+    removeTempDir(dir);
+  }
+});
+
+test("CodexDriver rejects forbidden flags from caller base args and final spawn args before spawning", async () => {
+  const dir = createTempDir("bac-codex-forbidden-");
+  const forms = [
+    ["commandArgs full-auto", (trace) => ({ command: process.execPath, args: [fakeCodexPath, "--full-auto"], env: mergeEnv({ FAKE_CODEX_TRACE: trace }) })],
+    ["commandArgs full-auto=always", (trace) => ({ command: process.execPath, args: [fakeCodexPath, "--full-auto=always"], env: mergeEnv({ FAKE_CODEX_TRACE: trace }) })],
+    ["commandArgs -a", (trace) => ({ command: process.execPath, args: [fakeCodexPath, "-a", "never"], env: mergeEnv({ FAKE_CODEX_TRACE: trace }) })],
+    ["spawnArgs -a=never", (trace) => ({ spawnCommand: process.execPath, spawnArgs: [fakeCodexPath, "-a=never"], spawnOptions: {}, env: mergeEnv({ FAKE_CODEX_TRACE: trace }) })],
+    ["spawnArgs -anever", (trace) => ({ spawnCommand: process.execPath, spawnArgs: [fakeCodexPath, "-anever"], spawnOptions: {}, env: mergeEnv({ FAKE_CODEX_TRACE: trace }) })],
+    ["cmdWrapper token", (trace) => ({
+      spawnCommand: "cmd.exe",
+      spawnArgs: ["/d", "/s", "/c", "\"C:\\fake\\codex.cmd\" \"-a\""],
+      spawnOptions: { windowsVerbatimArguments: true },
+      resolvedPath: path.join(dir, "nonexistent.cmd"),
+      shimType: "cmd-wrapper",
+      env: mergeEnv({ FAKE_CODEX_TRACE: trace })
+    })]
+  ];
+  try {
+    for (const [label, makePlan] of forms) {
+      const tracePath = path.join(dir, label.replace(/[^a-z0-9]+/gi, "_") + ".jsonl");
+      const launchPlan = makePlan(tracePath);
+      const driver = createAgentDriver({ driver: "codex", launchPlan });
+      let spawned = false;
+      try {
+        await assert.rejects(
+          driver.runTurn({
+            cwd: dir,
+            promptBlocks: normalizePromptBlocks("forbidden"),
+            externalSessionId: null,
+            permissionMode: "readonly",
+            onChildSpawned: () => { spawned = true; }
+          }),
+          (error) => {
+            assert.equal(error.code, "invalid_params", label);
+            assert.equal(error.details.reason, "forbidden_flag", label);
+            assert.match(error.details.flag, /full-auto|^-a/, label);
+            return true;
+          }
+        );
+        assert.equal(spawned, false, label);
+        assert.equal(fs.existsSync(tracePath), false, label);
+      } finally {
+        await driver.close();
+      }
+    }
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test("CodexDriver preserves caller base args for generic cmd wrappers and appends dynamic codex args", { skip: process.platform !== "win32" }, async () => {
+  const dir = createTempDir("bac-codex-cmdshim-");
+  let driver = null;
+  try {
+    const scriptPath = path.join(dir, "generic-codex.mjs");
+    const cmdPath = path.join(dir, "generic codex.cmd");
+    const tracePath = path.join(dir, "cmd-trace.json");
+    fs.writeFileSync(scriptPath, [
+      "import fs from \"node:fs\";",
+      "let input = \"\";",
+      "process.stdin.setEncoding(\"utf8\");",
+      "process.stdin.on(\"data\", (chunk) => { input += chunk; });",
+      "process.stdin.on(\"end\", () => {",
+      "  fs.writeFileSync(process.env.VERIFY_TRACE, JSON.stringify({ argv: process.argv.slice(2), stdin: input }), \"utf8\");",
+      "  const out = JSON.stringify({ type: \"thread.started\", thread_id: \"shim-thread\" }) + \"\\n\"",
+      "    + JSON.stringify({ type: \"turn.completed\", usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 } }) + \"\\n\";",
+      "  process.stdout.write(out, () => process.exit(0));",
+      "});",
+      ""
+    ].join("\n"), "utf8");
+    fs.writeFileSync(cmdPath, "@echo off\r\n\"" + process.execPath + "\" \"" + scriptPath + "\" %*\r\n", "utf8");
+    const launchPlan = resolveCommandLaunch({
+      command: cmdPath,
+      args: ["--base-marker"],
+      env: process.env,
+      cwd: dir,
+      platform: process.platform
+    });
+    launchPlan.env = mergeEnv({ VERIFY_TRACE: tracePath });
+    assert.equal(launchPlan.shimType, "cmd-wrapper");
+    driver = createAgentDriver({ driver: "codex", launchPlan });
+    const result = await driver.runTurn({
+      cwd: dir,
+      promptBlocks: normalizePromptBlocks("shim prompt"),
+      externalSessionId: null,
+      permissionMode: "readonly",
+      model: "model-shim",
+      onSessionUpdate: () => {}
+    });
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(result.externalSessionId, "shim-thread");
+    const trace = JSON.parse(fs.readFileSync(tracePath, "utf8"));
+    assert.ok(trace.argv.includes("--base-marker"));
+    assert.ok(trace.argv.includes("exec"));
+    assert.ok(trace.argv.includes("--json"));
+    assert.ok(trace.argv.includes("-m"));
+    assert.ok(trace.argv.includes("model-shim"));
+    assert.equal(trace.argv[trace.argv.length - 1], "-");
+    assert.equal(trace.stdin, "shim prompt");
+  } finally {
+    if (driver) await driver.close();
+    removeTempDir(dir);
+  }
+});
+
+test("CodexDriver preserves caller base args for generic ps1 wrappers and appends dynamic codex args", { skip: process.platform !== "win32" }, async () => {
+  const dir = createTempDir("bac-codex-ps1shim-");
+  let driver = null;
+  try {
+    const ps1Path = path.join(dir, "generic-codex.ps1");
+    const tracePath = path.join(dir, "ps1-trace.json");
+    fs.writeFileSync(ps1Path, [
+      "$null = [Console]::In.ReadToEnd()",
+      "$argv = @($args)",
+      "$json = @{ argv = $argv } | ConvertTo-Json -Compress",
+      "[System.IO.File]::WriteAllText($env:VERIFY_TRACE_PS1, $json, (New-Object System.Text.UTF8Encoding($false)))",
+      "[Console]::Out.WriteLine('{\"type\":\"thread.started\",\"thread_id\":\"ps1-thread\"}')",
+      "[Console]::Out.WriteLine('{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":0,\"cached_input_tokens\":0,\"output_tokens\":0}}')",
+      ""
+    ].join("\r\n"), "utf8");
+    const launchPlan = resolveCommandLaunch({
+      command: ps1Path,
+      args: ["--base-marker"],
+      env: process.env,
+      cwd: dir,
+      platform: process.platform
+    });
+    launchPlan.env = mergeEnv({ VERIFY_TRACE_PS1: tracePath });
+    assert.equal(launchPlan.shimType, "ps1-wrapper");
+    driver = createAgentDriver({ driver: "codex", launchPlan });
+    const result = await driver.runTurn({
+      cwd: dir,
+      promptBlocks: normalizePromptBlocks("ps1 prompt"),
+      externalSessionId: null,
+      permissionMode: "readonly",
+      model: "model-ps1",
+      onSessionUpdate: () => {}
+    });
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(result.externalSessionId, "ps1-thread");
+    const trace = JSON.parse(fs.readFileSync(tracePath, "utf8").replace(/^\uFEFF/, ""));
+    const argv = Array.isArray(trace.argv) ? trace.argv : [trace.argv];
+    assert.ok(argv.includes("--base-marker"));
+    assert.ok(argv.includes("exec"));
+    assert.ok(argv.includes("--json"));
+    assert.ok(argv.includes("-m"));
+    assert.ok(argv.includes("model-ps1"));
+    assert.equal(argv[argv.length - 1], "-");
+  } finally {
+    if (driver) await driver.close();
     removeTempDir(dir);
   }
 });

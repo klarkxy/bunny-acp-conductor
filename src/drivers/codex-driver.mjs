@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { createError, ERROR_CODES, isPlainObject } from "../errors.mjs";
 import { createLogger, redactText } from "../log.mjs";
 import { AcpError } from "../acp/errors.mjs";
@@ -31,6 +32,53 @@ function clipChars(value, maxChars) {
   const text = String(value);
   if (text.length <= maxChars) return text;
   return text.slice(0, maxChars);
+}
+
+function isForbiddenCodexFlag(arg) {
+  if (typeof arg !== "string") return false;
+  if (arg === "--full-auto" || arg.startsWith("--full-auto=")) return true;
+  if (arg === "-a" || arg.startsWith("-a=")) return true;
+  return arg.length > 2 && arg.startsWith("-a") && !arg.startsWith("--");
+}
+
+function tokenizeCommandLine(value) {
+  const tokens = [];
+  const pattern = /"((?:[^"]|"")*)"|(\S+)/g;
+  let match;
+  while ((match = pattern.exec(value)) !== null) {
+    const token = match[1] !== undefined ? match[1].replace(/""/g, '"') : match[2];
+    if (token.length > 0) tokens.push(token);
+  }
+  return tokens;
+}
+
+function assertNoForbiddenCodexFlags(values, phase) {
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    if (isForbiddenCodexFlag(value)) {
+      throw driverError(ERROR_CODES.INVALID_PARAMS, "Forbidden codex exec flag.", {
+        reason: "forbidden_flag",
+        flag: value,
+        phase
+      });
+    }
+    for (const token of tokenizeCommandLine(value)) {
+      if (isForbiddenCodexFlag(token)) {
+        throw driverError(ERROR_CODES.INVALID_PARAMS, "Forbidden codex exec flag.", {
+          reason: "forbidden_flag",
+          flag: token,
+          phase
+        });
+      }
+    }
+  }
+}
+
+function quoteCmdArgument(value) {
+  let text = String(value);
+  text = text.replace(/(\\*)"/g, (_, backslashes) => backslashes + backslashes + '""');
+  text = text.replace(/(\\+)$/, "$1$1");
+  return '"' + text + '"';
 }
 
 function toolItemKind(item) {
@@ -169,25 +217,29 @@ function resolveCodexSpawn(launchPlan, codexArgs, { cwd, env, platform }) {
   }
   if (typeof launchPlan.spawnCommand === "string" && launchPlan.spawnCommand.length > 0) {
     const spawnOptions = isPlainObject(launchPlan.spawnOptions) ? { ...launchPlan.spawnOptions } : {};
-    if (
-      (launchPlan.shimType === "cmd-wrapper" || launchPlan.shimType === "ps1-wrapper") &&
-      typeof launchPlan.resolvedPath === "string" &&
-      launchPlan.resolvedPath.length > 0
-    ) {
-      const launch = resolveCommandLaunch({
-        command: launchPlan.resolvedPath,
-        args: codexArgs,
-        env,
-        cwd,
-        platform
-      });
-      return {
-        spawnCommand: launch.spawnCommand,
-        spawnArgs: [...launch.spawnArgs],
-        spawnOptions: { ...launch.spawnOptions }
-      };
+    const baseArgs = Array.isArray(launchPlan.spawnArgs) ? [...launchPlan.spawnArgs] : [];
+    if (launchPlan.shimType === "cmd-wrapper") {
+      const lastIndex = baseArgs.length - 1;
+      const last = lastIndex >= 0 ? baseArgs[lastIndex] : null;
+      if (typeof last === "string" && last.startsWith('"') && last.endsWith('"')) {
+        for (const arg of codexArgs) {
+          if (/[\r\n]/.test(arg) || arg.includes("%") || arg.includes("!")) {
+            throw driverError("invalid_command", "Codex arguments for a Windows .cmd wrapper must not contain CR, LF, % or !.", {
+              phase: "spawn",
+              reason: "unsafe_cmd_character",
+              field: "codexArgs"
+            });
+          }
+        }
+        const quoted = codexArgs.map(quoteCmdArgument).join(" ");
+        baseArgs[lastIndex] = `${last.slice(0, -1)} ${quoted}"`;
+        return {
+          spawnCommand: launchPlan.spawnCommand,
+          spawnArgs: baseArgs,
+          spawnOptions
+        };
+      }
     }
-    const baseArgs = Array.isArray(launchPlan.spawnArgs) ? launchPlan.spawnArgs : [];
     return {
       spawnCommand: launchPlan.spawnCommand,
       spawnArgs: [...baseArgs, ...codexArgs],
@@ -278,18 +330,21 @@ export class CodexDriver {
     if (typeof model === "string" && model.length > 0) codexArgs.push("-m", model);
     if (resumed) codexArgs.push("resume", externalSessionId);
     codexArgs.push("-");
-    for (let index = 0; index < codexArgs.length; index += 1) {
-      if (codexArgs[index] === "--full-auto" || codexArgs[index] === "-a") {
-        throw driverError(ERROR_CODES.INVALID_PARAMS, "Forbidden codex exec flag.", {
-          reason: "forbidden_flag",
-          flag: codexArgs[index]
-        });
-      }
-    }
+    assertNoForbiddenCodexFlags(codexArgs, "codex_args");
 
     const env = isPlainObject(this._launchPlan?.env) ? this._launchPlan.env : process.env;
     const platform = process.platform;
+    if (isPlainObject(this._launchPlan)) {
+      const baseValues = Array.isArray(this._launchPlan.spawnArgs)
+        ? this._launchPlan.spawnArgs
+        : (Array.isArray(this._launchPlan.args) ? this._launchPlan.args : []);
+      assertNoForbiddenCodexFlags(baseValues, "launch_plan");
+      if (typeof this._launchPlan.command === "string") {
+        assertNoForbiddenCodexFlags([this._launchPlan.command], "launch_plan");
+      }
+    }
     const spawnSpec = resolveCodexSpawn(this._launchPlan, codexArgs, { cwd, env, platform });
+    assertNoForbiddenCodexFlags(spawnSpec.spawnArgs, "spawn_args");
     let child;
     try {
       child = spawn(spawnSpec.spawnCommand, spawnSpec.spawnArgs, {
@@ -344,6 +399,8 @@ export class CodexDriver {
       syntheticToolIds: 0,
       stdoutBuffer: "",
       stdoutFlushed: false,
+      stdoutEnded: false,
+      stderrEnded: false,
       stderrBuffer: "",
       noiseBuffer: "",
       exitInfo: null,
@@ -542,12 +599,22 @@ export class CodexDriver {
         handleStdoutLine(remaining.replace(/\r$/, ""));
       }
     };
+    const stdoutDecoder = new StringDecoder("utf8");
+    const stderrDecoder = new StringDecoder("utf8");
     const finalizeExit = (code, signal) => {
       if (run.finalized) return;
       run.finalized = true;
       if (run.exitTimer !== null) {
         clearTimeout(run.exitTimer);
         run.exitTimer = null;
+      }
+      if (!run.stdoutEnded) {
+        run.stdoutEnded = true;
+        run.stdoutBuffer += stdoutDecoder.end();
+      }
+      if (!run.stderrEnded) {
+        run.stderrEnded = true;
+        run.stderrBuffer += stderrDecoder.end();
       }
       flushStdoutPartial();
       const exitCode = Number.isInteger(code) ? code : null;
@@ -587,7 +654,7 @@ export class CodexDriver {
     };
 
     child.stdout.on("data", (chunk) => {
-      run.stdoutBuffer += chunk.toString("utf8");
+      run.stdoutBuffer += stdoutDecoder.write(chunk);
       let newlineIndex = run.stdoutBuffer.indexOf("\n");
       while (newlineIndex !== -1) {
         let line = run.stdoutBuffer.slice(0, newlineIndex);
@@ -598,6 +665,10 @@ export class CodexDriver {
       }
     });
     child.stdout.on("end", () => {
+      if (!run.stdoutEnded) {
+        run.stdoutEnded = true;
+        run.stdoutBuffer += stdoutDecoder.end();
+      }
       if (run.stdoutBuffer.length > 0) {
         const remaining = run.stdoutBuffer;
         run.stdoutBuffer = "";
@@ -606,7 +677,16 @@ export class CodexDriver {
       run.stdoutFlushed = true;
     });
     child.stderr.on("data", (chunk) => {
-      run.stderrBuffer += chunk.toString("utf8");
+      run.stderrBuffer += stderrDecoder.write(chunk);
+      if (run.stderrBuffer.length > MAX_STDERR_CHARS) {
+        run.stderrBuffer = run.stderrBuffer.slice(-MAX_STDERR_CHARS);
+      }
+    });
+    child.stderr.on("end", () => {
+      if (!run.stderrEnded) {
+        run.stderrEnded = true;
+        run.stderrBuffer += stderrDecoder.end();
+      }
       if (run.stderrBuffer.length > MAX_STDERR_CHARS) {
         run.stderrBuffer = run.stderrBuffer.slice(-MAX_STDERR_CHARS);
       }
