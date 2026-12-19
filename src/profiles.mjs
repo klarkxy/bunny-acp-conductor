@@ -104,6 +104,12 @@ function validateEnv(raw, fieldPath, errors) {
   return normalized;
 }
 
+export function validateEnvConstants(raw, fieldPath = "$.env") {
+  const errors = [];
+  const value = validateEnv(raw, fieldPath, errors);
+  return { ok: errors.length === 0, value, errors };
+}
+
 function validatePermission(raw, fieldPath, errors) {
   const before = errors.length;
   if (!isPlainObject(raw)) {

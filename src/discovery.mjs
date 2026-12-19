@@ -7,7 +7,7 @@ import { terminateProcessTree } from "./acp/process-tree.mjs";
 import { resolveCommandLaunch } from "./exec-resolve.mjs";
 import { redactText } from "./log.mjs";
 import { getDataPaths, resolveDataDir } from "./paths.mjs";
-import { buildSpawnEnvironment, loadOptionalProfilesConfig } from "./profiles.mjs";
+import { PROFILE_ID_PATTERN, buildSpawnEnvironment, loadOptionalProfilesConfig, validateEnvConstants } from "./profiles.mjs";
 
 export const BUILTIN_AGENT_SPECS = [
   { id: "opencode", name: "OpenCode", driver: "acp", command: "opencode", args: ["acp"] },
@@ -36,6 +36,23 @@ function probeError(code, message) {
   return error;
 }
 
+function deriveAgentId(command) {
+  const base = path.basename(command.replace(/\\/g, "/"));
+  const dot = base.lastIndexOf(".");
+  const stem = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
+  let cleaned = stem
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z]+/, "")
+    .replace(/[-._]+$/g, "");
+  if (cleaned === "") cleaned = "agent";
+  if (cleaned.length > 64) cleaned = cleaned.slice(0, 64).replace(/[-._]+$/g, "");
+  if (!PROFILE_ID_PATTERN.test(cleaned)) {
+    cleaned = ("agent-" + cleaned).replace(/[^a-z0-9._-]+/g, "-").slice(0, 64).replace(/[-._]+$/g, "");
+    if (!PROFILE_ID_PATTERN.test(cleaned)) cleaned = "agent";
+  }
+  return cleaned;
+}
+
 function normalizeCustomAgent(customAgent) {
   if (!isPlainObject(customAgent)) {
     throw createError("invalid_params", "customAgent must be an object with a command.", { retryable: false });
@@ -48,22 +65,27 @@ function normalizeCustomAgent(customAgent) {
   if (!Array.isArray(args) || args.some((arg) => typeof arg !== "string" || arg.includes("\0"))) {
     throw createError("invalid_params", "customAgent.args must be an array of strings without NUL characters.", { retryable: false });
   }
-  const env = customAgent.env === undefined ? {} : customAgent.env;
-  if (!isPlainObject(env) || Object.values(env).some((value) => typeof value !== "string")) {
-    throw createError("invalid_params", "customAgent.env must be an object of string values.", { retryable: false });
+  const envCheck = validateEnvConstants(customAgent.env, "$.customAgent.env");
+  if (!envCheck.ok) {
+    throw createError("invalid_params", "customAgent.env must contain only valid non-sensitive string constants.", {
+      retryable: false,
+      details: { errors: envCheck.errors }
+    });
   }
   const driver = customAgent.driver === undefined ? "acp" : customAgent.driver;
   if (driver !== "acp" && driver !== "codex") {
     throw createError("invalid_params", 'customAgent.driver must be "acp" or "codex".', { retryable: false });
   }
-  let id = customAgent.id;
-  if (id === undefined) {
-    const base = path.basename(command.replace(/\\/g, "/"));
-    const dot = base.lastIndexOf(".");
-    id = (dot > 0 ? base.slice(0, dot) : base).toLowerCase();
-  }
-  if (typeof id !== "string" || id.trim() === "") {
-    throw createError("invalid_params", "customAgent.id must be a non-empty string.", { retryable: false });
+  let id;
+  if (customAgent.id !== undefined) {
+    if (typeof customAgent.id !== "string" || !PROFILE_ID_PATTERN.test(customAgent.id)) {
+      throw createError("invalid_params", "customAgent.id must match " + PROFILE_ID_PATTERN.source + ".", {
+        retryable: false
+      });
+    }
+    id = customAgent.id;
+  } else {
+    id = deriveAgentId(command);
   }
   const name = typeof customAgent.name === "string" && customAgent.name.trim() !== "" ? customAgent.name : id;
   return {
@@ -72,11 +94,10 @@ function normalizeCustomAgent(customAgent) {
     driver,
     command,
     args: [...args],
-    env: { ...env },
+    env: { ...envCheck.value },
     source: "custom"
   };
 }
-
 function buildCandidateSpecs({ configPath, customAgent }) {
   const specs = BUILTIN_AGENT_SPECS.map((spec) => ({
     id: spec.id,
@@ -120,6 +141,27 @@ function buildCandidateSpecs({ configPath, customAgent }) {
   return specs;
 }
 
+function normalizeCachedAgent(agent) {
+  if (!isPlainObject(agent)) return null;
+  const authStatus = agent.auth_status === "ready" || agent.auth_status === "auth_required" || agent.auth_status === "unknown"
+    ? agent.auth_status
+    : "unknown";
+  const reason = agent.reason === "executable_not_found" || agent.reason === "probe_failed" ? agent.reason : null;
+  return {
+    ...agent,
+    resolved_path: typeof agent.resolved_path === "string" ? agent.resolved_path : null,
+    installed: agent.installed === true,
+    available: agent.available === true,
+    reason,
+    version: typeof agent.version === "string" ? agent.version : null,
+    capabilities: isPlainObject(agent.capabilities) ? agent.capabilities : null,
+    auth_status: authStatus,
+    auth_methods: Array.isArray(agent.auth_methods) ? agent.auth_methods : [],
+    error_message: typeof agent.error_message === "string" ? agent.error_message : null,
+    env: isPlainObject(agent.env) ? agent.env : {}
+  };
+}
+
 function readCacheFile(cachePath) {
   let text;
   try {
@@ -137,9 +179,9 @@ function readCacheFile(cachePath) {
   if (!isPlainObject(parsed) || parsed.schema_version !== CACHE_SCHEMA_VERSION) return null;
   if (typeof parsed.discovered_at !== "string" || !Number.isFinite(Date.parse(parsed.discovered_at))) return null;
   if (!Array.isArray(parsed.agents)) return null;
-  return parsed;
+  const agents = parsed.agents.map(normalizeCachedAgent).filter((agent) => agent !== null);
+  return { ...parsed, agents };
 }
-
 function readFreshCache(cachePath, cacheTtlMs) {
   const parsed = readCacheFile(cachePath);
   if (parsed === null) return null;
@@ -223,12 +265,31 @@ async function cleanupProbeChild(child, platform, probeTimeoutMs) {
   }
 }
 
+function isAuthRequiredError(error) {
+  if (!isPlainObject(error)) return false;
+  const message = typeof error.message === "string" ? error.message : "";
+  return /authentication required|auth required|unauthori[sz]ed|login required/i.test(message);
+}
+
+function failedProbe(message, authStatus, errorCode) {
+  return {
+    available: false,
+    reason: "probe_failed",
+    version: null,
+    capabilities: null,
+    auth_status: authStatus || "unknown",
+    auth_methods: [],
+    error_message: sanitizeErrorMessage(message),
+    ...(typeof errorCode === "string" ? { error_code: errorCode } : {})
+  };
+}
+
 async function probeAcp(launch, { env, platform, probeTimeoutMs }) {
   let child;
   try {
     child = spawnProbe(launch, launch.spawnArgs, env, platform);
   } catch (error) {
-    return { available: false, reason: "probe_failed", error_message: sanitizeErrorMessage(error) };
+    return failedProbe(error, "unknown");
   }
   let timer = null;
   try {
@@ -243,13 +304,13 @@ async function probeAcp(launch, { env, platform, probeTimeoutMs }) {
         handler(value);
       };
       timer = setTimeout(() => {
-        finish(reject, probeError("probe_timeout", `ACP initialize probe timed out after ${probeTimeoutMs} ms.`));
+        finish(reject, probeError("probe_timeout", "ACP initialize probe timed out after " + probeTimeoutMs + " ms."));
       }, Math.max(1, probeTimeoutMs));
       child.once("error", (error) => finish(reject, error));
       child.once("exit", (code, signal) => {
         finish(
           reject,
-          probeError("probe_exited", `ACP probe process exited before an initialize response (code=${code ?? "null"}, signal=${signal ?? "null"}).`)
+          probeError("probe_exited", "ACP probe process exited before an initialize response (code=" + (code ?? "null") + ", signal=" + (signal ?? "null") + ").")
         );
       });
       child.stdin.on("error", () => {});
@@ -285,7 +346,7 @@ async function probeAcp(launch, { env, platform, probeTimeoutMs }) {
           method: "initialize",
           params: buildInitializeParams()
         };
-        child.stdin.write(`${JSON.stringify(request)}\n`);
+        child.stdin.write(JSON.stringify(request) + "\n");
       } catch (error) {
         finish(reject, error);
       }
@@ -295,37 +356,46 @@ async function probeAcp(launch, { env, platform, probeTimeoutMs }) {
       const message = isPlainObject(response.error) && typeof response.error.message === "string"
         ? response.error.message
         : "ACP initialize returned an error response.";
-      return { available: false, reason: "probe_failed", error_message: sanitizeErrorMessage(message) };
+      return failedProbe(message, isAuthRequiredError(response.error) ? "auth_required" : "unknown");
     }
     const parsed = parseInitializeResult(response.result);
     if (!parsed.ok) {
-      return { available: false, reason: "probe_failed", error_message: sanitizeErrorMessage(parsed.error.message) };
+      return failedProbe(parsed.error.message, "unknown");
     }
+    const value = parsed.value;
+    const agentInfo = value.agentInfo;
+    const authMethods = Array.isArray(value.authMethods)
+      ? value.authMethods
+        .map((method) => {
+          if (method && typeof method.id === "string") return method.id;
+          if (method && typeof method.name === "string") return method.name;
+          return null;
+        })
+        .filter((item) => typeof item === "string" && item.length > 0)
+      : [];
     return {
       available: true,
-      protocol_version: parsed.value.protocolVersion,
-      agent_info: parsed.value.agentInfo,
-      capabilities: parsed.value.agentCapabilities,
-      auth_methods: parsed.value.authMethods
+      reason: null,
+      version: agentInfo && typeof agentInfo.version === "string" ? agentInfo.version : null,
+      protocol_version: value.protocolVersion,
+      agent_info: agentInfo,
+      capabilities: value.agentCapabilities,
+      auth_status: "unknown",
+      auth_methods: authMethods,
+      error_message: null
     };
   } catch (error) {
-    return {
-      available: false,
-      reason: "probe_failed",
-      error_code: typeof error?.code === "string" ? error.code : "probe_failed",
-      error_message: sanitizeErrorMessage(error)
-    };
+    return failedProbe(error, "unknown", typeof error?.code === "string" ? error.code : "probe_failed");
   } finally {
     await cleanupProbeChild(child, platform, probeTimeoutMs);
   }
 }
-
 async function probeCodex(launch, { env, platform, probeTimeoutMs }) {
   let child;
   try {
     child = spawnProbe(launch, [...launch.spawnArgs, "--version"], env, platform);
   } catch (error) {
-    return { available: false, reason: "probe_failed", error_message: sanitizeErrorMessage(error) };
+    return failedProbe(error, "unknown");
   }
   let timer = null;
   try {
@@ -340,7 +410,7 @@ async function probeCodex(launch, { env, platform, probeTimeoutMs }) {
         handler(value);
       };
       timer = setTimeout(() => {
-        finish(reject, probeError("probe_timeout", `codex --version probe timed out after ${probeTimeoutMs} ms.`));
+        finish(reject, probeError("probe_timeout", "codex --version probe timed out after " + probeTimeoutMs + " ms."));
       }, Math.max(1, probeTimeoutMs));
       child.once("error", (error) => finish(reject, error));
       child.stdout.on("error", () => {});
@@ -360,22 +430,20 @@ async function probeCodex(launch, { env, platform, probeTimeoutMs }) {
       child.once("close", (code, signal) => finish(resolve, { code, signal, stdout, stderr }));
     });
     if (outcome.code !== 0) {
-      return {
-        available: false,
-        reason: "probe_failed",
-        error_message: sanitizeErrorMessage(
-          `codex --version exited with code ${outcome.code ?? "null"} (signal ${outcome.signal ?? "null"}).`
-        )
-      };
+      return failedProbe(
+        "codex --version exited with code " + (outcome.code ?? "null") + " (signal " + (outcome.signal ?? "null") + ").",
+        "unknown"
+      );
     }
     const firstLine = outcome.stdout.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0) ?? "";
     if (firstLine === "") {
-      return { available: false, reason: "probe_failed", error_message: "codex --version produced no output." };
+      return failedProbe("codex --version produced no output.", "unknown");
     }
     const versionMatch = /^codex-cli\s+([0-9A-Za-z._+-]+)/i.exec(firstLine) ?? /([0-9]+\.[0-9A-Za-z._+-]*)/.exec(firstLine);
     const versionNumber = versionMatch ? versionMatch[1] : null;
     return {
       available: true,
+      reason: null,
       version: firstLine,
       version_number: versionNumber,
       agent_info: { name: "codex", title: "Codex CLI", version: versionNumber },
@@ -383,21 +451,37 @@ async function probeCodex(launch, { env, platform, probeTimeoutMs }) {
         loadSession: true,
         promptCapabilities: { image: false, embeddedContext: false },
         supportsResume: true
-      }
+      },
+      auth_status: "unknown",
+      auth_methods: [],
+      error_message: null
     };
   } catch (error) {
-    return {
-      available: false,
-      reason: "probe_failed",
-      error_code: typeof error?.code === "string" ? error.code : "probe_failed",
-      error_message: sanitizeErrorMessage(error)
-    };
+    return failedProbe(error, "unknown", typeof error?.code === "string" ? error.code : "probe_failed");
   } finally {
     await cleanupProbeChild(child, platform, probeTimeoutMs);
   }
 }
-
 async function probeSpec(spec, { env, platform, probeTimeoutMs }) {
+  const snapshotEnv = { ...(spec.env ?? {}) };
+  const base = {
+    id: spec.id,
+    name: spec.name,
+    driver: spec.driver,
+    command: spec.command,
+    args: [...spec.args],
+    resolved_path: null,
+    installed: false,
+    available: false,
+    reason: "executable_not_found",
+    version: null,
+    capabilities: null,
+    auth_status: "unknown",
+    auth_methods: [],
+    source: spec.source,
+    error_message: null,
+    env: snapshotEnv
+  };
   let launch;
   try {
     launch = resolveCommandLaunch({
@@ -408,31 +492,18 @@ async function probeSpec(spec, { env, platform, probeTimeoutMs }) {
       platform
     });
   } catch (error) {
-    const reason = error?.code === "invalid_command" ? "invalid_command" : "executable_not_found";
     return {
-      id: spec.id,
-      name: spec.name,
-      driver: spec.driver,
-      source: spec.source,
-      command: spec.command,
-      args: [...spec.args],
-      installed: false,
-      available: false,
-      reason,
-      ...(reason === "invalid_command" ? { error_message: sanitizeErrorMessage(error) } : {})
+      ...base,
+      ...(error?.code === "invalid_command" ? { error_message: sanitizeErrorMessage(error) } : {})
     };
   }
 
-  const base = {
-    id: spec.id,
-    name: spec.name,
-    driver: spec.driver,
-    source: spec.source,
-    command: spec.command,
-    args: [...spec.args],
+  const installedBase = {
+    ...base,
     installed: true,
     resolved_path: launch.resolvedPath,
-    shim_type: launch.shimType
+    shim_type: launch.shimType,
+    reason: null
   };
 
   let probeResult;
@@ -449,16 +520,15 @@ async function probeSpec(spec, { env, platform, probeTimeoutMs }) {
       probeTimeoutMs
     });
   } else {
-    probeResult = { available: false, reason: "unsupported_driver", error_message: `Unsupported driver "${spec.driver}".` };
+    probeResult = failedProbe("Unsupported driver: " + String(spec.driver), "unknown");
   }
 
   return {
-    ...base,
-    available: probeResult.available === true,
-    ...probeResult
+    ...installedBase,
+    ...probeResult,
+    available: probeResult.available === true
   };
 }
-
 export async function discoverAgents({
   dataDir: dataDirOption,
   configPath: configPathOption,

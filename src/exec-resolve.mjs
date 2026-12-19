@@ -140,23 +140,146 @@ function splitWindowsPath(env) {
 }
 
 function quoteCmdArgument(value) {
-  return `"${String(value).replace(/"/g, '""')}"`;
+  let text = String(value);
+  text = text.replace(/(\\*)"/g, (_, backslashes) => backslashes + backslashes + '""');
+  text = text.replace(/(\\+)$/, "$1$1");
+  return '"' + text + '"';
 }
-
 function assertCmdWrapperSafe(resolvedPath, args) {
-  if (/[\r\n]/.test(resolvedPath)) {
-    throw invalidCommand("Windows command path must not contain CR or LF characters for .cmd/.bat wrappers.", {
-      field: "command"
-    });
-  }
+  const checkToken = (value, field, index) => {
+    if (/[\r\n]/.test(value)) {
+      const detail = field === "command"
+        ? { field, reason: "line_break" }
+        : { field, index, reason: "line_break" };
+      throw invalidCommand("Windows .cmd/.bat wrapper input must not contain CR or LF characters.", detail);
+    }
+    if (value.includes("%") || value.includes("!")) {
+      const detail = field === "command"
+        ? { field, reason: "unsafe_cmd_character" }
+        : { field, index, reason: "unsafe_cmd_character" };
+      throw invalidCommand(
+        "Windows .cmd/.bat wrapper input must not contain % or ! because cmd.exe expansion cannot be safely quoted.",
+        detail
+      );
+    }
+  };
+  checkToken(resolvedPath, "command");
   for (let index = 0; index < args.length; index += 1) {
-    if (/[\r\n]/.test(args[index])) {
-      throw invalidCommand(`args[${index}] must not contain CR or LF characters for .cmd/.bat wrappers.`, {
-        field: "args",
-        index
-      });
+    checkToken(args[index], "args", index);
+  }
+}
+function splitBatchCommands(line) {
+  const segments = [];
+  let start = 0;
+  let inQuotes = false;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index];
+    if (char === '"') {
+      inQuotes = !inQuotes;
+      continue;
+    }
+    if (inQuotes) continue;
+    if (char === "&" || char === "|") {
+      segments.push(line.slice(start, index));
+      while (index + 1 < line.length && (line[index + 1] === "&" || line[index + 1] === "|")) {
+        index += 1;
+      }
+      start = index + 1;
     }
   }
+  segments.push(line.slice(start));
+  return segments.map((segment) => segment.trim()).filter((segment) => segment.length > 0);
+}
+
+function tokenizeBatchSegment(segment) {
+  const tokens = [];
+  const pattern = /"([^"]*)"|(\S+)/g;
+  let match;
+  while ((match = pattern.exec(segment)) !== null) {
+    tokens.push(match[1] !== undefined ? match[1] : match[2]);
+  }
+  return tokens;
+}
+
+function isAllowedLeadingBatchSegment(segment) {
+  const lower = segment.trim().toLowerCase();
+  if (lower === "endlocal" || lower === "@endlocal") return true;
+  if (/^@?setlocal(?:\s+enabledelayedexpansion)?$/.test(lower)) return true;
+  if (/^@?goto\s+\S+(?:\s+2>nul)?$/.test(lower)) return true;
+  if (/^@?title\s+%comspec%$/.test(lower)) return true;
+  return false;
+}
+
+function hasNodeProgAssignment(content) {
+  const lines = content.split(/\r?\n/);
+  for (const line of lines) {
+    const match = /^\s*@?set\s+(?:"_prog=(.*?)"|_prog=(.*))$/i.exec(line);
+    if (match === null) continue;
+    const rawValue = (match[1] ?? match[2] ?? "").trim().replace(/^"(.*)"$/, "$1");
+    const value = rawValue.toLowerCase().replace(/\//g, "\\");
+    if (value === "node" || value === "node.exe" || value === "%~dp0\\node.exe" || value === "%dp0%\\node.exe") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isNodeCommandToken(token, hasNodeProg) {
+  const normalized = token.replace(/\//g, "\\").toLowerCase();
+  if (normalized === "node" || normalized === "node.exe") return true;
+  if (normalized === "%~dp0\\node.exe" || normalized === "%dp0%\\node.exe") return true;
+  if (normalized === "%_prog%" && hasNodeProg) return true;
+  return false;
+}
+
+function resolveShimEntryToken(token, shimDir) {
+  if (token.includes('"')) return null;
+  const normalized = token.replace(/\//g, "\\");
+  const lower = normalized.toLowerCase();
+  let remainder;
+  if (lower.startsWith("%~dp0")) {
+    remainder = normalized.slice(5);
+  } else if (lower.startsWith("%dp0%")) {
+    remainder = normalized.slice(5);
+  } else {
+    return null;
+  }
+  remainder = remainder.replace(/^\\+/, "");
+  if (remainder.length === 0) return null;
+  if (remainder.includes("%")) return null;
+  if (/^[A-Za-z]:/.test(remainder) || remainder.startsWith("\\\\")) return null;
+  const relativePath = remainder.replace(/\\/g, "/");
+  if (relativePath.includes(":")) return null;
+  const segments = relativePath.split("/");
+  if (segments[0] !== "node_modules" && segments[0] !== "..") return null;
+  if (segments[0] === "node_modules" && segments.includes("..")) return null;
+  const resolved = path.resolve(shimDir, relativePath);
+  if (!NODE_SCRIPT_EXTENSIONS.has(extensionOf(resolved))) return null;
+  if (!isFile(resolved)) return null;
+  return resolved;
+}
+
+function matchNodeInvocationSegment(segment, shimDir, hasNodeProg) {
+  const tokens = tokenizeBatchSegment(segment);
+  if (tokens.length === 3 && tokens[2] === "%*" && isNodeCommandToken(tokens[0], hasNodeProg)) {
+    return resolveShimEntryToken(tokens[1], shimDir);
+  }
+  if (tokens.length === 2 && tokens[1] === "%*") {
+    return resolveShimEntryToken(tokens[0], shimDir);
+  }
+  return null;
+}
+
+function findShimEntryInLine(line, shimDir, hasNodeProg) {
+  const trimmed = line.trim();
+  if (trimmed === "") return null;
+  if (/^@?(?:rem(?:\s|$)|::|echo(?:\s|$))/i.test(trimmed)) return null;
+  const segments = splitBatchCommands(trimmed);
+  if (segments.length === 0) return null;
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    if (!isAllowedLeadingBatchSegment(segments[index])) return null;
+  }
+  return matchNodeInvocationSegment(segments[segments.length - 1], shimDir, hasNodeProg);
 }
 
 function tryUnwrapNodeCmdShim(resolvedPath, args) {
@@ -175,30 +298,24 @@ function tryUnwrapNodeCmdShim(resolvedPath, args) {
   }
   if (content.charCodeAt(0) === 0xfeff) content = content.slice(1);
   const shimDir = path.dirname(resolvedPath);
-  const tokenPattern = /"([^"\r\n]+\.(?:js|mjs|cjs))"|'([^'\r\n]+\.(?:js|mjs|cjs))'|([^\s"'<>|&]+\.(?:js|mjs|cjs))/gi;
-  let match;
-  while ((match = tokenPattern.exec(content)) !== null) {
-    const raw = match[1] ?? match[2] ?? match[3];
-    if (!raw) continue;
-    let expanded = raw
-      .replace(/%~dp0/gi, `${shimDir}${path.sep}`)
-      .replace(/%dp0%/gi, `${shimDir}${path.sep}`);
-    if (expanded.includes("%")) continue;
-    if (path.sep === "/") expanded = expanded.replace(/\\/g, "/").replace(/\/+/g, "/");
-    const candidate = path.resolve(shimDir, expanded);
-    if (!NODE_SCRIPT_EXTENSIONS.has(extensionOf(candidate))) continue;
-    if (!isFile(candidate)) continue;
-    return {
-      spawnCommand: process.execPath,
-      spawnArgs: [candidate, ...args],
-      spawnOptions: {},
-      resolvedPath,
-      shimType: "npm-node-shim"
-    };
+  const hasNodeProg = hasNodeProgAssignment(content);
+  const entries = new Map();
+  for (const line of content.split(/\r?\n/)) {
+    const entry = findShimEntryInLine(line, shimDir, hasNodeProg);
+    if (entry === null) continue;
+    const key = process.platform === "win32" ? entry.toLowerCase() : entry;
+    if (!entries.has(key)) entries.set(key, entry);
   }
-  return null;
+  if (entries.size !== 1) return null;
+  const candidate = Array.from(entries.values())[0];
+  return {
+    spawnCommand: process.execPath,
+    spawnArgs: [candidate, ...args],
+    spawnOptions: {},
+    resolvedPath,
+    shimType: "npm-node-shim"
+  };
 }
-
 function findPowerShell(env, cwd) {
   const directories = splitWindowsPath(env);
   for (const name of ["pwsh.exe", "powershell.exe"]) {
@@ -225,7 +342,19 @@ function resolveCmdOrBat(resolvedPath, args, env, cwd) {
   };
 }
 
+function assertPs1Safe(resolvedPath, args) {
+  if (/[\r\n]/.test(resolvedPath)) {
+    throw invalidCommand("PowerShell script path must not contain CR or LF characters.", { field: "command" });
+  }
+  for (let index = 0; index < args.length; index += 1) {
+    if (/[\r\n]/.test(args[index])) {
+      throw invalidCommand("PowerShell script arguments must not contain CR or LF characters.", { field: "args", index });
+    }
+  }
+}
+
 function resolvePs1(resolvedPath, args, env, cwd) {
+  assertPs1Safe(resolvedPath, args);
   const powerShell = findPowerShell(env, cwd);
   return {
     spawnCommand: powerShell,
@@ -235,7 +364,6 @@ function resolvePs1(resolvedPath, args, env, cwd) {
     shimType: "ps1-wrapper"
   };
 }
-
 function resolveWindows(command, args, env, cwd, platform) {
   const normalized = command.replace(/\\/g, "/");
   const explicitExt = extensionOf(normalized);

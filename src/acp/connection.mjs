@@ -129,13 +129,15 @@ export class AcpConnection {
 
     let child;
     try {
+      const planSpawnOptions = isPlainObject(plan.spawnOptions) ? plan.spawnOptions : {};
       child = spawnImpl(plan.command, plan.args, {
         cwd: plan.cwd,
         env: plan.env,
         shell: false,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
-        detached: platform !== "win32"
+        detached: platform !== "win32",
+        ...planSpawnOptions
       });
     } catch (error) {
       throw new AcpError(createError(

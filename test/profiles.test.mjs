@@ -543,4 +543,12 @@ test("win32 cmd shims unwrap npm and pnpm node entry scripts and ps1 files resol
     "value"
   ]);
   assert.equal(ps1Plan.plan.shell, false);
+
+  const ps1BadArgs = prepareLaunchPlan(
+    { ...profile, command: ps1Path, args: ["line1\nline2"] },
+    { cwd: root, env, platform: "win32" }
+  );
+  assert.equal(ps1BadArgs.ok, false);
+  assert.equal(ps1BadArgs.error.code, "agent_unavailable");
+  assert.equal(ps1BadArgs.error.details.reason, "command_invalid");
 });

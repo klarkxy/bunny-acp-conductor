@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveCommandLaunch } from "../src/exec-resolve.mjs";
 import { BUILTIN_AGENT_SPECS, discoverAgents } from "../src/discovery.mjs";
 import { getDataPaths } from "../src/paths.mjs";
+import { PROFILE_ID_PATTERN, prepareLaunchPlan } from "../src/profiles.mjs";
 
 const FIXTURE = path.resolve(fileURLToPath(new URL("./fixtures/fake-acp-agent.mjs", import.meta.url)));
 const FIXTURE_URL = pathToFileURL(FIXTURE).href;
@@ -102,7 +103,11 @@ test("win32 npm .cmd shim resolves to node and completes an ACP initialize probe
   assert.equal(agent.capabilities.loadSession, true);
   assert.equal(agent.agent_info.name, "fake-acp-agent");
   assert.equal(agent.agent_info.version, "1.2.3");
-  assert.ok(Array.isArray(agent.auth_methods));
+  assert.equal(agent.version, "1.2.3");
+  assert.equal(agent.reason, null);
+  assert.equal(agent.auth_status, "unknown");
+  assert.deepEqual(agent.auth_methods, ["agent-login"]);
+  assert.deepEqual(agent.env, {});
   assert.ok(result.available_ids.includes("fake-cli"));
 });
 
@@ -212,7 +217,10 @@ test("discoverAgents finds opencode and codex from PATH with no config.json and 
   assert.equal(opencode.capabilities.loadSession, true);
   assert.equal(opencode.agent_info.name, "fake-acp-agent");
   assert.equal(opencode.agent_info.version, "1.2.3");
-  assert.ok(Array.isArray(opencode.auth_methods));
+  assert.equal(opencode.version, "1.2.3");
+  assert.equal(opencode.reason, null);
+  assert.equal(opencode.auth_status, "unknown");
+  assert.deepEqual(opencode.auth_methods, ["agent-login"]);
 
   const codex = byId.get("codex");
   assert.equal(codex.installed, true);
@@ -220,6 +228,9 @@ test("discoverAgents finds opencode and codex from PATH with no config.json and 
   assert.equal(codex.driver, "codex");
   assert.equal(codex.version, "codex-cli 0.172.0");
   assert.equal(codex.version_number, "0.172.0");
+  assert.equal(codex.reason, null);
+  assert.equal(codex.auth_status, "unknown");
+  assert.deepEqual(codex.auth_methods, []);
   assert.deepEqual(codex.capabilities, {
     loadSession: true,
     promptCapabilities: { image: false, embeddedContext: false },
@@ -231,6 +242,9 @@ test("discoverAgents finds opencode and codex from PATH with no config.json and 
     assert.equal(agent.installed, false);
     assert.equal(agent.available, false);
     assert.equal(agent.reason, "executable_not_found");
+    assert.equal(agent.auth_status, "unknown");
+    assert.deepEqual(agent.auth_methods, []);
+    assert.equal(agent.capabilities, null);
   }
   assert.deepEqual(result.available_ids, ["opencode", "codex"]);
 
@@ -276,7 +290,13 @@ test("discoverAgents serves TTL cache, re-probes on refresh, and persists custom
   const custom = await discoverAgents({
     dataDir,
     env,
-    customAgent: { id: "my-custom-acp", name: "My Custom ACP", command: process.execPath, args: [FIXTURE] },
+    customAgent: {
+      id: "my-custom-acp",
+      name: "My Custom ACP",
+      command: process.execPath,
+      args: [FIXTURE],
+      env: { CUSTOM_CONST: "custom-value" }
+    },
     probeTimeoutMs: 5000
   });
   assert.equal(custom.from_cache, false);
@@ -286,15 +306,23 @@ test("discoverAgents serves TTL cache, re-probes on refresh, and persists custom
   assert.equal(customAgent.available, true);
   assert.equal(customAgent.source, "custom");
   assert.equal(customAgent.driver, "acp");
+  assert.equal(customAgent.auth_status, "unknown");
   assert.equal(customAgent.capabilities.loadSession, true);
+  assert.deepEqual(customAgent.env, { CUSTOM_CONST: "custom-value" });
   assert.ok(custom.available_ids.includes("my-custom-acp"));
   assert.ok(custom.available_ids.includes("codex"));
 
   const cached = await discoverAgents({ dataDir, env, probeTimeoutMs: 5000 });
   assert.equal(cached.from_cache, true);
   assert.ok(cached.available_ids.includes("my-custom-acp"));
+  const cachedCustom = cached.agents.find((agent) => agent.id === "my-custom-acp");
+  assert.ok(cachedCustom);
+  assert.deepEqual(cachedCustom.env, { CUSTOM_CONST: "custom-value" });
   const cache = JSON.parse(fs.readFileSync(getDataPaths(dataDir).discoveryCache, "utf8"));
   assert.ok(cache.agents.some((agent) => agent.id === "my-custom-acp" && agent.available === true && agent.source === "custom"));
+  const cacheCustom = cache.agents.find((agent) => agent.id === "my-custom-acp");
+  assert.deepEqual(cacheCustom.env, { CUSTOM_CONST: "custom-value" });
+  assert.equal(cacheCustom.auth_status, "unknown");
 });
 
 test("POSIX resolution enforces PATH order, explicit relative paths and executable permissions", (t) => {
@@ -466,4 +494,227 @@ test("probe timeout kills the spawned probe process tree and returns probe_faile
   });
   const dead = await waitUntil(() => !isProcessAlive(pid), 2000);
   assert.equal(dead, true, "probe grandchild process should be terminated");
+});
+
+test("win32 cmd wrapper rejects percent and delayed-expansion input and round-trips safe arguments through real cmd.exe", (t) => {
+  const root = tempDir(t, "bac-discovery-cmd-safe-");
+  const spacedDir = path.join(root, "space dir");
+  fs.mkdirSync(spacedDir, { recursive: true });
+  const recorder = path.join(spacedDir, "record args.mjs");
+  fs.writeFileSync(recorder, "process.stdout.write(JSON.stringify(process.argv.slice(2)));" + LF, "utf8");
+  const cmdPath = path.join(spacedDir, "record wrapper.cmd");
+  const cmdLine = "@echo off" + CRLF + '"' + process.execPath + '" "' + recorder + '" %*' + CRLF;
+  fs.writeFileSync(cmdPath, cmdLine, "utf8");
+  const marker = path.join(root, "PWNED.txt");
+  const payload = 'x" & echo PERCENT_INJECTED > "' + marker + '" & rem "';
+  const env = isolatedEnv({ ComSpec: process.env.ComSpec || "cmd.exe", PAYLOAD: payload, PATH: spacedDir });
+
+  for (const badArg of ["%PAYLOAD%", "%COMSPEC%", "100%", "!PAYLOAD!", "!COMSPEC!", "a!b"]) {
+    assert.throws(
+      () => resolveCommandLaunch({ command: cmdPath, args: [badArg], env, cwd: root, platform: "win32" }),
+      (error) => error && error.code === "invalid_command"
+    );
+  }
+  const percentPath = path.join(spacedDir, "bad%name.cmd");
+  fs.writeFileSync(percentPath, "@echo off" + CRLF, "utf8");
+  assert.throws(
+    () => resolveCommandLaunch({ command: percentPath, args: [], env, cwd: root, platform: "win32" }),
+    (error) => error && error.code === "invalid_command"
+  );
+
+  const safeArgs = [
+    "hello world",
+    'a"b',
+    'x" & echo INJECTED > "' + marker + '" & rem "',
+    "x&y",
+    "p|q",
+    "(paren)",
+    "semi;colon",
+    "a^b",
+    "trail" + BS,
+    "  leading",
+    "trailing  ",
+    ""
+  ];
+  const launch = resolveCommandLaunch({ command: cmdPath, args: safeArgs, env, cwd: root, platform: "win32" });
+  assert.equal(launch.shimType, "cmd-wrapper");
+  assert.equal(launch.spawnOptions.windowsVerbatimArguments, true);
+  if (process.platform === "win32") {
+    const run = spawnSync(launch.spawnCommand, launch.spawnArgs, {
+      env,
+      encoding: "utf8",
+      windowsVerbatimArguments: launch.spawnOptions.windowsVerbatimArguments
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout), safeArgs);
+    assert.equal(fs.existsSync(marker), false);
+  }
+});
+
+test("cmd shim unwrapping accepts only supported npm/pnpm/yarn node templates", (t) => {
+  const root = tempDir(t, "bac-discovery-shim-templates-");
+  const binDir = path.join(root, "bin");
+  const pkgDir = path.join(binDir, "node_modules", "pkg", "bin");
+  fs.mkdirSync(pkgDir, { recursive: true });
+  const entry = path.join(pkgDir, "cli.mjs");
+  fs.writeFileSync(entry, ACP_SOURCE, "utf8");
+  const externalDir = path.join(root, "external");
+  fs.mkdirSync(externalDir, { recursive: true });
+  const external = path.join(externalDir, "external.mjs");
+  const externalMarker = path.join(root, "external-ran.txt");
+  fs.writeFileSync(
+    external,
+    "import fs from \"node:fs\"; fs.writeFileSync(" + JSON.stringify(externalMarker) + ", \"ran\");" + LF,
+    "utf8"
+  );
+  const env = isolatedEnv({ PATH: binDir, PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD" });
+  const resolveShim = (name, content) => {
+    const cmdPath = path.join(binDir, name + ".cmd");
+    fs.writeFileSync(cmdPath, content, "utf8");
+    return resolveCommandLaunch({ command: cmdPath, args: ["arg one"], env, cwd: root, platform: "win32" });
+  };
+
+  const direct = resolveShim(
+    "direct",
+    "@ECHO off" + CRLF + '"%~dp0' + BS + "node_modules" + BS + "pkg" + BS + "bin" + BS + 'cli.mjs" %*' + CRLF
+  );
+  assert.equal(direct.shimType, "npm-node-shim");
+  assert.equal(direct.spawnCommand, process.execPath);
+  assert.deepEqual(direct.spawnArgs, [entry, "arg one"]);
+
+  const npmCanonical = resolveShim(
+    "npm-canonical",
+    [
+      "@ECHO off",
+      "GOTO start",
+      ":find_dp0",
+      "SET dp0=%~dp0",
+      "EXIT /b",
+      ":start",
+      "SETLOCAL",
+      "CALL :find_dp0",
+      'IF EXIST "%dp0%' + BS + 'node.exe" (',
+      '  SET "_prog=%dp0%' + BS + 'node.exe"',
+      ") ELSE (",
+      '  SET "_prog=node"',
+      "  SET PATHEXT=%PATHEXT:;.JS;=;%",
+      ")",
+      'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%' + BS + "node_modules" + BS + "pkg" + BS + "bin" + BS + 'cli.mjs" %*',
+      ""
+    ].join(CRLF)
+  );
+  assert.equal(npmCanonical.shimType, "npm-node-shim");
+  assert.deepEqual(npmCanonical.spawnArgs, [entry, "arg one"]);
+
+  const externalComment = "@ECHO off" + CRLF + 'REM "' + external + '" %*' + CRLF + "exit /b 7" + CRLF;
+  const commentLaunch = resolveShim("comment-external", externalComment);
+  assert.equal(commentLaunch.shimType, "cmd-wrapper");
+  if (process.platform === "win32") {
+    const run = spawnSync(commentLaunch.spawnCommand, commentLaunch.spawnArgs, {
+      env,
+      encoding: "utf8",
+      windowsVerbatimArguments: commentLaunch.spawnOptions.windowsVerbatimArguments
+    });
+    assert.equal(run.status, 7, run.stderr);
+    assert.equal(fs.existsSync(externalMarker), false);
+  }
+
+  assert.equal(
+    resolveShim("echo", "@ECHO off" + CRLF + 'echo "%~dp0' + BS + "node_modules" + BS + "pkg" + BS + "bin" + BS + 'cli.mjs" %*' + CRLF).shimType,
+    "cmd-wrapper"
+  );
+  assert.equal(
+    resolveShim("multi-before", "@ECHO off" + CRLF + 'echo before & "%~dp0' + BS + "node_modules" + BS + "pkg" + BS + "bin" + BS + 'cli.mjs" %*' + CRLF).shimType,
+    "cmd-wrapper"
+  );
+  assert.equal(
+    resolveShim("multi-after", "@ECHO off" + CRLF + '"%~dp0' + BS + "node_modules" + BS + "pkg" + BS + "bin" + BS + 'cli.mjs" %* & echo after' + CRLF).shimType,
+    "cmd-wrapper"
+  );
+  assert.equal(
+    resolveShim("non-node", "@ECHO off" + CRLF + 'python "%~dp0' + BS + "node_modules" + BS + "pkg" + BS + "bin" + BS + 'cli.mjs" %*' + CRLF).shimType,
+    "cmd-wrapper"
+  );
+  assert.equal(
+    resolveShim("absolute-external", "@ECHO off" + CRLF + 'node "' + external + '" %*' + CRLF).shimType,
+    "cmd-wrapper"
+  );
+});
+
+test("customAgent derives sanitized legal IDs, rejects invalid or sensitive input, and restores env from cache", async (t) => {
+  const root = tempDir(t, "bac-discovery-custom-");
+  const dataDir = path.join(root, "data");
+  const scriptPath = path.join(root, "my agent!.mjs");
+  fs.writeFileSync(scriptPath, ACP_SOURCE, "utf8");
+  const env = isolatedEnv({ PATH: path.join(root, "empty-bin"), PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD" });
+
+  await assert.rejects(
+    () => discoverAgents({ dataDir, env, customAgent: { id: "my agent!", command: scriptPath } }),
+    (error) => error && error.code === "invalid_params"
+  );
+  await assert.rejects(
+    () => discoverAgents({
+      dataDir,
+      env,
+      customAgent: {
+        id: "secret-agent",
+        command: process.execPath,
+        args: [FIXTURE],
+        env: { API_KEY: "sk-secret-value" }
+      }
+    }),
+    (error) => error && error.code === "invalid_params"
+  );
+
+  const custom = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: {
+      command: scriptPath,
+      name: "Spaced Custom",
+      args: [],
+      env: { CUSTOM_FLAG: "flag-value", CUSTOM_OTHER: "other-value" }
+    }
+  });
+  const agent = custom.agents.find((item) => item.id === "my-agent");
+  assert.ok(agent, "derived id should be sanitized to my-agent");
+  assert.match(agent.id, PROFILE_ID_PATTERN);
+  assert.equal(agent.source, "custom");
+  assert.equal(agent.available, true);
+  assert.equal(agent.auth_status, "unknown");
+  assert.deepEqual(agent.env, { CUSTOM_FLAG: "flag-value", CUSTOM_OTHER: "other-value" });
+
+  const cachePath = getDataPaths(dataDir).discoveryCache;
+  const cache = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+  const cachedSnapshot = cache.agents.find((item) => item.id === "my-agent");
+  assert.ok(cachedSnapshot);
+  assert.deepEqual(cachedSnapshot.env, { CUSTOM_FLAG: "flag-value", CUSTOM_OTHER: "other-value" });
+
+  const cached = await discoverAgents({ dataDir, env });
+  assert.equal(cached.from_cache, true);
+  const restored = cached.agents.find((item) => item.id === "my-agent");
+  assert.ok(restored);
+  assert.equal(restored.name, "Spaced Custom");
+  assert.equal(restored.driver, "acp");
+  assert.equal(restored.command, scriptPath);
+  assert.deepEqual(restored.args, []);
+  assert.deepEqual(restored.env, { CUSTOM_FLAG: "flag-value", CUSTOM_OTHER: "other-value" });
+  assert.equal(restored.auth_status, "unknown");
+
+  const plan = prepareLaunchPlan(
+    {
+      profile_id: restored.id,
+      display_name: restored.name,
+      command: restored.command,
+      args: restored.args,
+      env_passthrough: [],
+      env: restored.env,
+      allowed_cwd_roots: [root],
+      permission: { default: "deny", allow: [] }
+    },
+    { cwd: root, env, platform: process.platform }
+  );
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  assert.equal(plan.plan.env.CUSTOM_FLAG, "flag-value");
+  assert.equal(plan.plan.env.CUSTOM_OTHER, "other-value");
 });
