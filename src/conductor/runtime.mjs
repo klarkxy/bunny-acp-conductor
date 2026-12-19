@@ -4,12 +4,13 @@ import { createLogger, redactText } from "../log.mjs";
 import { openStore } from "../store.mjs";
 import { StoreError } from "../store/errors.mjs";
 import {
+  TURN_TERMINAL_PHASES,
   VALID_STOP_REASONS,
   computeRequestFingerprint,
   isTerminalTaskStatus,
   isTerminalTurnPhase
 } from "../store/domain.mjs";
-import { formatConfigErrors, loadConfigFile, prepareLaunchPlan, validateConfig } from "../profiles.mjs";
+import { DEFAULT_SETTINGS, formatConfigErrors, loadConfigFile, prepareLaunchPlan, validateConfig } from "../profiles.mjs";
 import { validateToolInput } from "../tools.mjs";
 import { PermissionController } from "../permissions.mjs";
 import { ProcessRegistry } from "../store/process-registry.mjs";
@@ -30,6 +31,7 @@ import {
   validatePromptForCapabilities
 } from "./prompt.mjs";
 import { normalizeSessionUpdate } from "./events.mjs";
+import { assembleTurnResult, buildTranscriptItem, buildTranscriptPrompt } from "./results.mjs";
 
 const STORE_FIELDS = ["dataDir", "env", "homedir", "now", "ownerLock", "recoverOnOpen", "lockTimeoutMs", "lockPollMs", "retention", "processProbe"];
 const CANCEL_DIAGNOSTIC_STDERR_MAX_CHARS = 2048;
@@ -121,6 +123,8 @@ export class ConductorRuntime {
   #background = new Set();
   #waiters = new Map();
   #cancelJobs = new Map();
+  #dispatchCancelFinalizations = new Map();
+  #errorSnapshots = new WeakMap();
   #processRegistry = null;
   #processProbe;
 
@@ -141,6 +145,8 @@ export class ConductorRuntime {
       acp_get_status: (args) => this.#runTool("acp_get_status", args, (value) => this.getStatus(value)),
       acp_list_events: (args) => this.#runTool("acp_list_events", args, (value) => this.listEvents(value)),
       acp_wait: (args) => this.#runTool("acp_wait", args, (value) => this.waitForTask(value)),
+      acp_get_result: (args) => this.#runTool("acp_get_result", args, (value) => this.getResult(value)),
+      acp_get_transcript: (args) => this.#runTool("acp_get_transcript", args, (value) => this.getTranscript(value)),
       acp_cancel_task: (args) => this.#runTool("acp_cancel_task", args, (value) => this.cancelTask(value))
     };
   }
@@ -185,6 +191,7 @@ export class ConductorRuntime {
           });
           await this.#cleanupLegacyProcesses();
         }
+        await this.#backfillTerminalResults(store);
         this.#store = store;
         return store;
       })().catch((error) => {
@@ -547,12 +554,16 @@ export class ConductorRuntime {
       forced_termination: termination
     });
     try {
+      const snapshot = this.#snapshotFromTermination(termination, entry);
       if (confirmed) {
-        await store.transitionTurn({
-          task_id: taskId,
-          turn_id: turnId,
+        await this.#transitionToTerminal({
+          store,
+          taskId,
+          turnId,
           to: "cancelled",
-          patch: { forced_cancel: true, prompt_delivered: false, stop_reason: null, reason }
+          patch: { forced_cancel: true, prompt_delivered: false, stop_reason: null, reason },
+          entry,
+          snapshot
         });
       } else {
         const error = createError(
@@ -563,11 +574,14 @@ export class ConductorRuntime {
             details: { phase: "cancel", reason, retry_safe: false, forced_termination: termination }
           }
         );
-        await store.transitionTurn({
-          task_id: taskId,
-          turn_id: turnId,
+        await this.#transitionToTerminal({
+          store,
+          taskId,
+          turnId,
           to: "unknown",
-          patch: { error, prompt_delivered: "unknown", reason }
+          patch: { error, prompt_delivered: "unknown", reason },
+          entry,
+          snapshot
         });
       }
     } catch (error) {
@@ -601,28 +615,161 @@ export class ConductorRuntime {
           ? initialEntry.setupTimeoutMs
           : (Number.isInteger(profile?.setup_timeout_ms) ? profile.setup_timeout_ms : null);
         const timeoutError = this.#timeoutError("prompt_dispatch", timeoutMs);
-        await this.#finalizeDispatchUnknown(store, taskId, turnId, timeoutError);
         const entry = this.#connections.get(taskId) ?? initialEntry;
-        if (entry) {
-          entry.lateUpdates = true;
-          entry.forceCancelling = true;
-          const rawTermination = await entry.connection.terminate({ confirmTimeoutMs: FORCE_TERMINATE_CONFIRM_MS });
-          const termination = { ...rawTermination, stderr_summary: this.#stderrDiagnostic(entry.connection) };
-          this.#logCancelLifecycle("task_cancel_dispatch_timeout", taskId, turnId, profile?.profile_id ?? null);
-          await this.#appendCancelDiagnostics(store, taskId, turnId, {
-            outcome: "unknown",
-            forced_cancel: null,
-            prompt_delivered: "unknown",
-            reason: "prompt_dispatch_unknown",
-            grace_ms: null,
-            forced_termination: termination
+        try {
+          await this.#finalizeDispatchDeadline({
+            store,
+            taskId,
+            turnId,
+            structured: timeoutError,
+            entry,
+            profile
           });
-          await this.#dropConnection(taskId, entry, { preserveProcessRecord: termination.confirmed === false });
+        } catch (error) {
+          this.#logFinalizeFailure(taskId, turnId, error);
+        }
+        if (entry) {
+          await this.#dropConnection(taskId, entry);
         }
         return;
       }
       const wait = await this.#waitAbortable(scope, Math.min(100, Math.max(1, deadline - now)));
       if (wait === "aborted") return;
+    }
+  }
+
+  async #finalizeDispatchDeadline({ store, taskId, turnId, structured, entry = null, snapshot = null, profile = null }) {
+    const task = store.getTask(taskId);
+    const turn = store.getTurn(turnId);
+    if (turn && isTerminalTurnPhase(turn.phase)) {
+      return { status: turn.phase, prompt_delivered: turn.prompt_delivered, result: store.readTurnResult(turnId) };
+    }
+    if (task && task.status === "cancelling" && turn && turn.phase === "dispatching") {
+      return this.#finalizeDispatchingCancel({ store, taskId, turnId, structured, entry, snapshot, profile });
+    }
+    const patch = {
+      error: errorObjectForStore(structured),
+      prompt_delivered: "unknown",
+      reason: "prompt_dispatch_unknown"
+    };
+    try {
+      const transitioned = await this.#transitionToTerminal({
+        store,
+        taskId,
+        turnId,
+        to: "unknown",
+        patch,
+        entry,
+        snapshot
+      });
+      return {
+        status: "unknown",
+        prompt_delivered: "unknown",
+        result: transitioned?.result ?? store.readTurnResult(turnId)
+      };
+    } catch (error) {
+      this.#logFinalizeFailure(taskId, turnId, error);
+      const latestTurn = store.getTurn(turnId);
+      return {
+        status: latestTurn?.phase ?? "unknown",
+        prompt_delivered: latestTurn?.prompt_delivered ?? "unknown",
+        result: store.readTurnResult(turnId)
+      };
+    }
+  }
+
+  async #finalizeDispatchingCancel({ store, taskId, turnId, structured, entry = null, snapshot = null, profile = null }) {
+    const existing = this.#dispatchCancelFinalizations.get(taskId);
+    if (existing) return existing;
+    const run = this.#runDispatchingCancelFinalization({ store, taskId, turnId, structured, entry, snapshot, profile })
+      .finally(() => {
+        if (this.#dispatchCancelFinalizations.get(taskId) === run) {
+          this.#dispatchCancelFinalizations.delete(taskId);
+        }
+      });
+    this.#dispatchCancelFinalizations.set(taskId, run);
+    return run;
+  }
+
+  async #runDispatchingCancelFinalization({ store, taskId, turnId, structured, entry, snapshot, profile }) {
+    const task = store.getTask(taskId);
+    const turn = store.getTurn(turnId);
+    if (!task || !turn) {
+      return { status: turn?.phase ?? null, prompt_delivered: turn?.prompt_delivered ?? null, result: null };
+    }
+    if (isTerminalTurnPhase(turn.phase)) {
+      return { status: turn.phase, prompt_delivered: turn.prompt_delivered, result: store.readTurnResult(turnId) };
+    }
+    if (task.status !== "cancelling" || turn.phase !== "dispatching") {
+      return { status: turn.phase, prompt_delivered: turn.prompt_delivered, result: store.readTurnResult(turnId) };
+    }
+    const effectiveEntry = entry ?? this.#connections.get(taskId) ?? null;
+    let termination = null;
+    if (effectiveEntry?.connection) {
+      effectiveEntry.lateUpdates = true;
+      effectiveEntry.forceCancelling = true;
+      let rawTermination;
+      try {
+        rawTermination = await effectiveEntry.connection.terminate({ confirmTimeoutMs: FORCE_TERMINATE_CONFIRM_MS });
+      } catch (error) {
+        rawTermination = {
+          confirmed: false,
+          method: "terminate_error",
+          pid: effectiveEntry.connection.pid ?? null,
+          exit_code: null,
+          signal: null,
+          process_alive: true,
+          taskkill_code: null,
+          signal_sent: null,
+          error_code: isPlainObject(error) && typeof error.code === "string" ? error.code : ERROR_CODES.INTERNAL_ERROR
+        };
+      }
+      termination = { ...rawTermination, stderr_summary: this.#stderrDiagnostic(effectiveEntry.connection) };
+      this.#logCancelLifecycle(
+        "task_cancel_dispatch_timeout",
+        taskId,
+        turnId,
+        profile?.profile_id ?? effectiveEntry.profileId ?? task.agent_profile_id ?? null
+      );
+    }
+    await this.#appendCancelDiagnosticsOnce(store, taskId, turnId, {
+      outcome: "unknown",
+      forced_cancel: null,
+      prompt_delivered: "unknown",
+      reason: "prompt_dispatch_unknown",
+      grace_ms: null,
+      forced_termination: termination
+    });
+    const effectiveSnapshot = effectiveEntry
+      ? this.#snapshotFromTermination(termination, effectiveEntry)
+      : (termination ? this.#snapshotFromTermination(termination, null) : snapshot);
+    try {
+      const transitioned = await this.#transitionToTerminal({
+        store,
+        taskId,
+        turnId,
+        to: "unknown",
+        patch: {
+          error: errorObjectForStore(structured),
+          prompt_delivered: "unknown",
+          reason: "prompt_dispatch_unknown"
+        },
+        entry: effectiveEntry,
+        snapshot: effectiveSnapshot
+      });
+      return {
+        status: "unknown",
+        prompt_delivered: "unknown",
+        result: transitioned?.result ?? store.readTurnResult(turnId)
+      };
+    } catch (error) {
+      this.#logFinalizeFailure(taskId, turnId, error);
+      const latestTurn = store.getTurn(turnId);
+      return {
+        status: latestTurn?.phase ?? "unknown",
+        prompt_delivered: latestTurn?.prompt_delivered ?? "unknown",
+        result: store.readTurnResult(turnId)
+      };
     }
   }
 
@@ -642,7 +789,7 @@ export class ConductorRuntime {
         message: "The external agent connection was lost while cancellation was pending.",
         retryable: false,
         details: { phase: "cancel", reason: "cancel_connection_lost", retry_safe: false, session_id: sessionId }
-      }, { reason: "cancel_connection_lost", graceMs: null, termination: null });
+      }, { reason: "cancel_connection_lost", graceMs: null, termination: null, entry });
       if (entry) await this.#dropConnection(taskId, entry);
       return;
     }
@@ -663,7 +810,8 @@ export class ConductorRuntime {
       await this.#finalizeCancelUnknown(store, taskId, turnId, errorObject, {
         reason: "session_cancel_failed",
         graceMs: null,
-        termination: null
+        termination: null,
+        entry: liveEntry
       });
       await this.#dropConnection(taskId, liveEntry);
       return;
@@ -700,16 +848,19 @@ export class ConductorRuntime {
         forced_termination: termination
       });
       try {
-        await store.transitionTurn({
-          task_id: taskId,
-          turn_id: turnId,
+        await this.#transitionToTerminal({
+          store,
+          taskId,
+          turnId,
           to: "cancelled",
           patch: {
             forced_cancel: true,
             prompt_delivered: "unknown",
             stop_reason: null,
             reason: "cancel_grace_expired"
-          }
+          },
+          entry: liveEntry,
+          snapshot: this.#snapshotFromTermination(termination, liveEntry)
         });
       } catch (error) {
         this.#logFinalizeFailure(taskId, turnId, error);
@@ -734,11 +885,14 @@ export class ConductorRuntime {
         forced_termination: termination
       });
       try {
-        await store.transitionTurn({
-          task_id: taskId,
-          turn_id: turnId,
+        await this.#transitionToTerminal({
+          store,
+          taskId,
+          turnId,
           to: "unknown",
-          patch: { error, prompt_delivered: "unknown", reason: "forced_cancel_exit_unconfirmed" }
+          patch: { error, prompt_delivered: "unknown", reason: "forced_cancel_exit_unconfirmed" },
+          entry: liveEntry,
+          snapshot: this.#snapshotFromTermination(termination, liveEntry)
         });
       } catch (error) {
         this.#logFinalizeFailure(taskId, turnId, error);
@@ -747,7 +901,7 @@ export class ConductorRuntime {
     }
   }
 
-  async #finalizeCancelUnknown(store, taskId, turnId, errorObject, { reason, graceMs, termination }) {
+  async #finalizeCancelUnknown(store, taskId, turnId, errorObject, { reason, graceMs, termination, entry = null, snapshot = null }) {
     const latest = store.getTurn(turnId);
     if (!latest || isTerminalTurnPhase(latest.phase)) return;
     await this.#appendCancelDiagnostics(store, taskId, turnId, {
@@ -759,15 +913,18 @@ export class ConductorRuntime {
       forced_termination: termination
     });
     try {
-      await store.transitionTurn({
-        task_id: taskId,
-        turn_id: turnId,
+      await this.#transitionToTerminal({
+        store,
+        taskId,
+        turnId,
         to: "unknown",
         patch: {
           error: errorObject,
           prompt_delivered: "unknown",
           reason
-        }
+        },
+        entry,
+        snapshot: snapshot ?? (entry ? this.#snapshotFromTermination(termination, entry) : null)
       });
     } catch (error) {
       this.#logFinalizeFailure(taskId, turnId, error);
@@ -831,12 +988,453 @@ export class ConductorRuntime {
     }
   }
 
+  async #appendCancelDiagnosticsOnce(store, taskId, turnId, payload) {
+    try {
+      const exists = await store.taskHasEvent({
+        task_id: taskId,
+        type: "cancel_diagnostics",
+        predicate: (existing) => isPlainObject(existing) && existing.turn_id === turnId && existing.reason === payload.reason
+      });
+      if (exists) return false;
+    } catch {
+      // Event lookup failure falls through to the bounded append path.
+    }
+    await this.#appendCancelDiagnostics(store, taskId, turnId, payload);
+    return true;
+  }
+
   #logCancelFailure(taskId, turnId, error) {
     if (typeof this.#logger?.warn !== "function") return;
     const code = isPlainObject(error) && typeof error.code === "string"
       ? error.code
       : (error instanceof Error && typeof error.code === "string" ? error.code : ERROR_CODES.INTERNAL_ERROR);
     this.#logger.warn("task_cancel_failed", { task_id: taskId, turn_id: turnId, error_code: code, count: 1 });
+  }
+
+  #readSettings(store) {
+    try {
+      const config = this.#loadConfig(store);
+      return config.settings ?? DEFAULT_SETTINGS;
+    } catch {
+      return DEFAULT_SETTINGS;
+    }
+  }
+
+  #secretsForTask(store, task) {
+    try {
+      const config = this.#loadConfig(store);
+      const profile = config.profiles.find((entry) => entry.profile_id === task.agent_profile_id) ?? null;
+      return profile ? collectProfileSecrets(profile, this.#env(), this.#platform()) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  #parseCursor(value) {
+    const text = value === undefined || value === null ? "0" : String(value);
+    if (!/^[0-9]+$/.test(text)) {
+      throw new AcpError(createError(
+        ERROR_CODES.INVALID_PARAMS,
+        "cursor must be a decimal string.",
+        { retryable: false, details: { reason: "invalid_cursor" } }
+      ));
+    }
+    const parsed = Number(text);
+    if (!Number.isSafeInteger(parsed)) {
+      throw new AcpError(createError(
+        ERROR_CODES.INVALID_PARAMS,
+        "cursor is outside the supported integer range.",
+        { retryable: false, details: { reason: "invalid_cursor" } }
+      ));
+    }
+    return parsed;
+  }
+
+  async #readAllEvents(store, taskId) {
+    const events = [];
+    let after = 0;
+    for (let pages = 0; pages < 1000; pages += 1) {
+      const page = await store.listEvents(taskId, { after_cursor: after, limit: 500 });
+      events.push(...page.events);
+      if (!page.has_more || page.events.length === 0) break;
+      if (page.next_cursor === after) break;
+      after = page.next_cursor;
+    }
+    return events;
+  }
+
+  #connectionSnapshot(connection) {
+    if (!connection) return null;
+    let exitInfo = null;
+    let stderr = null;
+    try {
+      exitInfo = connection.exitInfo ?? null;
+    } catch {
+      exitInfo = null;
+    }
+    try {
+      stderr = connection.stderrSummary ?? null;
+    } catch {
+      stderr = null;
+    }
+    return {
+      exit_code: Number.isInteger(exitInfo?.code) ? exitInfo.code : null,
+      signal: typeof exitInfo?.signal === "string" ? exitInfo.signal : null,
+      stderr_summary: stderr
+    };
+  }
+
+  #snapshotFromTermination(termination, entry = null) {
+    const base = entry ? this.#connectionSnapshot(entry.connection) : null;
+    if (!isPlainObject(termination)) {
+      return base ?? { exit_code: null, signal: null, stderr_summary: null };
+    }
+    return {
+      exit_code: Number.isInteger(termination.exit_code) ? termination.exit_code : (base?.exit_code ?? null),
+      signal: typeof termination.signal === "string" ? termination.signal : (base?.signal ?? null),
+      stderr_summary: termination.stderr_summary ?? base?.stderr_summary ?? null
+    };
+  }
+
+  async #waitPendingEventAppends(entry) {
+    if (!entry || !entry.pendingEventAppends || entry.pendingEventAppends.size === 0) return;
+    await Promise.allSettled([...entry.pendingEventAppends]);
+  }
+
+  #provisionalTerminalTurn(turn, to, patch, finalizedAt) {
+    let promptDelivered = patch.prompt_delivered;
+    if (to === "completed") promptDelivered = true;
+    else if (to === "unknown") promptDelivered = "unknown";
+    else if (promptDelivered === undefined) promptDelivered = turn.prompt_delivered;
+    return {
+      ...turn,
+      phase: to,
+      outcome: to,
+      stop_reason: patch.stop_reason ?? null,
+      prompt_delivered: promptDelivered,
+      forced_cancel: patch.forced_cancel ?? null,
+      reason: patch.reason ?? null,
+      error: patch.error ?? null,
+      finished_at: finalizedAt
+    };
+  }
+
+  async #transitionToTerminal({ store, taskId, turnId, to, patch, entry = null, snapshot = null, secrets = null }) {
+    const task = store.getTask(taskId);
+    const turn = store.getTurn(turnId);
+    if (!task || !turn) {
+      throw new AcpError(createError(
+        ERROR_CODES.TASK_NOT_FOUND,
+        "The task or turn for result finalization was not found.",
+        { retryable: false, details: { task_id: taskId, turn_id: turnId } }
+      ));
+    }
+    if (TURN_TERMINAL_PHASES.has(turn.phase)) {
+      if (turn.phase !== to) {
+        throw new AcpError(createError(
+          ERROR_CODES.INTERNAL_ERROR,
+          "The turn is already terminal with a different status.",
+          { retryable: false, details: { task_id: taskId, turn_id: turnId, from: turn.phase, to } }
+        ));
+      }
+      return this.#ensureResultForTurn(store, task, turn, { entry, snapshot, secrets });
+    }
+    const finalizedAt = this.#nowIso();
+    const provisionalTurn = this.#provisionalTerminalTurn(turn, to, patch, finalizedAt);
+    await this.#waitPendingEventAppends(entry);
+    const events = await this.#readAllEvents(store, taskId);
+    const effectiveSnapshot = snapshot ?? (entry ? this.#connectionSnapshot(entry.connection) : null);
+    const effectiveSecrets = secrets ?? entry?.secrets ?? this.#secretsForTask(store, task);
+    const result = assembleTurnResult({
+      task,
+      turn: provisionalTurn,
+      events,
+      snapshot: effectiveSnapshot,
+      secrets: effectiveSecrets,
+      finalizedAt
+    });
+    return store.transitionTurn({ task_id: taskId, turn_id: turnId, to, patch }, { result });
+  }
+
+  #isResultCompatible(task, turn, result) {
+    if (!result || typeof result !== "object") return false;
+    if (result.task_id !== undefined && result.task_id !== task.task_id) return false;
+    if (result.turn_id !== undefined && result.turn_id !== turn.turn_id) return false;
+    if (result.status !== turn.phase) return false;
+    if (result.prompt_delivered !== undefined && result.prompt_delivered !== turn.prompt_delivered) return false;
+    if (result.forced_cancel !== undefined && (result.forced_cancel ?? null) !== (turn.forced_cancel ?? null)) return false;
+    if (result.stop_reason !== undefined && (result.stop_reason ?? null) !== (turn.stop_reason ?? null)) return false;
+    return true;
+  }
+
+  async #ensureResultForTurn(store, task, turn, { entry = null, snapshot = null, secrets = null } = {}) {
+    const existing = store.readTurnResult(turn.turn_id);
+    if (existing && this.#isResultCompatible(task, turn, existing)) return { task, turn, result: existing, persisted: true };
+    if (!TURN_TERMINAL_PHASES.has(turn.phase)) return { task, turn, result: null, persisted: false };
+    const finalizedAt = typeof turn.finished_at === "string" ? turn.finished_at : this.#nowIso();
+    await this.#waitPendingEventAppends(entry);
+    const events = await this.#readAllEvents(store, task.task_id);
+    const effectiveSnapshot = snapshot ?? (entry ? this.#connectionSnapshot(entry.connection) : null);
+    const effectiveSecrets = secrets ?? entry?.secrets ?? this.#secretsForTask(store, task);
+    const result = assembleTurnResult({
+      task,
+      turn,
+      events,
+      snapshot: effectiveSnapshot,
+      secrets: effectiveSecrets,
+      finalizedAt
+    });
+    if (existing) {
+      // A conflicting result file is preserved for inspection by recovery; never expose it as this turn's result.
+      return { task, turn, result, persisted: false };
+    }
+    const stored = await store.ensureTurnResult({
+      task_id: task.task_id,
+      turn_id: turn.turn_id,
+      result
+    });
+    return { task, turn, result: stored, persisted: true };
+  }
+
+  async #backfillTerminalResults(store) {
+    for (const task of store.listTasks()) {
+      const turns = store.listTurns(task.task_id);
+      for (const turn of turns) {
+        if (!TURN_TERMINAL_PHASES.has(turn.phase)) continue;
+        try {
+          await this.#ensureResultForTurn(store, task, turn);
+        } catch (error) {
+          if (typeof this.#logger?.warn === "function") {
+            this.#logger.warn("turn_result_backfill_failed", {
+              task_id: task.task_id,
+              turn_id: turn.turn_id,
+              error_code: isPlainObject(error) && typeof error.code === "string" ? error.code : ERROR_CODES.INTERNAL_ERROR,
+              count: 1
+            });
+          }
+        }
+      }
+    }
+  }
+
+  async getResult(args) {
+    this.#assertAcceptingWork();
+    const store = await this.#ensureStore();
+    this.#assertAcceptingWork();
+    const task = this.#requireTaskForRead(store, args);
+    const settings = this.#readSettings(store);
+    const maxAllowed = Math.min(settings.result_page_max_chars ?? DEFAULT_SETTINGS.result_page_max_chars, 60000);
+    const defaultChars = Math.min(settings.result_page_default_chars ?? DEFAULT_SETTINGS.result_page_default_chars, maxAllowed);
+    const maxChars = args.max_chars ?? defaultChars;
+    if (!Number.isInteger(maxChars) || maxChars < 1 || maxChars > maxAllowed) {
+      throw new AcpError(createError(
+        ERROR_CODES.INVALID_PARAMS,
+        "max_chars is outside the configured result page bound.",
+        { retryable: false, details: { max_chars: maxChars, max_allowed: maxAllowed } }
+      ));
+    }
+    const cursor = this.#parseCursor(args.cursor);
+    let turn = null;
+    if (args.turn_id !== undefined) {
+      turn = store.getTurn(args.turn_id);
+      if (!turn) {
+        throw new AcpError(createError(
+          ERROR_CODES.TASK_NOT_FOUND,
+          "The requested turn was not found.",
+          { retryable: false, details: { task_id: task.task_id, turn_id: args.turn_id } }
+        ));
+      }
+      if (turn.task_id !== task.task_id) {
+        throw new AcpError(createError(
+          ERROR_CODES.TASK_MAPPING_MISMATCH,
+          "The requested turn does not belong to the supplied conductor task.",
+          { retryable: false, details: { task_id: task.task_id, turn_id: args.turn_id } }
+        ));
+      }
+    } else {
+      const turns = store.listTurns(task.task_id);
+      for (let index = turns.length - 1; index >= 0; index -= 1) {
+        if (TURN_TERMINAL_PHASES.has(turns[index].phase)) {
+          turn = turns[index];
+          break;
+        }
+      }
+      if (!turn) turn = store.getTurn(task.current_turn_id);
+    }
+    if (!turn || !TURN_TERMINAL_PHASES.has(turn.phase)) {
+      const current = turn ?? store.getTurn(task.current_turn_id);
+      return {
+        ok: true,
+        final: false,
+        task_id: task.task_id,
+        turn_id: current?.turn_id ?? null,
+        status: task.status,
+        turn_phase: current?.phase ?? null,
+        outcome: null,
+        stop_reason: current?.stop_reason ?? null,
+        output_text: "",
+        output_chars: 0,
+        output_truncated: false,
+        tool_calls: [],
+        tool_calls_truncated: false,
+        usage: null,
+        duration_ms: null,
+        started_at: current?.started_at ?? null,
+        finished_at: null,
+        finalized_at: null,
+        prompt_delivered: current?.prompt_delivered ?? task.prompt_delivered ?? null,
+        forced_cancel: null,
+        reason: current?.reason ?? null,
+        cursor: String(cursor),
+        next_cursor: String(cursor),
+        has_more: false,
+        diagnostics: null,
+        error: null
+      };
+    }
+    const ensured = await this.#ensureResultForTurn(store, task, turn);
+    const result = ensured.result;
+    if (!result) {
+      throw new AcpError(createError(
+        ERROR_CODES.RESULT_NOT_READY,
+        "The turn result is not finalized.",
+        { retryable: true, details: { task_id: task.task_id, turn_id: turn.turn_id } }
+      ));
+    }
+    const output = typeof result.output_text === "string" ? result.output_text : "";
+    const chars = Array.from(output);
+    const start = Math.min(cursor, chars.length);
+    const end = Math.min(start + maxChars, chars.length);
+    return {
+      ok: true,
+      final: true,
+      task_id: task.task_id,
+      turn_id: turn.turn_id,
+      status: result.status,
+      outcome: result.outcome ?? result.status,
+      stop_reason: result.stop_reason ?? null,
+      output_text: chars.slice(start, end).join(""),
+      output_chars: chars.length,
+      output_truncated: result.output_truncated === true,
+      tool_calls: Array.isArray(result.tool_calls) ? result.tool_calls : [],
+      tool_calls_truncated: result.tool_calls_truncated === true,
+      usage: result.usage ?? null,
+      duration_ms: result.duration_ms ?? null,
+      started_at: result.started_at ?? turn.started_at ?? null,
+      finished_at: result.finished_at ?? turn.finished_at ?? null,
+      finalized_at: result.finalized_at ?? null,
+      prompt_delivered: result.prompt_delivered ?? turn.prompt_delivered,
+      forced_cancel: result.forced_cancel ?? null,
+      reason: result.reason ?? null,
+      cursor: String(cursor),
+      next_cursor: String(end),
+      has_more: end < chars.length,
+      diagnostics: result.diagnostics ?? null,
+      error: result.error ?? null
+    };
+  }
+
+  async getTranscript(args) {
+    this.#assertAcceptingWork();
+    const store = await this.#ensureStore();
+    this.#assertAcceptingWork();
+    const task = this.#requireTaskForRead(store, args);
+    const settings = this.#readSettings(store);
+    const maxLimit = Math.min(settings.transcript_page_max ?? DEFAULT_SETTINGS.transcript_page_max ?? 500, 500);
+    const defaultLimit = Math.min(settings.transcript_page_default ?? DEFAULT_SETTINGS.transcript_page_default ?? 100, maxLimit);
+    const limit = args.limit ?? defaultLimit;
+    if (!Number.isInteger(limit) || limit < 1 || limit > maxLimit) {
+      throw new AcpError(createError(
+        ERROR_CODES.INVALID_PARAMS,
+        "limit is outside the configured transcript page bound.",
+        { retryable: false, details: { limit, max_allowed: maxLimit } }
+      ));
+    }
+    const cursor = this.#parseCursor(args.cursor);
+    let targetTurn = null;
+    if (args.turn_id !== undefined) {
+      targetTurn = store.getTurn(args.turn_id);
+      if (!targetTurn) {
+        throw new AcpError(createError(
+          ERROR_CODES.TASK_NOT_FOUND,
+          "The requested turn was not found.",
+          { retryable: false, details: { task_id: task.task_id, turn_id: args.turn_id } }
+        ));
+      }
+      if (targetTurn.task_id !== task.task_id) {
+        throw new AcpError(createError(
+          ERROR_CODES.TASK_MAPPING_MISMATCH,
+          "The requested turn does not belong to the supplied conductor task.",
+          { retryable: false, details: { task_id: task.task_id, turn_id: args.turn_id } }
+        ));
+      }
+    }
+    const secrets = this.#secretsForTask(store, task);
+    let events = [];
+    let hasMore = false;
+    let meta = {
+      earliest_cursor: task.earliest_available_seq ?? 1,
+      trimmed_before: false,
+      gap: false
+    };
+    if (!targetTurn) {
+      const page = await store.listEvents(task.task_id, { after_cursor: cursor, limit });
+      events = page.events;
+      hasMore = page.has_more;
+      meta = {
+        earliest_cursor: page.earliest_cursor,
+        trimmed_before: page.trimmed_before,
+        gap: page.gap
+      };
+    } else {
+      let scanAfter = cursor;
+      let first = true;
+      for (let pages = 0; pages < 1000; pages += 1) {
+        const page = await store.listEvents(task.task_id, { after_cursor: scanAfter, limit: 500 });
+        if (first) {
+          meta = {
+            earliest_cursor: page.earliest_cursor,
+            trimmed_before: page.trimmed_before,
+            gap: page.gap
+          };
+          first = false;
+        }
+        for (const event of page.events) {
+          if (event.turn_id !== targetTurn.turn_id) continue;
+          if (events.length < limit) events.push(event);
+          else {
+            hasMore = true;
+            break;
+          }
+        }
+        if (hasMore || !page.has_more || page.events.length === 0) break;
+        if (page.next_cursor === scanAfter) break;
+        scanAfter = page.next_cursor;
+      }
+    }
+    const items = events.map((event) => buildTranscriptItem(event, { secrets }));
+    const nextCursor = items.length > 0 ? items[items.length - 1].seq : cursor;
+    let prompt = null;
+    if (targetTurn) {
+      try {
+        prompt = buildTranscriptPrompt(store.readTurnRequest(targetTurn.turn_id), { secrets });
+      } catch {
+        prompt = null;
+      }
+    }
+    return {
+      ok: true,
+      task_id: task.task_id,
+      turn_id: targetTurn?.turn_id ?? null,
+      items,
+      prompt,
+      cursor: String(cursor),
+      next_cursor: String(nextCursor),
+      has_more: hasMore,
+      earliest_cursor: meta.earliest_cursor,
+      trimmed_before: meta.trimmed_before,
+      gap: meta.gap
+    };
   }
 
   async #runTool(toolName, rawArgs, fn) {
@@ -1363,8 +1961,10 @@ export class ConductorRuntime {
         this.#logEventAppendFailure(taskId, error);
         return null;
       }).finally(() => {
+        entry?.pendingEventAppends?.delete(task);
         this.#background.delete(task);
       });
+      entry?.pendingEventAppends?.add(task);
       this.#background.add(task);
     }
   }
@@ -1476,7 +2076,8 @@ export class ConductorRuntime {
       setupTimeoutMs: setupTimeoutMs,
       dropped: false,
       dropPromise: null,
-      processTrackPromise: null
+      processTrackPromise: null,
+      pendingEventAppends: new Set()
     };
     this.#connections.set(taskId, entry);
     entry.exitUnsubscribe = connection.onExit(() => {
@@ -1519,8 +2120,11 @@ export class ConductorRuntime {
       });
       await this.#withinDeadline(() => entry.adapter.initialize(), deadline, "initialize", setupTimeoutMs);
     } catch (error) {
+      const mapped = this.#mapPreparationError(error, "initialize");
       await this.#dropConnection(taskId, entry);
-      throw this.#mapPreparationError(error, "initialize");
+      const snapshot = this.#connectionSnapshot(entry.connection);
+      if (snapshot) this.#errorSnapshots.set(mapped, snapshot);
+      throw mapped;
     }
     return entry;
   }
@@ -1712,7 +2316,8 @@ export class ConductorRuntime {
       const structured = this.#mapPreparationError(error, phase);
       const trackedEntry = entry ?? this.#connections.get(task.task_id) ?? null;
       if (trackedEntry) await this.#dropConnection(task.task_id, trackedEntry);
-      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured);
+      const snapshot = this.#errorSnapshots.get(error) ?? (trackedEntry ? this.#connectionSnapshot(trackedEntry.connection) : null);
+      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { entry: trackedEntry, snapshot });
       const latestTask = store.getTask(task.task_id);
       const latestTurn = store.getTurn(turn.turn_id);
       throw this.#withTurnDetails(structured, {
@@ -1762,7 +2367,8 @@ export class ConductorRuntime {
       });
     } catch (error) {
       const structured = error instanceof AcpError ? error : toAcpError(error);
-      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured);
+      const snapshot = this.#connectionSnapshot(entry.connection);
+      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { entry, snapshot });
       await this.#dropConnection(task.task_id, entry);
       const latestTask = store.getTask(task.task_id);
       const latestTurn = store.getTurn(turn.turn_id);
@@ -1819,7 +2425,8 @@ export class ConductorRuntime {
       }
       entry.dispatchDeadline = null;
       entry.dispatchTurnId = null;
-      const finalized = await this.#resolveDispatchFailure(store, task.task_id, turn.turn_id, structured);
+      const snapshot = this.#connectionSnapshot(entry.connection);
+      const finalized = await this.#resolveDispatchFailure(store, task.task_id, turn.turn_id, structured, { entry, snapshot });
       await this.#dropConnection(task.task_id, entry);
       throw this.#withTurnDetails(structured, {
         task_id: task.task_id,
@@ -1832,7 +2439,8 @@ export class ConductorRuntime {
       const structured = this.#timeoutError("prompt_dispatch", setupTimeoutMs);
       entry.dispatchDeadline = null;
       entry.dispatchTurnId = null;
-      await this.#finalizeDispatchUnknown(store, task.task_id, turn.turn_id, structured);
+      const snapshot = this.#connectionSnapshot(entry.connection);
+      await this.#finalizeDispatchUnknown(store, task.task_id, turn.turn_id, structured, { entry, snapshot });
       await this.#dropConnection(task.task_id, entry);
       throw this.#withTurnDetails(structured, {
         task_id: task.task_id,
@@ -1859,7 +2467,8 @@ export class ConductorRuntime {
     } catch (error) {
       const structured = toAcpError(mapToolError(error));
       resolveWatch();
-      await this.#finalizeDispatchUnknown(store, task.task_id, turn.turn_id, structured);
+      const snapshot = this.#connectionSnapshot(entry.connection);
+      await this.#finalizeDispatchUnknown(store, task.task_id, turn.turn_id, structured, { entry, snapshot });
       await this.#dropConnection(task.task_id, entry);
       throw this.#withTurnDetails(structured, {
         task_id: task.task_id,
@@ -1885,7 +2494,7 @@ export class ConductorRuntime {
     };
   }
 
-  async #resolveDispatchFailure(store, taskId, turnId, structured) {
+  async #resolveDispatchFailure(store, taskId, turnId, structured, { entry = null, snapshot = null } = {}) {
     let turn = null;
     try {
       turn = store.getTurn(turnId);
@@ -1893,59 +2502,42 @@ export class ConductorRuntime {
       turn = null;
     }
     if (turn && isTerminalTurnPhase(turn.phase)) {
-      return { status: turn.phase, prompt_delivered: turn.prompt_delivered };
+      return { status: turn.phase, prompt_delivered: turn.prompt_delivered, result: store.readTurnResult(turnId) };
     }
     const errorObject = errorObjectForStore(structured);
     if (turn && turn.phase === "prepared") {
       try {
-        await store.transitionTurn({
-          task_id: taskId,
-          turn_id: turnId,
+        await this.#transitionToTerminal({
+          store,
+          taskId,
+          turnId,
           to: "failed",
-          patch: { error: errorObject, prompt_delivered: false }
+          patch: { error: errorObject, prompt_delivered: false },
+          entry,
+          snapshot
         });
       } catch (error) {
         this.#logFinalizeFailure(taskId, turnId, error);
       }
       return { status: "failed", prompt_delivered: false };
     }
-    try {
-      await store.transitionTurn({
-        task_id: taskId,
-        turn_id: turnId,
-        to: "unknown",
-        patch: { error: errorObject, prompt_delivered: "unknown", reason: "prompt_dispatch_unknown" }
-      });
-    } catch (error) {
-      this.#logFinalizeFailure(taskId, turnId, error);
-    }
-    return { status: "unknown", prompt_delivered: "unknown" };
+    return this.#finalizeDispatchDeadline({ store, taskId, turnId, structured, entry, snapshot });
   }
 
-  async #finalizeDispatchUnknown(store, taskId, turnId, structured) {
-    try {
-      await store.transitionTurn({
-        task_id: taskId,
-        turn_id: turnId,
-        to: "unknown",
-        patch: {
-          error: errorObjectForStore(structured),
-          prompt_delivered: "unknown",
-          reason: "prompt_dispatch_unknown"
-        }
-      });
-    } catch (error) {
-      this.#logFinalizeFailure(taskId, turnId, error);
-    }
+  async #finalizeDispatchUnknown(store, taskId, turnId, structured, { entry = null, snapshot = null } = {}) {
+    return this.#finalizeDispatchDeadline({ store, taskId, turnId, structured, entry, snapshot });
   }
 
-  async #failPreparedTurn(store, taskId, turnId, structured) {
+  async #failPreparedTurn(store, taskId, turnId, structured, { entry = null, snapshot = null } = {}) {
     try {
-      await store.transitionTurn({
-        task_id: taskId,
-        turn_id: turnId,
+      await this.#transitionToTerminal({
+        store,
+        taskId,
+        turnId,
         to: "failed",
-        patch: { error: errorObjectForStore(structured), prompt_delivered: false }
+        patch: { error: errorObjectForStore(structured), prompt_delivered: false },
+        entry,
+        snapshot
       });
       return true;
     } catch (error) {
@@ -1962,22 +2554,30 @@ export class ConductorRuntime {
           return;
         }
         try {
+          await this.#waitPendingEventAppends(entry);
+          const snapshot = this.#connectionSnapshot(entry.connection);
           const stopReason = result.stop_reason;
           if (VALID_STOP_REASONS.includes(stopReason)) {
-            await store.transitionTurn({
-              task_id: taskId,
-              turn_id: turnId,
+            await this.#transitionToTerminal({
+              store,
+              taskId,
+              turnId,
               to: "completed",
-              patch: { stop_reason: stopReason }
+              patch: { stop_reason: stopReason },
+              entry,
+              snapshot
             });
             return;
           }
           if (stopReason === "cancelled") {
-            await store.transitionTurn({
-              task_id: taskId,
-              turn_id: turnId,
+            await this.#transitionToTerminal({
+              store,
+              taskId,
+              turnId,
               to: "cancelled",
-              patch: { forced_cancel: false, stop_reason: "cancelled", prompt_delivered: true }
+              patch: { forced_cancel: false, stop_reason: "cancelled", prompt_delivered: true },
+              entry,
+              snapshot
             });
             return;
           }
@@ -1993,11 +2593,14 @@ export class ConductorRuntime {
               }
             }
           );
-          await store.transitionTurn({
-            task_id: taskId,
-            turn_id: turnId,
+          await this.#transitionToTerminal({
+            store,
+            taskId,
+            turnId,
             to: "failed",
-            patch: { error, prompt_delivered: true, reason: "turn_running" }
+            patch: { error, prompt_delivered: true, reason: "turn_running" },
+            entry,
+            snapshot
           });
           await this.#dropConnection(taskId, entry);
         } catch (error) {
@@ -2012,35 +2615,46 @@ export class ConductorRuntime {
         const acp = toAcpError(error);
         const details = isPlainObject(acp.details) ? acp.details : {};
         try {
+          await this.#waitPendingEventAppends(entry);
+          const snapshot = this.#connectionSnapshot(entry.connection);
           const confirmedCancel = details.jsonrpc_code === -32800;
           if (confirmedCancel) {
-            await store.transitionTurn({
-              task_id: taskId,
-              turn_id: turnId,
+            await this.#transitionToTerminal({
+              store,
+              taskId,
+              turnId,
               to: "cancelled",
-              patch: { forced_cancel: false, stop_reason: "cancelled", prompt_delivered: true }
+              patch: { forced_cancel: false, stop_reason: "cancelled", prompt_delivered: true },
+              entry,
+              snapshot
             });
           } else if (Number.isInteger(details.jsonrpc_code)) {
-            await store.transitionTurn({
-              task_id: taskId,
-              turn_id: turnId,
+            await this.#transitionToTerminal({
+              store,
+              taskId,
+              turnId,
               to: "failed",
               patch: {
                 error: acp.toJSON(),
                 prompt_delivered: true,
                 reason: typeof details.phase === "string" ? details.phase : "turn_running"
-              }
+              },
+              entry,
+              snapshot
             });
           } else {
-            await store.transitionTurn({
-              task_id: taskId,
-              turn_id: turnId,
+            await this.#transitionToTerminal({
+              store,
+              taskId,
+              turnId,
               to: "unknown",
               patch: {
                 error: acp.toJSON(),
                 prompt_delivered: "unknown",
                 reason: "prompt_response_unknown"
-              }
+              },
+              entry,
+              snapshot
             });
           }
           if (!confirmedCancel) await this.#dropConnection(taskId, entry);
@@ -2128,8 +2742,10 @@ export class ConductorRuntime {
       this.#logEventAppendFailure(taskId, error);
       return null;
     }).finally(() => {
+      entry.pendingEventAppends?.delete(task);
       this.#background.delete(task);
     });
+    entry.pendingEventAppends?.add(task);
     this.#background.add(task);
   }
 

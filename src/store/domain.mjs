@@ -658,6 +658,15 @@ export function evaluateTurnResult(task, turn, result) {
       if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
       return ok("cancelled", false, true, null, normalizedError);
     }
+    if (status === "unknown") {
+      if (taskStatus !== "cancelling") return conflict("prepared_unknown_requires_cancelling_task");
+      if (result.prompt_delivered !== undefined && result.prompt_delivered !== "unknown") {
+        return conflict("prepared_unknown_requires_unknown_prompt_delivery");
+      }
+      if (result.forced_cancel !== undefined && result.forced_cancel !== null) return conflict("result_forced_cancel_mismatch");
+      if (result.stop_reason !== undefined && result.stop_reason !== null) return conflict("result_stop_reason_mismatch");
+      return ok("unknown", "unknown", null, null, normalizedError);
+    }
     return conflict("result_status_incompatible_with_prepared_turn");
   }
 

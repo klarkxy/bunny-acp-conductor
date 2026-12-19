@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { createConductorRuntime } from "../src/conductor/runtime.mjs";
 import { createLogger } from "../src/log.mjs";
-import { AcpConnection, getTrackedProcessCount } from "../src/acp/index.mjs";
+import { AcpConnection, AcpV1Adapter, getTrackedProcessCount } from "../src/acp/index.mjs";
 import { openStore } from "../src/store.mjs";
 import { computeRequestFingerprint } from "../src/store/domain.mjs";
 import { getProcessStartTime } from "../src/store/process-info.mjs";
@@ -783,8 +783,8 @@ test("cancel accepted while dispatching waits for the dispatch write, then cance
   let releaseGate;
   const gate = new Promise((resolve) => { releaseGate = resolve; });
   let held = false;
-  store.transitionTurn = async (input) => {
-    const result = await originalTransition(input);
+  store.transitionTurn = async (input, options) => {
+    const result = await originalTransition(input, options);
     if (!held && input.to === "dispatching") {
       held = true;
       await gate;
@@ -845,8 +845,8 @@ test("cancel during dispatching with setup_timeout expiry converges unknown and 
   let releaseGate;
   const gate = new Promise((resolve) => { releaseGate = resolve; });
   let held = false;
-  store.transitionTurn = async (input) => {
-    const result = await originalTransition(input);
+  store.transitionTurn = async (input, options) => {
+    const result = await originalTransition(input, options);
     if (!held && input.to === "dispatching") {
       held = true;
       await gate;
@@ -1260,4 +1260,246 @@ test("forced cancellation reaps helper grandchildren and leaves no tracked proce
   await waitPidDead(record.pid);
   await waitPidDead(grandchildPid);
   assert.equal(getTrackedProcessCount(), 0);
+});
+
+test("dispatching cancel timeout commits cancel diagnostics atomically with the terminal result under delayed terminate", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-responsive",
+    trace,
+    stderrBytes: 600,
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 1000
+  })]);
+  const originalTerminate = AcpConnection.prototype.terminate;
+  let terminateCalls = 0;
+  AcpConnection.prototype.terminate = async function delayedTerminate(options) {
+    terminateCalls += 1;
+    if (terminateCalls === 1) await sleep(1200);
+    return originalTerminate.call(this, options);
+  };
+  const runtime = makeRuntime(dataDir, { stderrLimitBytes: 256 });
+  t.after(async () => {
+    AcpConnection.prototype.terminate = originalTerminate;
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const store = await runtime.open();
+  const originalTransition = store.transitionTurn.bind(store);
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  let held = false;
+  store.transitionTurn = async (input, options) => {
+    const result = await originalTransition(input, options);
+    if (!held && input.to === "dispatching") {
+      held = true;
+      await gate;
+    }
+    return result;
+  };
+  try {
+    const createPromise = runtime.handlers.acp_create_task(createArgs(workspace, {
+      bunny_task_id: "task-dispatch-cancel-atomic-result",
+      idempotency_key: "dispatch-cancel-atomic-result-create"
+    }));
+    await waitFor(() => {
+      const tasks = store.listTasksByBunny("item-1", "task-dispatch-cancel-atomic-result");
+      if (tasks.length !== 1) return false;
+      return store.getTurn(tasks[0].current_turn_id)?.phase === "dispatching";
+    }, { timeoutMs: 4000, description: "turn persisted dispatching before delayed cancel timeout" });
+    const taskSnapshot = store.listTasksByBunny("item-1", "task-dispatch-cancel-atomic-result")[0];
+    const record = await waitRegistryRecord(dataDir, taskSnapshot.task_id);
+    const cancel = await runtime.handlers.acp_cancel_task({ task_id: taskSnapshot.task_id });
+    assert.equal(cancel.ok, true);
+    assert.equal(cancel.status, "cancelling");
+
+    let status = await runtime.handlers.acp_get_status({ task_id: taskSnapshot.task_id });
+    let waitPayload = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      waitPayload = await runtime.handlers.acp_wait({
+        task_id: taskSnapshot.task_id,
+        after_cursor: status.last_event_seq,
+        timeout_ms: 6000
+      });
+      assert.equal(waitPayload.ok, true, JSON.stringify(waitPayload));
+      if (waitPayload.status === "unknown") break;
+      status = waitPayload;
+    }
+    assert.equal(waitPayload.status, "unknown");
+    assert.equal(waitPayload.changed, true);
+
+    const immediate = await runtime.handlers.acp_get_result({ task_id: taskSnapshot.task_id });
+    assert.equal(immediate.ok, true, JSON.stringify(immediate));
+    assert.equal(immediate.final, true);
+    assert.equal(immediate.status, "unknown");
+    assert.equal(immediate.outcome, "unknown");
+    assert.equal(immediate.prompt_delivered, "unknown");
+    assert.equal(immediate.forced_cancel, null);
+    assert.equal(immediate.reason, "prompt_dispatch_unknown");
+    assert.equal(immediate.diagnostics.phase, "cancel");
+    assert.equal(immediate.diagnostics.error_class, "request_timeout");
+    assert.equal(immediate.diagnostics.prompt_delivered, "unknown");
+    assert.equal(immediate.diagnostics.retry_safe, false);
+    assert.equal(immediate.diagnostics.uncertain, true);
+    assert.ok(immediate.diagnostics.cancel_diagnostics, "immediate result must include cancel_diagnostics");
+    assert.equal(immediate.diagnostics.cancel_diagnostics.outcome, "unknown");
+    assert.equal(immediate.diagnostics.cancel_diagnostics.reason, "prompt_dispatch_unknown");
+    assert.equal(immediate.diagnostics.cancel_diagnostics.forced_cancel, null);
+    assert.equal(immediate.diagnostics.cancel_diagnostics.prompt_delivered, "unknown");
+    assert.equal(immediate.diagnostics.cancel_diagnostics.termination.confirmed, true);
+    assert.equal(immediate.diagnostics.cancel_diagnostics.termination.pid, record.pid);
+    assert.equal(Object.prototype.hasOwnProperty.call(immediate.diagnostics, "exit_code"), true);
+    assert.ok(Number.isInteger(immediate.diagnostics.exit_code) || typeof immediate.diagnostics.signal === "string");
+    if (Number.isInteger(immediate.diagnostics.cancel_diagnostics.termination.exit_code)) {
+      assert.equal(immediate.diagnostics.exit_code, immediate.diagnostics.cancel_diagnostics.termination.exit_code);
+    }
+    assert.equal(immediate.diagnostics.stderr_summary.truncated, true);
+    assert.ok(Buffer.byteLength(immediate.diagnostics.stderr_summary.text, "utf8") <= 256);
+    assert.equal(immediate.diagnostics.stderr_summary.text.includes("seededCredentialValue123"), false);
+    assert.match(immediate.diagnostics.stderr_summary.text, /\[REDACTED\]/);
+    assert.ok(terminateCalls >= 1);
+
+    const events = await collectEvents(runtime, taskSnapshot.task_id);
+    const cancelDiagnostics = events.find((event) => event.type === "cancel_diagnostics");
+    assert.ok(cancelDiagnostics, "cancel_diagnostics event must exist");
+    assert.equal(cancelDiagnostics.payload.reason, "prompt_dispatch_unknown");
+    assert.equal(cancelDiagnostics.payload.forced_termination.confirmed, true);
+    assert.equal(cancelDiagnostics.payload.forced_termination.pid, record.pid);
+
+    const repeat = await runtime.handlers.acp_get_result({ task_id: taskSnapshot.task_id });
+    assert.deepEqual(repeat, immediate);
+    await waitPidDead(record.pid);
+    assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 0);
+    assert.equal(readTrace(trace).filter((message) => message.method === "session/cancel").length, 0);
+
+    releaseGate();
+    const createResult = await createPromise;
+    assert.equal(createResult.ok, false);
+    assert.equal(createResult.error.code, "request_timeout");
+  } finally {
+    releaseGate();
+  }
+});
+
+test("dispatch-side deadline during cancelling dispatching converges through shared cancel finalization", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "cancel-responsive",
+    trace,
+    stderrBytes: 600,
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 1000
+  })]);
+  const originalDispatchPrompt = AcpV1Adapter.prototype.dispatchPrompt;
+  let releaseDispatch;
+  const dispatchGate = new Promise((resolve) => { releaseDispatch = resolve; });
+  let intercepted = false;
+  AcpV1Adapter.prototype.dispatchPrompt = async function pendingDispatch(sessionId, blocks, options = {}) {
+    if (!intercepted) {
+      intercepted = true;
+      await options.beforeWrite({ requestId: 9001 });
+      await dispatchGate;
+      throw new Error("simulated pending dispatch after beforeWrite");
+    }
+    return originalDispatchPrompt.call(this, sessionId, blocks, options);
+  };
+  const runtime = makeRuntime(dataDir, { stderrLimitBytes: 256 });
+  t.after(async () => {
+    AcpV1Adapter.prototype.dispatchPrompt = originalDispatchPrompt;
+    releaseDispatch();
+    await runtime.close();
+    removeTempDir(root);
+  });
+  const store = await runtime.open();
+  try {
+    const createPromise = runtime.handlers.acp_create_task(createArgs(workspace, {
+      bunny_task_id: "task-dispatch-side-timeout",
+      idempotency_key: "dispatch-side-timeout-create"
+    }));
+    await waitFor(() => {
+      const tasks = store.listTasksByBunny("item-1", "task-dispatch-side-timeout");
+      if (tasks.length !== 1) return false;
+      return store.getTurn(tasks[0].current_turn_id)?.phase === "dispatching";
+    }, { timeoutMs: 4000, description: "turn persisted dispatching after beforeWrite" });
+    const taskSnapshot = store.listTasksByBunny("item-1", "task-dispatch-side-timeout")[0];
+    const record = await waitRegistryRecord(dataDir, taskSnapshot.task_id);
+    const cancel = await runtime.handlers.acp_cancel_task({ task_id: taskSnapshot.task_id });
+    assert.equal(cancel.ok, true, JSON.stringify(cancel));
+    assert.equal(cancel.status, "cancelling");
+
+    let status = await runtime.handlers.acp_get_status({ task_id: taskSnapshot.task_id });
+    let waitPayload = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      waitPayload = await runtime.handlers.acp_wait({
+        task_id: taskSnapshot.task_id,
+        after_cursor: status.last_event_seq,
+        timeout_ms: 6000
+      });
+      assert.equal(waitPayload.ok, true, JSON.stringify(waitPayload));
+      if (waitPayload.status === "unknown") break;
+      status = waitPayload;
+    }
+    assert.equal(waitPayload.status, "unknown");
+
+    const immediate = await runtime.handlers.acp_get_result({ task_id: taskSnapshot.task_id });
+    assert.equal(immediate.ok, true, JSON.stringify(immediate));
+    assert.equal(immediate.final, true);
+    assert.equal(immediate.status, "unknown");
+    assert.equal(immediate.outcome, "unknown");
+    assert.equal(immediate.prompt_delivered, "unknown");
+    assert.equal(immediate.forced_cancel, null);
+    assert.equal(immediate.reason, "prompt_dispatch_unknown");
+    assert.equal(immediate.diagnostics.phase, "cancel");
+    assert.equal(immediate.diagnostics.error_class, "request_timeout");
+    assert.equal(immediate.diagnostics.prompt_delivered, "unknown");
+    assert.equal(immediate.diagnostics.retry_safe, false);
+    assert.equal(immediate.diagnostics.uncertain, true);
+    assert.ok(immediate.diagnostics.cancel_diagnostics, "immediate result must include cancel_diagnostics");
+    assert.equal(immediate.diagnostics.cancel_diagnostics.outcome, "unknown");
+    assert.equal(immediate.diagnostics.cancel_diagnostics.reason, "prompt_dispatch_unknown");
+    assert.equal(immediate.diagnostics.cancel_diagnostics.forced_cancel, null);
+    assert.equal(immediate.diagnostics.cancel_diagnostics.prompt_delivered, "unknown");
+    assert.equal(immediate.diagnostics.cancel_diagnostics.termination.confirmed, true);
+    assert.equal(immediate.diagnostics.cancel_diagnostics.termination.pid, record.pid);
+    assert.equal(Object.prototype.hasOwnProperty.call(immediate.diagnostics, "exit_code"), true);
+    assert.ok(Number.isInteger(immediate.diagnostics.exit_code) || typeof immediate.diagnostics.signal === "string");
+    if (Number.isInteger(immediate.diagnostics.cancel_diagnostics.termination.exit_code)) {
+      assert.equal(immediate.diagnostics.exit_code, immediate.diagnostics.cancel_diagnostics.termination.exit_code);
+    }
+    assert.equal(immediate.diagnostics.stderr_summary.truncated, true);
+    assert.ok(Buffer.byteLength(immediate.diagnostics.stderr_summary.text, "utf8") <= 256);
+    assert.equal(immediate.diagnostics.stderr_summary.text.includes("seededCredentialValue123"), false);
+    assert.match(immediate.diagnostics.stderr_summary.text, /\[REDACTED\]/);
+
+    const events = await collectEvents(runtime, taskSnapshot.task_id);
+    const cancelDiagnostics = events.filter((event) => event.type === "cancel_diagnostics");
+    assert.equal(cancelDiagnostics.length, 1, JSON.stringify(cancelDiagnostics));
+    assert.equal(cancelDiagnostics[0].payload.turn_id, taskSnapshot.current_turn_id);
+    assert.equal(cancelDiagnostics[0].payload.reason, "prompt_dispatch_unknown");
+    assert.equal(cancelDiagnostics[0].payload.forced_termination.confirmed, true);
+    assert.equal(cancelDiagnostics[0].payload.forced_termination.pid, record.pid);
+    assert.equal(cancelDiagnostics[0].late, false);
+
+    const repeat = await runtime.handlers.acp_get_result({ task_id: taskSnapshot.task_id });
+    assert.deepEqual(repeat, immediate);
+    await waitPidDead(record.pid);
+    await waitFor(() => !readRegistry(dataDir)[taskSnapshot.task_id], {
+      timeoutMs: 3000,
+      description: "process registry record removed after shared dispatching cancel finalization"
+    });
+    assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 0);
+
+    releaseDispatch();
+    const createResult = await createPromise;
+    assert.equal(createResult.ok, false);
+    assert.equal(createResult.error.code, "request_timeout");
+    assert.equal(createResult.error.details.status, "unknown");
+    assert.equal(createResult.error.details.prompt_delivered, "unknown");
+  } finally {
+    releaseDispatch();
+  }
 });

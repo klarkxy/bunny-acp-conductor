@@ -726,6 +726,14 @@ export class ConductorStore {
     return binding ? clone(binding) : null;
   }
 
+  listTasks() {
+    const state = this.#currentState();
+    return Object.values(state.tasks)
+      .slice()
+      .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)))
+      .map((task) => clone(task));
+  }
+
   getTurn(turnId) {
     const state = this.#currentState();
     return state.turns[turnId] ? clone(state.turns[turnId]) : null;
@@ -1567,9 +1575,9 @@ export class ConductorStore {
     });
   }
 
-  async transitionTurn(input) {
+  async transitionTurn(input, options = {}) {
     const normalized = validateTurnTransitionInput(input);
-    return this.#withTransaction((state) => {
+    return this.#withTransaction(async (state) => {
       const now = this.#now();
       const turn = state.turns[normalized.turn_id];
       if (!turn) {
@@ -1817,6 +1825,29 @@ export class ConductorStore {
         task.updated_at = now;
       }
 
+      if (options && options.result !== undefined) {
+        if (!isPlainObject(options.result)) {
+          throw validationError([{ path: "$.result", message: "must be an object" }], "Turn result input is invalid.");
+        }
+        if (!TURN_TERMINAL_PHASES.has(turn.phase)) {
+          throw validationError([{ path: "$.result", message: "requires a terminal turn transition" }], "Turn result input is invalid for the current turn state.");
+        }
+        let file;
+        try {
+          file = this.#paths.resultFile(turn.turn_id);
+        } catch (error) {
+          throw validationError([{ path: "$.turn_id", message: error.message }], "Turn id is invalid.");
+        }
+        if (fs.existsSync(file)) {
+          throw new StoreError(STORE_ERROR_CODES.RESULT_IMMUTABLE, "The terminal result for this turn is already finalized and immutable.", {
+            retryable: false,
+            details: { task_id: task.task_id, turn_id: turn.turn_id }
+          });
+        }
+        const finalized = this.#prepareFinalizedResult(task, turn, options.result, now);
+        await atomicWriteFile(file, JSON.stringify(finalized, null, 2) + "\n");
+        return { task: clone(task), turn: clone(turn), result: clone(finalized) };
+      }
       return { task: clone(task), turn: clone(turn) };
     });
   }
@@ -1900,8 +1931,7 @@ export class ConductorStore {
     });
   }
 
-  async writeTurnResult({ task_id, turn_id, result } = {}) {
-    this.#assertOpen();
+  #validateTurnResultShape({ task_id, turn_id, result }) {
     if (typeof task_id !== "string" || task_id === "" || typeof turn_id !== "string" || turn_id === "") {
       throw validationError([{ path: "$", message: "task_id and turn_id are required strings" }], "Turn result input is invalid.");
     }
@@ -1949,6 +1979,39 @@ export class ConductorStore {
       errors.push({ path: "$.result.finalized_at", message: "must be an ISO-8601 timestamp" });
     }
     if (errors.length > 0) throw validationError(errors, "Turn result input is invalid.");
+    return { normalizedResultError };
+  }
+
+  #prepareFinalizedResult(task, turn, result, now) {
+    const { normalizedResultError } = this.#validateTurnResultShape({
+      task_id: task.task_id,
+      turn_id: turn.turn_id,
+      result
+    });
+    const compatibility = evaluateTurnResult(task, turn, result);
+    if (!compatibility.ok) {
+      throw validationError(
+        [{ path: "$.result", message: `is incompatible with task status ${task.status} and turn phase ${turn.phase}: ${compatibility.reason}` }],
+        "Turn result input is invalid for the current turn state."
+      );
+    }
+    return {
+      schemaVersion: 1,
+      ...clone(result),
+      task_id: task.task_id,
+      turn_id: turn.turn_id,
+      status: compatibility.normalized.status,
+      prompt_delivered: compatibility.normalized.prompt_delivered,
+      forced_cancel: compatibility.normalized.forced_cancel,
+      stop_reason: compatibility.normalized.stop_reason,
+      error: compatibility.normalized.error ?? normalizedResultError,
+      finalized_at: result.finalized_at ?? now
+    };
+  }
+
+  async writeTurnResult({ task_id, turn_id, result } = {}) {
+    this.#assertOpen();
+    this.#validateTurnResultShape({ task_id, turn_id, result });
 
     return this.#enqueue(async () => {
       const state = this.#currentState();
@@ -1960,13 +2023,6 @@ export class ConductorStore {
         });
       }
       const task = state.tasks[turn.task_id] ?? { status: null };
-      const compatibility = evaluateTurnResult(task, turn, result);
-      if (!compatibility.ok) {
-        throw validationError(
-          [{ path: "$.result", message: `is incompatible with task status ${task.status} and turn phase ${turn.phase}: ${compatibility.reason}` }],
-          "Turn result input is invalid for the current turn state."
-        );
-      }
       let file;
       try {
         file = this.#paths.resultFile(turn_id);
@@ -1979,25 +2035,38 @@ export class ConductorStore {
           details: { task_id, turn_id }
         });
       }
-      const finalized = {
-        schemaVersion: 1,
-        ...clone(result),
-        task_id,
-        turn_id,
-        status: compatibility.normalized.status,
-        prompt_delivered: compatibility.normalized.prompt_delivered,
-        forced_cancel: compatibility.normalized.forced_cancel,
-        stop_reason: compatibility.normalized.stop_reason,
-        error: compatibility.normalized.error ?? normalizedResultError,
-        finalized_at: result.finalized_at ?? this.#now()
-      };
-      await atomicWriteFile(file, `${JSON.stringify(finalized, null, 2)}\n`);
+      const finalized = this.#prepareFinalizedResult(task, turn, result, this.#now());
+      await atomicWriteFile(file, JSON.stringify(finalized, null, 2) + "\n");
+      return clone(finalized);
+    });
+  }
+
+  async ensureTurnResult({ task_id, turn_id, result } = {}) {
+    this.#assertOpen();
+    this.#validateTurnResultShape({ task_id, turn_id, result });
+    return this.#withTransaction(async (state) => {
+      const turn = state.turns[turn_id];
+      if (!turn || turn.task_id !== task_id) {
+        throw new StoreError(ERROR_CODES.TASK_MAPPING_MISMATCH, "The turn does not belong to the supplied conductor task.", {
+          retryable: false,
+          details: { task_id, turn_id }
+        });
+      }
+      let file;
+      try {
+        file = this.#paths.resultFile(turn_id);
+      } catch (error) {
+        throw validationError([{ path: "$.turn_id", message: error.message }], "Turn id is invalid.");
+      }
+      if (fs.existsSync(file)) return this.#readResultFile(turn_id);
+      const task = this.#requireTask(state, turn.task_id);
+      const finalized = this.#prepareFinalizedResult(task, turn, result, this.#now());
+      await atomicWriteFile(file, JSON.stringify(finalized, null, 2) + "\n");
       return clone(finalized);
     });
   }
 
   // ---------- Startup recovery ----------
-
   async recoverOnStartup({ now } = {}) {
     const timestamp = now ?? this.#now();
     return this.#withTransaction(async (state) => {

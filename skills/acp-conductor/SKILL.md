@@ -46,7 +46,7 @@ description: Select and call local ACP conductor tools to create tasks, continue
 1. 任务到达终态后调用 `acp_get_result` 读取固化结果与诊断；需要指定 turn 时传入 `turn_id`。
 2. 按返回的 `next_cursor` 继续分页，直到 `has_more` 为 false；结果在终态后保持稳定，重复读取一致。
 3. 需要完整消息与事件摘要时调用 `acp_get_transcript`，按 `cursor` 与 `limit` 分页，同样处理 `gap` 与 `trimmed_before`。
-4. 非终态返回 `result_not_ready` 时，先通过 `acp_get_status` 或 `acp_wait` 跟踪进度。
+4. 非终态返回 `final=false` 时，先通过 `acp_get_status` 或 `acp_wait` 跟踪进度；`result_not_ready` 表示结果尚未固化，可按 `retryable=true` 稍后再读。
 
 ## 取消
 
