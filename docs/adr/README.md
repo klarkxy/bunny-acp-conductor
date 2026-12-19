@@ -4,4 +4,5 @@
 
 | ADR | 标题 | 状态 | 日期 |
 | - | - | - | - |
-| [0001](./0001-v1-architecture.md) | 首版架构边界（ACP v1） | Accepted | 2026-12-19 |
+| [0001](./0001-v1-architecture.md) | 首版架构边界（ACP v1） | Superseded in part by 0002 | 2026-12-19 |
+| [0002](./0002-v2-thin-substrate.md) | v2 薄协议底座、自动发现与动态放权架构 | Accepted | 2026-12-19 |
