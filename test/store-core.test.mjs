@@ -86,8 +86,11 @@ async function openTemp(t, options = {}) {
   return openStore({ dataDir: tempDir(t), now: makeClock(), ...options });
 }
 
-function readStateFile(store) {
-  return JSON.parse(fs.readFileSync(store.paths.state, "utf8"));
+function readAllTaskFiles(store) {
+  if (!fs.existsSync(store.paths.tasksDir)) return [];
+  return fs.readdirSync(store.paths.tasksDir)
+    .filter((name) => name.endsWith(".json"))
+    .map((name) => JSON.parse(fs.readFileSync(path.join(store.paths.tasksDir, name), "utf8")));
 }
 
 async function createCompletedBoundTask(store, inputOverrides = {}, sessionId = "sess-1") {
@@ -110,11 +113,8 @@ test("createTask persists task, first turn and create index atomically; reads an
   const store = await openTemp(t);
   t.after(() => store.close());
 
-  const initialState = readStateFile(store);
-  assert.equal(initialState.schemaVersion, 1);
-  assert.deepEqual(initialState.tasks, {});
-  assert.deepEqual(initialState.turns, {});
-  assert.deepEqual(initialState.createIdempotency, {});
+  assert.equal(fs.existsSync(path.join(store.paths.root, "store")), false);
+  assert.deepEqual(readAllTaskFiles(store), []);
 
   const input = makeInput();
   const created = await store.createTask(input);
@@ -154,10 +154,12 @@ test("createTask persists task, first turn and create index atomically; reads an
   assert.equal(indexEntry.request_fingerprint, input.request_fingerprint);
   assert.equal(store.lookupCreateIdempotency({ bunny_item_id: "x", bunny_task_id: "y", idempotency_key: "z" }), null);
 
-  const persisted = readStateFile(store);
-  assert.equal(persisted.tasks[created.task.task_id].status, "created");
-  assert.equal(persisted.turns[created.turn.turn_id].phase, "prepared");
-  assert.equal(Object.keys(persisted.createIdempotency).length, 1);
+  const persisted = JSON.parse(fs.readFileSync(store.paths.taskFile(created.task.task_id), "utf8"));
+  assert.equal(persisted.schema_version, 2);
+  assert.equal(persisted.lifecycle_state, "starting");
+  assert.equal(persisted.turns.length, 1);
+  assert.equal(persisted.turns[0].state, "starting");
+  assert.equal(persisted.turns[0].prompt, null);
 
   const second = await store.createTask(makeInput({
     agent_profile_id: "other-agent",
@@ -170,10 +172,9 @@ test("createTask persists task, first turn and create index atomically; reads an
   assert.deepEqual(store.listTasksByBunny("item-1", "missing"), []);
 });
 
-test("createTask rejects invalid mapping fields without creating state", async (t) => {
+test("createTask rejects invalid fields without creating task files and allows omitted metadata", async (t) => {
   const store = await openTemp(t);
   t.after(() => store.close());
-  const before = readStateFile(store);
 
   await expectCode(store.createTask(makeInput({ bunny_item_id: "" })), STORE_ERROR_CODES.VALIDATION_FAILED);
   await expectCode(store.createTask(makeInput({ bunny_task_id: "a\nb" })), STORE_ERROR_CODES.VALIDATION_FAILED);
@@ -182,7 +183,29 @@ test("createTask rejects invalid mapping fields without creating state", async (
   await expectCode(store.createTask(makeInput({ request_fingerprint: "short" })), STORE_ERROR_CODES.VALIDATION_FAILED);
   await expectCode(store.createTask(makeInput({ prompt_bytes: 300 * 1024 })), STORE_ERROR_CODES.VALIDATION_FAILED);
   await expectCode(store.createTask(null), STORE_ERROR_CODES.VALIDATION_FAILED);
-  assert.deepEqual(readStateFile(store), before);
+  assert.deepEqual(readAllTaskFiles(store), []);
+
+  const minimal = await store.createTask({
+    agent_profile_id: "example-agent",
+    cwd: "/workspace/project",
+    prompt_sha256: sha("prompt-minimal"),
+    prompt_bytes: 5,
+    prompt_summary: "minimal"
+  });
+  assert.equal(minimal.reused, false);
+  assert.equal(minimal.task.bunny_item_id, null);
+  assert.equal(minimal.task.bunny_task_id, null);
+  const persisted = JSON.parse(fs.readFileSync(store.paths.taskFile(minimal.task.task_id), "utf8"));
+  assert.deepEqual(persisted.metadata, { bunny_item_id: null, bunny_task_id: null });
+  // Omitting the idempotency key never deduplicates across calls.
+  const secondMinimal = await store.createTask({
+    agent_profile_id: "example-agent",
+    cwd: "/workspace/project",
+    prompt_sha256: sha("prompt-minimal"),
+    prompt_bytes: 5,
+    prompt_summary: "minimal"
+  });
+  assert.notEqual(secondMinimal.task.task_id, minimal.task.task_id);
 });
 
 test("bindSession enforces one session per task and unique external sessions, backfills turns", async (t) => {
@@ -458,10 +481,9 @@ test("createTask is idempotent for identical requests and serializes concurrent 
   assert.equal(duplicate.reattempt, false);
   assert.equal(duplicate.task.task_id, first.task.task_id);
   assert.equal(duplicate.turn.turn_id, first.turn.turn_id);
-  let persisted = readStateFile(store);
-  assert.equal(Object.keys(persisted.tasks).length, 1);
-  assert.equal(Object.keys(persisted.turns).length, 1);
-  assert.equal(Object.keys(persisted.createIdempotency).length, 1);
+  let persistedFiles = readAllTaskFiles(store);
+  assert.equal(persistedFiles.length, 1);
+  assert.equal(persistedFiles[0].turns.length, 1);
 
   const conflict = await expectCode(
     store.createTask(makeInput({ prompt_sha256: sha("different-request") })),
@@ -482,10 +504,9 @@ test("createTask is idempotent for identical requests and serializes concurrent 
   assert.equal(results.filter((result) => result.reused === true).length, 9);
   assert.equal(new Set(results.map((result) => result.task.task_id)).size, 1);
   assert.equal(new Set(results.map((result) => result.turn.turn_id)).size, 1);
-  persisted = readStateFile(concurrent);
-  assert.equal(Object.keys(persisted.tasks).length, 1);
-  assert.equal(Object.keys(persisted.turns).length, 1);
-  assert.equal(Object.keys(persisted.createIdempotency).length, 1);
+  persistedFiles = readAllTaskFiles(concurrent);
+  assert.equal(persistedFiles.length, 1);
+  assert.equal(persistedFiles[0].turns.length, 1);
 
   const distinct = await Promise.all(
     Array.from({ length: 5 }, (_, index) => concurrent.createTask(makeInput({
@@ -569,25 +590,6 @@ test("createTask safe retry supersedes deterministic pre-dispatch failures and r
   const boundFailReplay = await store.createTask(boundFailInput);
   assert.equal(boundFailReplay.reused, true);
   assert.equal(boundFailReplay.task.task_id, boundFail.task.task_id);
-
-  // create_retry_not_allowed for a terminal state that is not safely retryable
-  const weirdInput = makeInput({ bunny_task_id: "task-weird", idempotency_key: "idem-weird" });
-  const weird = await store.createTask(weirdInput);
-  await store.close();
-  const statePath = path.join(store.dataDir, "store", "state.json");
-  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  state.tasks[weird.task.task_id].status = "completed";
-  state.tasks[weird.task.task_id].prompt_delivered = null;
-  delete state.turns[weird.turn.turn_id];
-  state.tasks[weird.task.task_id].current_turn_id = null;
-  fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n");
-  const reopened = await openStore({ dataDir: store.dataDir, now: makeClock() });
-  t.after(() => reopened.close());
-  const notAllowed = await expectCode(reopened.createTask(weirdInput), ERROR_CODES.CREATE_RETRY_NOT_ALLOWED);
-  assert.equal(notAllowed.details.existing_task_id, weird.task.task_id);
-  assert.equal(notAllowed.details.status, "completed");
-  assert.equal(notAllowed.details.has_binding, false);
-  assert.equal(notAllowed.details.prompt_delivered, null);
 
   assert.equal(classifyCreateRetry({
     task: { status: "starting", prompt_delivered: false, superseded_by_task_id: null },

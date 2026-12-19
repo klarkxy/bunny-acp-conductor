@@ -1,4 +1,3 @@
-import path from "node:path";
 import { ERROR_CODES, createError, isPlainObject } from "../errors.mjs";
 import { createLogger, redactText } from "../log.mjs";
 import { openStore } from "../store.mjs";
@@ -13,9 +12,8 @@ import {
 import { DEFAULT_SETTINGS, formatConfigErrors, loadConfigFile, prepareLaunchPlan, validateConfig } from "../profiles.mjs";
 import { validateToolInput } from "../tools.mjs";
 import { PermissionController } from "../permissions.mjs";
-import { ProcessRegistry } from "../store/process-registry.mjs";
 import { createDefaultProcessProbe, getProcessStartTimeAsync } from "../store/process-info.mjs";
-import { FORCE_TERMINATE_CONFIRM_MS, PROCESS_START_TIME_TOLERANCE_MS, terminateProcessTree } from "../acp/process-tree.mjs";
+import { FORCE_TERMINATE_CONFIRM_MS } from "../acp/process-tree.mjs";
 import {
   ACP_PROTOCOL_VERSION,
   AcpConnection,
@@ -33,7 +31,7 @@ import {
 import { normalizeSessionUpdate, redactStructuredValue } from "./events.mjs";
 import { assembleTurnResult, buildTranscriptItem, buildTranscriptPrompt } from "./results.mjs";
 
-const STORE_FIELDS = ["dataDir", "env", "homedir", "now", "ownerLock", "recoverOnOpen", "lockTimeoutMs", "lockPollMs", "retention", "processProbe"];
+const STORE_FIELDS = ["dataDir", "env", "homedir", "now", "recoverOnOpen", "retention", "processProbe"];
 const CANCEL_DIAGNOSTIC_STDERR_MAX_CHARS = 2048;
 
 function readEnvValue(env, name, platform) {
@@ -122,7 +120,6 @@ export class ConductorRuntime {
   #cancelJobs = new Map();
   #dispatchCancelFinalizations = new Map();
   #errorSnapshots = new WeakMap();
-  #processRegistry = null;
   #processProbe;
 
   constructor(options = {}) {
@@ -180,14 +177,6 @@ export class ConductorRuntime {
         }
         openOptions.onChange = (taskId) => this.#notifyTaskChange(taskId);
         const store = await openStore(openOptions);
-        if (store.paths && store.paths.storeDir) {
-          this.#processRegistry = new ProcessRegistry({
-            filePath: path.join(store.paths.storeDir, "processes.json"),
-            now: () => this.#nowIso(),
-            logger: this.#logger
-          });
-          await this.#cleanupLegacyProcesses();
-        }
         await this.#backfillTerminalResults(store);
         this.#store = store;
         return store;
@@ -578,7 +567,8 @@ export class ConductorRuntime {
           to: "unknown",
           patch: { error, prompt_delivered: "unknown", reason },
           entry,
-          snapshot
+          snapshot,
+          preserveActiveChild: true
         });
       }
     } catch (error) {
@@ -657,7 +647,8 @@ export class ConductorRuntime {
         to: "unknown",
         patch,
         entry,
-        snapshot
+        snapshot,
+        preserveActiveChild: entry !== null
       });
       return {
         status: "unknown",
@@ -752,7 +743,8 @@ export class ConductorRuntime {
           reason: "prompt_dispatch_unknown"
         },
         entry: effectiveEntry,
-        snapshot: effectiveSnapshot
+        snapshot: effectiveSnapshot,
+        preserveActiveChild: effectiveEntry !== null
       });
       return {
         status: "unknown",
@@ -889,7 +881,8 @@ export class ConductorRuntime {
           to: "unknown",
           patch: { error, prompt_delivered: "unknown", reason: "forced_cancel_exit_unconfirmed" },
           entry: liveEntry,
-          snapshot: this.#snapshotFromTermination(termination, liveEntry)
+          snapshot: this.#snapshotFromTermination(termination, liveEntry),
+          preserveActiveChild: true
         });
       } catch (error) {
         this.#logFinalizeFailure(taskId, turnId, error);
@@ -921,7 +914,8 @@ export class ConductorRuntime {
           reason
         },
         entry,
-        snapshot: snapshot ?? (entry ? this.#snapshotFromTermination(termination, entry) : null)
+        snapshot: snapshot ?? (entry ? this.#snapshotFromTermination(termination, entry) : null),
+        preserveActiveChild: entry !== null
       });
     } catch (error) {
       this.#logFinalizeFailure(taskId, turnId, error);
@@ -1116,7 +1110,7 @@ export class ConductorRuntime {
     };
   }
 
-  async #transitionToTerminal({ store, taskId, turnId, to, patch, entry = null, snapshot = null, secrets = null }) {
+  async #transitionToTerminal({ store, taskId, turnId, to, patch, entry = null, snapshot = null, secrets = null, preserveActiveChild = false }) {
     const task = store.getTask(taskId);
     const turn = store.getTurn(turnId);
     if (!task || !turn) {
@@ -1134,6 +1128,7 @@ export class ConductorRuntime {
           { retryable: false, details: { task_id: taskId, turn_id: turnId, from: turn.phase, to } }
         ));
       }
+      if (!preserveActiveChild) await this.#clearEntryActiveChild(store, taskId, entry);
       return this.#ensureResultForTurn(store, task, turn, { entry, snapshot, secrets });
     }
     const effectiveSecrets = secrets ?? entry?.secrets ?? this.#secretsForTask(store, task);
@@ -1153,7 +1148,12 @@ export class ConductorRuntime {
       secrets: effectiveSecrets,
       finalizedAt
     });
-    return store.transitionTurn({ task_id: taskId, turn_id: turnId, to, patch: effectivePatch }, { result });
+    const transitioned = await store.transitionTurn(
+      { task_id: taskId, turn_id: turnId, to, patch: effectivePatch },
+      preserveActiveChild ? { result, preserveActiveChild: true } : { result }
+    );
+    if (!preserveActiveChild) await this.#clearEntryActiveChild(store, taskId, entry);
+    return transitioned;
   }
 
   #isResultCompatible(task, turn, result) {
@@ -1790,7 +1790,8 @@ export class ConductorRuntime {
       const structured = toAcpError(error);
       const existingEntry = this.#connections.get(task.task_id);
       if (existingEntry) await this.#dropConnection(task.task_id, existingEntry);
-      await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured);
+      const preserveActiveChild = store.getTask(task.task_id)?.active_child != null;
+      await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { preserveActiveChild });
       throw this.#withTurnDetails(structured, {
         task_id: task.task_id,
         turn_id: turn.turn_id,
@@ -1835,104 +1836,86 @@ export class ConductorRuntime {
     };
   }
 
-  async #cleanupLegacyProcesses() {
-    const registry = this.#processRegistry;
-    if (!registry) return;
-    let records = [];
+  async #captureChildStartTime(pid) {
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    const capture = typeof this.#options.processStartTimeAsync === "function"
+      ? this.#options.processStartTimeAsync
+      : getProcessStartTimeAsync;
+    let startedAt = null;
     try {
-      records = await registry.list();
-    } catch (error) {
-      this.#logProcessRegistryFailure(null, error);
-      return;
+      startedAt = await capture(pid, {
+        platform: this.#platform(),
+        timeoutMs: 1500
+      });
+    } catch {
+      startedAt = null;
     }
-    for (const record of records) {
+    if (typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt))) {
       try {
-        const alive = this.#processProbe.isAlive(record.pid);
-        if (!alive) {
-          await registry.remove(record.task_id, { pid: record.pid });
-          this.#logLegacyProcess("legacy_process_not_alive", record, false);
-          continue;
-        }
-        if (typeof record.started_at !== "string") {
-          await registry.remove(record.task_id, { pid: record.pid });
-          this.#logLegacyProcess("legacy_process_skipped", record, true);
-          continue;
-        }
-        let actual = null;
-        try {
-          actual = this.#processProbe.getStartTime(record.pid);
-        } catch {
-          actual = null;
-        }
-        const recordedMs = Date.parse(record.started_at);
-        const actualMs = typeof actual === "string" ? Date.parse(actual) : NaN;
-        if (
-          !Number.isFinite(recordedMs) ||
-          !Number.isFinite(actualMs) ||
-          Math.abs(actualMs - recordedMs) > PROCESS_START_TIME_TOLERANCE_MS
-        ) {
-          await registry.remove(record.task_id, { pid: record.pid });
-          this.#logLegacyProcess("legacy_process_skipped", record, true);
-          continue;
-        }
-        const termination = await terminateProcessTree(record.pid, {
-          platform: this.#platform(),
-          probe: this.#processProbe,
-          processGroup: this.#platform() !== "win32",
-          confirmTimeoutMs: FORCE_TERMINATE_CONFIRM_MS,
-          logger: this.#logger
-        });
-        if (termination.confirmed) {
-          await registry.remove(record.task_id, { pid: record.pid });
-        }
-        this.#logLegacyProcess("legacy_process_cleaned", record, !termination.confirmed);
-      } catch (error) {
-        this.#logProcessRegistryFailure(record?.task_id ?? null, error);
+        const fallback = this.#processProbe.getStartTime(pid);
+        startedAt = typeof fallback === "string" && Number.isFinite(Date.parse(fallback)) ? fallback : null;
+      } catch {
+        startedAt = null;
       }
+    }
+    return startedAt;
+  }
+
+  async #ensureEntryActiveChild(store, taskId, entry, { allowDropped = false } = {}) {
+    if (!store || !entry) return;
+    if (!allowDropped && entry.dropped) return;
+    if (!entry.childInfo) {
+      const pid = entry.connection?.pid;
+      if (!Number.isInteger(pid) || pid <= 0) return;
+      const startedAt = await this.#captureChildStartTime(pid);
+      if (!allowDropped && entry.dropped) return;
+      if (typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt))) {
+        throw new AcpError(createError(
+          ERROR_CODES.SPAWN_FAILED,
+          "Failed to capture the external agent process start time for crash recovery.",
+          {
+            retryable: false,
+            details: {
+              phase: "spawn",
+              reason: "process_identity_unavailable",
+              profile_id: entry.profileId ?? null
+            }
+          }
+        ));
+      }
+      entry.childInfo = {
+        pid,
+        started_at: startedAt,
+        command: entry.launchCommand ?? entry.profileId ?? "unknown"
+      };
+    }
+    if (!allowDropped && entry.dropped) return;
+    if (entry.activeChildRegistered === true) return;
+    store.registerActiveChild(taskId, entry.childInfo);
+    entry.activeChildRegistered = true;
+  }
+
+  async #clearEntryActiveChild(store, taskId, entry) {
+    if (!entry) return;
+    const wasRegistered = entry.activeChildRegistered === true;
+    entry.activeChildRegistered = false;
+    const pid = entry.childInfo?.pid ?? (Number.isInteger(entry.connection?.pid) ? entry.connection.pid : null);
+    if (!store || !wasRegistered || !Number.isInteger(pid)) return;
+    try {
+      store.clearActiveChild(taskId, { pid });
+    } catch (error) {
+      this.#logActiveChildFailure(taskId, error);
     }
   }
 
-  async #trackProcessRecord(taskId, profileId, connection, entry) {
-    const registry = this.#processRegistry;
-    const pid = connection.pid;
-    if (!registry || !Number.isInteger(pid) || pid <= 0) return;
-    await registry.record({ task_id: taskId, pid, profile_id: profileId });
-    if (entry.dropped || connection.exitInfo || !connection.alive) {
-      await registry.remove(taskId, { pid });
-      return;
-    }
-    const startedAt = await getProcessStartTimeAsync(pid, {
-      platform: this.#platform(),
-      timeoutMs: 1500
-    });
-    if (typeof startedAt === "string") {
-      if (entry.dropped || connection.exitInfo) {
-        await registry.remove(taskId, { pid });
-        return;
-      }
-      await registry.setStartedAt(taskId, pid, startedAt);
-    }
-  }
-
-  #logProcessRegistryFailure(taskId, error) {
+  #logActiveChildFailure(taskId, error) {
     if (typeof this.#logger?.warn !== "function") return;
     const code = isPlainObject(error) && typeof error.code === "string"
       ? error.code
       : (error instanceof Error && typeof error.code === "string" ? error.code : ERROR_CODES.INTERNAL_ERROR);
-    this.#logger.warn("process_registry_failed", {
+    this.#logger.warn("active_child_update_failed", {
       task_id: taskId ?? null,
       error_code: code,
-      count: 1
-    });
-  }
-
-  #logLegacyProcess(event, record, unconfirmed) {
-    const level = event === "legacy_process_cleaned" && !unconfirmed ? "info" : "warn";
-    const logger = this.#logger;
-    if (!logger || typeof logger[level] !== "function") return;
-    logger[level](event, {
-      task_id: record.task_id,
-      profile_id: typeof record.profile_id === "string" ? record.profile_id : null,
       count: 1
     });
   }
@@ -1982,6 +1965,7 @@ export class ConductorRuntime {
         }
       }
       void this.#closeConnectionQuietly(entry.connection);
+      void this.#clearEntryActiveChild(entry.store ?? this.#store, taskId, entry);
       if (typeof entry.exitUnsubscribe === "function") {
         try {
           entry.exitUnsubscribe();
@@ -2076,16 +2060,17 @@ export class ConductorRuntime {
       setupTimeoutMs: setupTimeoutMs,
       dropped: false,
       dropPromise: null,
-      processTrackPromise: null,
-      pendingEventAppends: new Set()
+      pendingEventAppends: new Set(),
+      store,
+      launchCommand: typeof plan?.command === "string" ? plan.command : null,
+      childInfo: null,
+      activeChildRegistered: false,
+      activeChildCaptureMs: 0
     };
     this.#connections.set(taskId, entry);
     entry.exitUnsubscribe = connection.onExit(() => {
       if (this.#connections.get(taskId) === entry) this.#connections.delete(taskId);
-      const exitedPid = connection.pid;
-      if (this.#processRegistry && Number.isInteger(exitedPid)) {
-        void this.#processRegistry.remove(taskId, { pid: exitedPid });
-      }
+      void this.#clearEntryActiveChild(entry.store ?? this.#store, taskId, entry);
       if (entry.permissions) {
         try {
           entry.permissions.dispose();
@@ -2094,9 +2079,13 @@ export class ConductorRuntime {
         }
       }
     });
-    entry.processTrackPromise = this.#trackProcessRecord(taskId, profile.profile_id, connection, entry)
-      .catch((error) => this.#logProcessRegistryFailure(taskId, error));
+    let initializeDeadline = deadline;
     try {
+      const captureStartedAt = Date.now();
+      await this.#ensureEntryActiveChild(store, taskId, entry);
+      entry.activeChildCaptureMs = Math.max(0, Date.now() - captureStartedAt);
+      // Process-identity capture happens before initialize but must not consume the setup budget.
+      initializeDeadline = deadline + entry.activeChildCaptureMs;
       entry.adapter = createProtocolAdapter(ACP_PROTOCOL_VERSION, connection, {
         initializeTimeoutMs: setupTimeoutMs,
         sessionSetupTimeoutMs: setupTimeoutMs,
@@ -2118,7 +2107,7 @@ export class ConductorRuntime {
         },
         onCancelRequest: (params) => permissions.cancelPendingByRequestId(params?.requestId, "cancel_request")
       });
-      await this.#withinDeadline(() => entry.adapter.initialize(), deadline, "initialize", setupTimeoutMs);
+      await this.#withinDeadline(() => entry.adapter.initialize(), initializeDeadline, "initialize", setupTimeoutMs);
     } catch (error) {
       const mapped = this.#mapPreparationError(error, "initialize");
       await this.#dropConnection(taskId, entry);
@@ -2257,7 +2246,7 @@ export class ConductorRuntime {
 
   async #prepareAndDispatch({ store, task, turn, profile, plan, prompt, digest, secrets, action, binding }) {
     const setupTimeoutMs = profile.setup_timeout_ms;
-    const deadline = Date.now() + setupTimeoutMs;
+    let deadline = Date.now() + setupTimeoutMs;
     let entry = null;
     let sessionId = null;
     let phase = "initialize";
@@ -2272,6 +2261,7 @@ export class ConductorRuntime {
         } else {
           phase = "initialize";
           entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline, store, secrets);
+          deadline += entry.activeChildCaptureMs ?? 0;
           phase = "session_resume";
           this.#assertPrepareStillActive(store, task.task_id, turn.turn_id);
           entry.sessionId = sessionId;
@@ -2283,6 +2273,7 @@ export class ConductorRuntime {
       } else {
         phase = "initialize";
         entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline, store, secrets);
+        deadline += entry.activeChildCaptureMs ?? 0;
         phase = "prompt_validate";
         this.#assertPrepareStillActive(store, task.task_id, turn.turn_id);
         validatePromptForCapabilities(prompt, entry.adapter.capabilities?.promptCapabilities);
@@ -2317,7 +2308,8 @@ export class ConductorRuntime {
       const trackedEntry = entry ?? this.#connections.get(task.task_id) ?? null;
       if (trackedEntry) await this.#dropConnection(task.task_id, trackedEntry);
       const snapshot = this.#errorSnapshots.get(error) ?? (trackedEntry ? this.#connectionSnapshot(trackedEntry.connection) : null);
-      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { entry: trackedEntry, snapshot });
+      const preserveActiveChild = store.getTask(task.task_id)?.active_child != null;
+      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { entry: trackedEntry, snapshot, preserveActiveChild });
       const latestTask = store.getTask(task.task_id);
       const latestTurn = store.getTurn(turn.turn_id);
       throw this.#withTurnDetails(structured, {
@@ -2345,6 +2337,7 @@ export class ConductorRuntime {
     if (entry.permissions) entry.permissions.beginTurn(sessionId);
     try {
       this.#assertAcceptingWork();
+      await this.#ensureEntryActiveChild(store, task.task_id, entry);
       const currentTask = store.getTask(task.task_id);
       const currentTurn = store.getTurn(turn.turn_id);
       if (!currentTask || currentTask.status !== "starting" || !currentTurn || currentTurn.phase !== "prepared") {
@@ -2368,7 +2361,7 @@ export class ConductorRuntime {
     } catch (error) {
       const structured = error instanceof AcpError ? error : toAcpError(error);
       const snapshot = this.#connectionSnapshot(entry.connection);
-      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { entry, snapshot });
+      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { entry, snapshot, preserveActiveChild: true });
       await this.#dropConnection(task.task_id, entry);
       const latestTask = store.getTask(task.task_id);
       const latestTurn = store.getTurn(turn.turn_id);
@@ -2514,7 +2507,8 @@ export class ConductorRuntime {
           to: "failed",
           patch: { error: errorObject, prompt_delivered: false },
           entry,
-          snapshot
+          snapshot,
+          preserveActiveChild: entry !== null
         });
       } catch (error) {
         this.#logFinalizeFailure(taskId, turnId, error);
@@ -2528,7 +2522,7 @@ export class ConductorRuntime {
     return this.#finalizeDispatchDeadline({ store, taskId, turnId, structured, entry, snapshot });
   }
 
-  async #failPreparedTurn(store, taskId, turnId, structured, { entry = null, snapshot = null } = {}) {
+  async #failPreparedTurn(store, taskId, turnId, structured, { entry = null, snapshot = null, preserveActiveChild = false } = {}) {
     try {
       await this.#transitionToTerminal({
         store,
@@ -2537,7 +2531,8 @@ export class ConductorRuntime {
         to: "failed",
         patch: { error: errorObjectForStore(structured), prompt_delivered: false },
         entry,
-        snapshot
+        snapshot,
+        preserveActiveChild
       });
       return true;
     } catch (error) {
@@ -2600,7 +2595,8 @@ export class ConductorRuntime {
             to: "failed",
             patch: { error, prompt_delivered: true, reason: "turn_running" },
             entry,
-            snapshot
+            snapshot,
+            preserveActiveChild: entry !== null
           });
           await this.#dropConnection(taskId, entry);
         } catch (error) {
@@ -2640,7 +2636,8 @@ export class ConductorRuntime {
                 reason: typeof details.phase === "string" ? details.phase : "turn_running"
               },
               entry,
-              snapshot
+              snapshot,
+              preserveActiveChild: entry !== null
             });
           } else {
             await this.#transitionToTerminal({
@@ -2654,7 +2651,8 @@ export class ConductorRuntime {
                 reason: "prompt_response_unknown"
               },
               entry,
-              snapshot
+              snapshot,
+              preserveActiveChild: entry !== null
             });
           }
           if (!confirmedCancel) await this.#dropConnection(taskId, entry);
@@ -2794,24 +2792,25 @@ export class ConductorRuntime {
         this.#logFinalizeFailure(taskId, entry.activeTurnId ?? null, error);
       }
       await this.#closeConnectionQuietly(entry.connection);
+      const store = entry.store ?? this.#store;
       const pid = entry.connection?.pid;
-      if (this.#processRegistry && Number.isInteger(pid)) {
-        let aliveNow = false;
-        if (termination && termination.confirmed === false) {
-          try {
-            aliveNow = this.#processProbe.isAlive(pid) === true;
-          } catch {
-            aliveNow = false;
-          }
+      let aliveNow = false;
+      if ((termination === null || termination.confirmed === false) && Number.isInteger(pid) && pid > 0) {
+        try {
+          aliveNow = this.#processProbe.isAlive(pid) === true;
+        } catch {
+          aliveNow = false;
         }
-        const keepRecord = options.preserveProcessRecord !== false && aliveNow;
-        if (!keepRecord) {
-          try {
-            await this.#processRegistry.remove(taskId, { pid });
-          } catch (error) {
-            this.#logProcessRegistryFailure(taskId, error);
-          }
+      }
+      const keepRecord = options.preserveProcessRecord !== false && aliveNow;
+      if (keepRecord) {
+        try {
+          await this.#ensureEntryActiveChild(store, taskId, entry, { allowDropped: true });
+        } catch (error) {
+          this.#logActiveChildFailure(taskId, error);
         }
+      } else {
+        await this.#clearEntryActiveChild(store, taskId, entry);
       }
       return termination;
     })();

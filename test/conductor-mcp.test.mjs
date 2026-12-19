@@ -101,22 +101,48 @@ function startServer({ dataDir, onStderr = null }) {
   return { child, send, waitForId, stop, getStderr: () => stderr };
 }
 
-function readStateTask(dataDir, taskId) {
+function readTaskDocument(dataDir, taskId) {
   try {
-    const state = JSON.parse(fs.readFileSync(path.join(dataDir, "store", "state.json"), "utf8"));
-    return state.tasks?.[taskId] ?? null;
+    return JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", `${taskId}.json`), "utf8"));
   } catch {
     return null;
   }
 }
 
+function deriveTurnPromptDelivered(turn) {
+  const diagnostics = turn.diagnostics;
+  if (diagnostics && [false, true, "unknown"].includes(diagnostics.prompt_delivered)) {
+    return diagnostics.prompt_delivered;
+  }
+  if (turn.state === "completed") return true;
+  if (turn.state === "cancelled") return turn.forced_cancel === true ? "unknown" : true;
+  if (turn.state === "failed") return true;
+  if (turn.state === "unknown" || turn.state === "interrupted") return "unknown";
+  return false;
+}
+
+function readStateTask(dataDir, taskId) {
+  const document = readTaskDocument(dataDir, taskId);
+  if (!document) return null;
+  return { ...document, status: document.lifecycle_state };
+}
+
 function readStateTurn(dataDir, turnId) {
+  let names = [];
   try {
-    const state = JSON.parse(fs.readFileSync(path.join(dataDir, "store", "state.json"), "utf8"));
-    return state.turns?.[turnId] ?? null;
+    names = fs.readdirSync(path.join(dataDir, "tasks")).filter((name) => name.endsWith(".json"));
   } catch {
     return null;
   }
+  for (const name of names) {
+    const document = readTaskDocument(dataDir, name.slice(0, -".json".length));
+    if (!document) continue;
+    const turn = document.turns?.find((entry) => entry.turn_id === turnId);
+    if (turn) {
+      return { ...turn, phase: turn.state, prompt_delivered: deriveTurnPromptDelivered(turn) };
+    }
+  }
+  return null;
 }
 
 test("stdio MCP server exposes acp_create_task and acp_follow_up through the conductor runtime", async (t) => {
@@ -342,9 +368,10 @@ test("stdio MCP server exposes acp_create_task and acp_follow_up through the con
   assert.equal(messages.filter((message) => message.method === "session/new").length, 1);
   assert.equal(messages.filter((message) => message.method === "session/prompt").length, 2);
 
-  const state = JSON.parse(fs.readFileSync(path.join(dataDir, "store", "state.json"), "utf8"));
-  assert.equal(Object.keys(state.tasks).length, 1);
-  assert.equal(Object.keys(state.turns).length, 2);
+  const taskFiles = fs.readdirSync(path.join(dataDir, "tasks")).filter((name) => name.endsWith(".json"));
+  assert.equal(taskFiles.length, 1);
+  const taskDocument = readTaskDocument(dataDir, created.task_id);
+  assert.equal(taskDocument.turns.length, 2);
 });
 
 test("stdio close during an in-flight follow-up restore waits for the handler, reaps the child and exits promptly", async (t) => {
@@ -432,14 +459,12 @@ test("stdio close during an in-flight follow-up restore waits for the handler, r
   assert.equal(exitCode, 0, server.getStderr());
   assert.ok(elapsed < 2500, "server took " + elapsed + " ms to exit");
 
-  const state = JSON.parse(fs.readFileSync(path.join(dataDir, "store", "state.json"), "utf8"));
-  assert.equal(state.tasks[created.task_id].status, "failed");
-  const turns = Object.values(state.turns)
-    .filter((turn) => turn.task_id === created.task_id)
-    .sort((a, b) => a.seq - b.seq);
+  const taskDocument = readTaskDocument(dataDir, created.task_id);
+  assert.equal(taskDocument.lifecycle_state, "failed");
+  const turns = taskDocument.turns.slice().sort((a, b) => a.turn_index - b.turn_index);
   assert.equal(turns.length, 2);
-  assert.equal(turns[1].phase, "failed");
-  assert.equal(turns[1].prompt_delivered, false);
+  assert.equal(turns[1].state, "failed");
+  assert.equal(turns[1].diagnostics.prompt_delivered, false);
   assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 1);
 });
 

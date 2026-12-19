@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+// Node's test runner discovers every .mjs file under test/ on newer releases.
+if (process.argv.length <= 2) process.exit(0);
 const [repoRoot, cwd, pidFile] = process.argv.slice(2);
 const indexUrl = pathToFileURL(path.join(repoRoot, "src", "acp", "index.mjs")).href;
 const { connectAcpAgent } = await import(indexUrl);

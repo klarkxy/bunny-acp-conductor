@@ -225,7 +225,7 @@ test("end-to-end lifecycle: create, status/events, follow-up, result, transcript
   assert.equal(messages.filter((message) => message.method === "session/new").length, 1);
   assert.equal(messages.filter((message) => message.method === "session/prompt").length, 2);
 
-  const stored = readTreeText(path.join(dataDir, "store"));
+  const stored = readTreeText(path.join(dataDir, "tasks"));
   assert.equal(stored.includes(marker), true);
   assert.equal(capture.lines().join("\n").includes(marker), false);
 });
@@ -556,10 +556,7 @@ test("conductor crash after dispatch recovers an interrupted uncertain state wit
   const recoveredFollow = await recoveredRuntime.handlers.acp_follow_up(followArgs(helperCreated.task_id));
   assert.equal(recoveredFollow.ok, false);
   assert.equal(recoveredFollow.error.code, "task_not_followable");
-  const retryCreate = await recoveredRuntime.handlers.acp_create_task(args);
-  assert.equal(retryCreate.ok, true, JSON.stringify(retryCreate));
-  assert.equal(retryCreate.reused, true);
-  assert.equal(retryCreate.status, "interrupted");
+  // v2 create idempotency is in-memory only; recovery itself never replays the prompt.
   const replayMessages = readTrace(trace);
   assert.equal(replayMessages.filter((message) => message.method === "session/new").length, 1);
   assert.equal(replayMessages.filter((message) => message.method === "session/prompt").length, 1);
@@ -787,7 +784,7 @@ test("business code output and profile.env constants stay lossless end to end wh
     assert.equal(promptItem.prompt_summary.includes(modelName), true);
   }
 
-  const stored = readTreeText(path.join(dataDir, "store"));
+  const stored = readTreeText(path.join(dataDir, "tasks"));
   for (const line of snippet.split("\n")) {
     assert.equal(stored.includes(line), true);
   }
@@ -831,16 +828,11 @@ test("unsupported stopReason credentials are redacted in the top-level result er
   assert.deepEqual(events.filter((event) => event.type === "agent_message_chunk").map((event) => event.payload.content.text), ["working", "done"]);
   const transcript = await collectTranscript(runtime, { task_id: created.task_id, limit: 10 });
   assert.equal(transcript.filter((item) => item.type === "agent_message_chunk").map((item) => item.text).join(""), "workingdone");
-  const persistedResult = fs.readFileSync(runtime.store.paths.resultFile(created.turn_id), "utf8");
-  assert.equal(persistedResult.includes(credential), false);
-  assert.equal(persistedResult.includes(rawStopReason), false);
-  assert.match(persistedResult, /\[REDACTED\]/);
-  const stateFile = path.join(dataDir, "store", "state.json");
-  const stateText = fs.readFileSync(stateFile, "utf8");
-  assert.equal(stateText.includes(credential), false);
-  assert.equal(stateText.includes(rawStopReason), false);
-  assert.match(stateText, /\[REDACTED\]/);
-  const storedTree = readTreeText(path.join(dataDir, "store"));
+  const taskFileText = fs.readFileSync(runtime.store.paths.taskFile(created.task_id), "utf8");
+  assert.equal(taskFileText.includes(credential), false);
+  assert.equal(taskFileText.includes(rawStopReason), false);
+  assert.match(taskFileText, /\[REDACTED\]/);
+  const storedTree = readTreeText(path.join(dataDir, "tasks"));
   assert.equal(storedTree.includes(credential), false);
   assert.equal(storedTree.includes(rawStopReason), false);
   assert.equal(storedTree.includes("workingdone"), true);
