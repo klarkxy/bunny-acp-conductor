@@ -73,7 +73,43 @@ if (stderrBytes > 0) {
 }
 
 let sessionCounter = 0;
+let sessionCwd = "";
 const knownSessions = new Set();
+const pendingClientRequests = new Map();
+
+function requestClient(method, params, id) {
+  return new Promise((resolve) => {
+    pendingClientRequests.set(id, resolve);
+    send({ jsonrpc: "2.0", id, method, params });
+  });
+}
+
+function registerClientRequest(id) {
+  return new Promise((resolve) => {
+    pendingClientRequests.set(id, resolve);
+  });
+}
+
+function requestMessage(method, params, id) {
+  return { jsonrpc: "2.0", id, method, params };
+}
+
+function settleClientRequest(message) {
+  if (!Object.prototype.hasOwnProperty.call(message, "id")) return false;
+  const pending = pendingClientRequests.get(message.id);
+  if (!pending) return false;
+  pendingClientRequests.delete(message.id);
+  if (message.error) pending({ error: message.error });
+  else pending({ result: message.result });
+  return true;
+}
+
+async function awaitClientResponse(promise, timeoutMs = 5000) {
+  return Promise.race([
+    promise,
+    delay(timeoutMs).then(() => ({ timeout: true }))
+  ]);
+}
 
 function initializeResponse() {
   if (scenario === "v2") {
@@ -186,6 +222,7 @@ async function handleMessage(message) {
       sendError(id, -32000, "Authentication required");
       return;
     }
+    sessionCwd = typeof params?.cwd === "string" ? params.cwd : "";
     sessionCounter += 1;
     const sessionId = uniqueSessions ? `fake-session-${process.pid}-${sessionCounter}` : `fake-session-${sessionCounter}`;
     knownSessions.add(sessionId);
@@ -205,6 +242,14 @@ async function handleMessage(message) {
           options: [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }]
         }
       });
+    }
+    if (scenario === "unsupported-client-requests") {
+      send({ jsonrpc: "2.0", id: 901, method: "fs/read_text_file", params: { sessionId, path: sessionCwd + "/a.txt" } });
+      send({ jsonrpc: "2.0", id: 902, method: "fs/write_text_file", params: { sessionId, path: sessionCwd + "/b.txt", content: "x" } });
+      send({ jsonrpc: "2.0", id: 903, method: "terminal/create", params: { sessionId, command: "echo hi" } });
+      send({ jsonrpc: "2.0", id: 904, method: "elicitation/create", params: { sessionId, message: "confirm" } });
+      send({ jsonrpc: "2.0", id: 905, method: "vendor/unknown_method", params: { sessionId } });
+      send({ jsonrpc: "2.0", id: 906, method: "fs/read_text_file", params: { sessionId, path: sessionCwd + "/c.txt" } });
     }
     return;
   }
@@ -281,6 +326,252 @@ async function handleMessage(message) {
       sendResult(id, { stopReason });
       return;
     }
+    const promptSessionId = params?.sessionId;
+    if (scenario === "permission-prompt") {
+      const insidePath = sessionCwd + "/notes.txt";
+      const buildPath = sessionCwd + "/build";
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call-1",
+          kind: "read",
+          title: "Read notes.txt",
+          locations: [{ path: insidePath }]
+        }
+      });
+      const first = await awaitClientResponse(requestClient("session/request_permission", {
+        sessionId: promptSessionId,
+        toolCall: { toolCallId: "call-1", kind: "read", title: "Read notes.txt", locations: [{ path: insidePath }] },
+        options: [
+          { optionId: "allow-always-1", name: "Always allow", kind: "allow_always" },
+          { optionId: "allow-once-1", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject-once-1", name: "Reject once", kind: "reject_once" }
+        ]
+      }, 801));
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call-2",
+          kind: "execute",
+          title: "Run build token=supersecret123",
+          locations: [{ path: buildPath }]
+        }
+      });
+      const second = await awaitClientResponse(requestClient("session/request_permission", {
+        sessionId: promptSessionId,
+        toolCall: { toolCallId: "call-2", kind: "execute", title: "Run build token=supersecret123", locations: [{ path: buildPath }] },
+        options: [
+          { optionId: "allow-always-2", name: "Always allow", kind: "allow_always" }
+        ]
+      }, 802));
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "permissions handled " + JSON.stringify([first, second]) }
+        }
+      });
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
+    if (scenario === "permission-default-deny") {
+      const insidePath = sessionCwd + "/notes.txt";
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call-deny-1",
+          kind: "read",
+          title: "Read notes.txt",
+          locations: [{ path: insidePath }]
+        }
+      });
+      const first = await awaitClientResponse(requestClient("session/request_permission", {
+        sessionId: promptSessionId,
+        toolCall: { toolCallId: "call-deny-1", kind: "read", locations: [{ path: insidePath }] },
+        options: [
+          { optionId: "allow-always-d1", name: "Always allow", kind: "allow_always" },
+          { optionId: "reject-once-d1", name: "Reject once", kind: "reject_once" },
+          { optionId: "reject-always-d1", name: "Reject always", kind: "reject_always" }
+        ]
+      }, 811));
+      const second = await awaitClientResponse(requestClient("session/request_permission", {
+        sessionId: promptSessionId,
+        toolCall: { toolCallId: "ghost-call", kind: "read", locations: [{ path: insidePath }] },
+        options: [
+          { optionId: "reject-always-d2", name: "Reject always", kind: "reject_always" }
+        ]
+      }, 812));
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "default deny handled " + JSON.stringify([first, second]) }
+        }
+      });
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
+    if (scenario === "permission-cancel-pending") {
+      const insidePath = sessionCwd + "/notes.txt";
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call-cancel-1",
+          kind: "read",
+          title: "Read notes.txt",
+          locations: [{ path: insidePath }]
+        }
+      });
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call-cancel-2",
+          kind: "read",
+          title: "Read notes.txt",
+          locations: [{ path: insidePath }]
+        }
+      });
+      const cancelledPromise = registerClientRequest(821);
+      const allowedPromise = registerClientRequest(822);
+      const batch = [
+        requestMessage("session/request_permission", {
+          sessionId: promptSessionId,
+          toolCall: { toolCallId: "call-cancel-1", kind: "read", locations: [{ path: insidePath }] },
+          options: [{ optionId: "allow-once-c1", name: "Allow once", kind: "allow_once" }]
+        }, 821),
+        { jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 821 } },
+        requestMessage("session/request_permission", {
+          sessionId: promptSessionId,
+          toolCall: { toolCallId: "call-cancel-2", kind: "read", locations: [{ path: insidePath }] },
+          options: [{ optionId: "allow-once-c2", name: "Allow once", kind: "allow_once" }]
+        }, 822),
+        { jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 999 } }
+      ];
+      process.stdout.write(batch.map((message) => JSON.stringify(message)).join("\n") + "\n");
+      const first = await awaitClientResponse(cancelledPromise, 3000);
+      const second = await awaitClientResponse(allowedPromise, 3000);
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "cancel handled " + JSON.stringify([first, second]) }
+        }
+      });
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
+    if (scenario === "permission-secret-fields") {
+      const insidePath = sessionCwd + "/notes.txt";
+      const secretRequestId = "req-token=promptTokenValue123 exact-secret-value-" + "q".repeat(160);
+      const secretOptionId = "token=promptTokenValue123 exact-secret-value-" + "z".repeat(160);
+      const secretMethod = "fs/read_text_file?token=promptTokenValue123 exact-secret-value-" + "m".repeat(160);
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call-secret",
+          kind: "read",
+          title: "Read token=promptTokenValue123 exact-secret-value",
+          locations: [{ path: insidePath }]
+        }
+      });
+      send({ jsonrpc: "2.0", id: 841, method: secretMethod, params: { sessionId: promptSessionId } });
+      const responsePromise = registerClientRequest(secretRequestId);
+      process.stdout.write(JSON.stringify(requestMessage("session/request_permission", {
+        sessionId: promptSessionId,
+        toolCall: {
+          toolCallId: "call-secret",
+          kind: "read",
+          title: "Read token=promptTokenValue123 exact-secret-value",
+          locations: [{ path: insidePath }]
+        },
+        options: [{ optionId: secretOptionId, name: "Allow once", kind: "allow_once" }]
+      }, secretRequestId)) + "\n");
+      const response = await awaitClientResponse(responsePromise, 3000);
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "secret fields handled " + JSON.stringify(response) }
+        }
+      });
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
+    if (scenario === "permission-unknown-session") {
+      const insidePath = sessionCwd + "/notes.txt";
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call-u",
+          kind: "read",
+          title: "Read notes.txt",
+          locations: [{ path: insidePath }]
+        }
+      });
+      const unknownResponse = await awaitClientResponse(requestClient("session/request_permission", {
+        sessionId: "ghost-" + promptSessionId,
+        toolCall: { toolCallId: "call-u", kind: "read", locations: [{ path: insidePath }] },
+        options: [{ optionId: "allow-once-u", name: "Allow once", kind: "allow_once" }]
+      }, 851), 3000);
+      const knownResponse = await awaitClientResponse(requestClient("session/request_permission", {
+        sessionId: promptSessionId,
+        toolCall: { toolCallId: "call-u", kind: "read", locations: [{ path: insidePath }] },
+        options: [{ optionId: "allow-once-u2", name: "Allow once", kind: "allow_once" }]
+      }, 852), 3000);
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "unknown session handled " + JSON.stringify([unknownResponse, knownResponse]) }
+        }
+      });
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
+    if (scenario === "permission-then-exit") {
+      const insidePath = sessionCwd + "/notes.txt";
+      const updateLine = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: promptSessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-exit",
+            kind: "read",
+            title: "Read notes.txt",
+            locations: [{ path: insidePath }]
+          }
+        }
+      }) + "\n";
+      const permissionLine = JSON.stringify(requestMessage("session/request_permission", {
+        sessionId: promptSessionId,
+        toolCall: { toolCallId: "call-exit", kind: "read", locations: [{ path: insidePath }] },
+        options: [{ optionId: "allow-once-exit", name: "Allow once", kind: "allow_once" }]
+      }, 861)) + "\n";
+      fs.writeSync(1, updateLine + permissionLine);
+      process.kill(process.pid, "SIGKILL");
+      return;
+    }
+    if (scenario === "unsupported-requests-each-prompt") {
+      send({ jsonrpc: "2.0", id: 941, method: "fs/read_text_file", params: { sessionId: promptSessionId, path: sessionCwd + "/a.txt" } });
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "unsupported request sent" }
+        }
+      });
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
     const sessionId = params?.sessionId;
     notify("session/update", {
       sessionId,
@@ -316,6 +607,10 @@ rl.on("line", (line) => {
   try {
     message = JSON.parse(line);
   } catch {
+    return;
+  }
+  if (message && typeof message === "object" && typeof message.method !== "string" && settleClientRequest(message)) {
+    trace({ direction: "received", message });
     return;
   }
   chain = chain.then(() => handleMessage(message)).catch(() => {});

@@ -211,6 +211,13 @@ function validatePermission(raw, fieldPath, errors) {
   return { default: "deny", allow: normalizedAllow };
 }
 
+export function validatePermissionPolicy(raw, fieldPath = "$.permission") {
+  const errors = [];
+  const value = validatePermission(raw, fieldPath, errors);
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value };
+}
+
 function validateProfile(raw, fieldPath, errors, seenIds) {
   const before = errors.length;
   if (!isPlainObject(raw)) {
@@ -354,6 +361,14 @@ function validateSettings(raw, errors) {
     const value = raw[key];
     if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
       errors.push({ path: `$.settings.${key}`, message: "must be a positive integer" });
+      continue;
+    }
+    if (key === "max_event_bytes" && value > 16 * 1024 * 1024) {
+      errors.push({ path: "$.settings.max_event_bytes", message: "must be between 1 and 16777216" });
+      continue;
+    }
+    if (key === "max_events_per_task" && value > 1000000) {
+      errors.push({ path: "$.settings.max_events_per_task", message: "must be between 1 and 1000000" });
       continue;
     }
     if (key === "result_page_max_chars" && value > 60000) {

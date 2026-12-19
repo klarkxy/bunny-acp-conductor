@@ -5,6 +5,7 @@ import { StoreError } from "../store/errors.mjs";
 import { VALID_STOP_REASONS, computeRequestFingerprint } from "../store/domain.mjs";
 import { formatConfigErrors, loadConfigFile, prepareLaunchPlan, validateConfig } from "../profiles.mjs";
 import { validateToolInput } from "../tools.mjs";
+import { PermissionController } from "../permissions.mjs";
 import {
   ACP_PROTOCOL_VERSION,
   AcpConnection,
@@ -126,7 +127,11 @@ export class ConductorRuntime {
 
   async open() {
     this.#assertAcceptingWork();
-    return this.#ensureStore();
+    const store = await this.#ensureStore();
+    this.#assertAcceptingWork();
+    const config = this.#loadConfig(store);
+    await this.#applyConfigSettings(store, config);
+    return store;
   }
 
   #runtimeClosingError() {
@@ -252,6 +257,32 @@ export class ConductorRuntime {
     return loaded.config;
   }
 
+  async #applyConfigSettings(store, config) {
+    const desired = {
+      max_event_bytes: config.settings.max_event_bytes,
+      max_events_per_task: config.settings.max_events_per_task
+    };
+    const current = store.getRetentionPolicy();
+    if (current.max_event_bytes === desired.max_event_bytes && current.max_events_per_task === desired.max_events_per_task) {
+      return;
+    }
+    try {
+      await store.setRetentionPolicy(desired);
+    } catch (error) {
+      throw new AcpError(createError(
+        ERROR_CODES.INVALID_PARAMS,
+        "Agent profile configuration settings are invalid for the store.",
+        {
+          retryable: false,
+          details: {
+            reason: "config_invalid",
+            errors: [{ path: "$.settings", message: error instanceof Error ? error.message : "settings rejected by store" }]
+          }
+        }
+      ));
+    }
+  }
+
   #findProfile(config, profileId) {
     const profile = config.profiles.find((entry) => entry.profile_id === profileId) ?? null;
     if (!profile) {
@@ -280,6 +311,7 @@ export class ConductorRuntime {
     const store = await this.#ensureStore();
     this.#assertAcceptingWork();
     const config = this.#loadConfig(store);
+    await this.#applyConfigSettings(store, config);
     const profile = this.#findProfile(config, args.agent_profile_id);
     const plan = this.#prepareProfileLaunch(profile, args.cwd);
     const secrets = collectProfileSecrets(profile, this.#env(), this.#platform());
@@ -375,6 +407,7 @@ export class ConductorRuntime {
       ));
     }
     const config = this.#loadConfig(store);
+    await this.#applyConfigSettings(store, config);
     const profile = this.#findProfile(config, taskSnapshot.agent_profile_id);
     const secrets = collectProfileSecrets(profile, this.#env(), this.#platform());
     const digest = computePromptDigest(prompt);
@@ -450,6 +483,13 @@ export class ConductorRuntime {
     if (!entry) return null;
     if (!entry.connection.alive || !entry.adapter || !entry.adapter.getSession(sessionId)) {
       this.#connections.delete(taskId);
+      if (entry.permissions) {
+        try {
+          entry.permissions.dispose();
+        } catch {
+          // Permission cleanup is best effort when the connection is already dead.
+        }
+      }
       void this.#closeConnectionQuietly(entry.connection);
       if (typeof entry.exitUnsubscribe === "function") {
         try {
@@ -463,9 +503,54 @@ export class ConductorRuntime {
     return entry;
   }
 
-  async #launchEntry(taskId, profile, plan, setupTimeoutMs, deadline) {
+  async #launchEntry(taskId, profile, plan, setupTimeoutMs, deadline, store, secrets) {
     this.#assertAcceptingWork();
-    let connection;
+    let connection = null;
+    let entry = null;
+    let permissions;
+    try {
+      permissions = new PermissionController({
+        profile,
+        taskId,
+        platform: this.#platform(),
+        secrets,
+        now: () => this.#nowIso(),
+        logger: this.#logger,
+        isKnownSession: (sessionId) => {
+          try {
+            return Boolean(entry && entry.adapter && entry.adapter.getSession(sessionId));
+          } catch {
+            return false;
+          }
+        },
+        hasRecordedUnsupported: (method) => store.taskHasEvent({
+          task_id: taskId,
+          type: "unsupported_client_request",
+          predicate: (payload) => isPlainObject(payload) && payload.method === method
+        }),
+        isConnectionAlive: () => Boolean(connection && connection.alive && connection.processAlive),
+        resolveTurnId: () => {
+          try {
+            return store.getTask(taskId)?.current_turn_id ?? null;
+          } catch {
+            return null;
+          }
+        },
+        auditSink: async (record) => {
+          await store.appendEvent({
+            task_id: record.task_id ?? taskId,
+            turn_id: record.turn_id ?? null,
+            type: record.type,
+            payload: record.payload ?? {}
+          });
+        },
+        reportIssue: (type, detail, options) => {
+          if (connection) connection.reportProtocolIssue(type, detail, options);
+        }
+      });
+    } catch (error) {
+      throw toAcpError(error);
+    }
     try {
       connection = new AcpConnection({
         profile,
@@ -480,22 +565,36 @@ export class ConductorRuntime {
     } catch (error) {
       throw toAcpError(error);
     }
-    const entry = {
+    entry = {
       taskId,
       profileId: profile.profile_id,
       connection,
       adapter: null,
+      permissions,
       sessionId: null,
       exitUnsubscribe: null
     };
     this.#connections.set(taskId, entry);
     entry.exitUnsubscribe = connection.onExit(() => {
       if (this.#connections.get(taskId) === entry) this.#connections.delete(taskId);
+      if (entry.permissions) {
+        try {
+          entry.permissions.dispose();
+        } catch {
+          // Permission cleanup must not throw from an exit listener.
+        }
+      }
     });
     try {
       entry.adapter = createProtocolAdapter(ACP_PROTOCOL_VERSION, connection, {
         initializeTimeoutMs: setupTimeoutMs,
-        sessionSetupTimeoutMs: setupTimeoutMs
+        sessionSetupTimeoutMs: setupTimeoutMs,
+        onAgentRequest: (method, params, context) => permissions.handleAgentRequest(method, params, context),
+        onSessionUpdate: (sessionId, update, meta) => permissions.observeSessionUpdate(sessionId, update, meta),
+        onSessionCancel: (sessionId) => {
+          permissions.cancelSessionPermissions(sessionId, "session_cancel");
+        },
+        onCancelRequest: (params) => permissions.cancelPendingByRequestId(params?.requestId, "cancel_request")
       });
       await this.#withinDeadline(() => entry.adapter.initialize(), deadline, "initialize", setupTimeoutMs);
     } catch (error) {
@@ -616,7 +715,7 @@ export class ConductorRuntime {
         entry = this.#liveEntry(task.task_id, sessionId);
         if (!entry) {
           phase = "initialize";
-          entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline);
+          entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline, store, secrets);
           phase = "session_resume";
           await this.#restoreSession(entry, sessionId, plan.cwd, deadline, setupTimeoutMs);
         }
@@ -624,7 +723,7 @@ export class ConductorRuntime {
         validatePromptForCapabilities(prompt, entry.adapter.capabilities?.promptCapabilities);
       } else {
         phase = "initialize";
-        entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline);
+        entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline, store, secrets);
         phase = "prompt_validate";
         validatePromptForCapabilities(prompt, entry.adapter.capabilities?.promptCapabilities);
         phase = "session_new";
@@ -678,6 +777,7 @@ export class ConductorRuntime {
   }
 
   async #dispatchPrepared({ store, task, turn, prompt, digest, secrets, entry, sessionId, deadline, setupTimeoutMs }) {
+    if (entry.permissions) entry.permissions.beginTurn(sessionId);
     try {
       this.#assertAcceptingWork();
       if (Date.now() >= deadline) throw this.#timeoutError("prompt_dispatch", setupTimeoutMs);
@@ -984,6 +1084,13 @@ export class ConductorRuntime {
 
   async #dropConnection(taskId, entry) {
     if (this.#connections.get(taskId) === entry) this.#connections.delete(taskId);
+    if (entry.permissions) {
+      try {
+        entry.permissions.dispose();
+      } catch {
+        // Permission cleanup is best effort during connection teardown.
+      }
+    }
     if (typeof entry.exitUnsubscribe === "function") {
       try {
         entry.exitUnsubscribe();

@@ -43,7 +43,10 @@ export class AcpV1Adapter {
     clientCapabilities = CLIENT_CAPABILITIES,
     initializeTimeoutMs,
     sessionSetupTimeoutMs,
-    onAgentRequest = null
+    onAgentRequest = null,
+    onSessionUpdate = null,
+    onSessionCancel = null,
+    onCancelRequest = null
   } = {}) {
     if (!(connection instanceof AcpConnection)) {
       throw new TypeError("AcpV1Adapter requires an AcpConnection instance");
@@ -54,6 +57,9 @@ export class AcpV1Adapter {
     this._initializeTimeoutMs = initializeTimeoutMs;
     this._sessionSetupTimeoutMs = sessionSetupTimeoutMs;
     this._onAgentRequest = typeof onAgentRequest === "function" ? onAgentRequest : null;
+    this._onSessionUpdate = typeof onSessionUpdate === "function" ? onSessionUpdate : null;
+    this._onSessionCancel = typeof onSessionCancel === "function" ? onSessionCancel : null;
+    this._onCancelRequest = typeof onCancelRequest === "function" ? onCancelRequest : null;
     this._negotiated = null;
     this._sessions = new Map();
 
@@ -413,6 +419,17 @@ export class AcpV1Adapter {
   cancel(sessionId) {
     this._requireInitialized();
     this._requireSession(sessionId);
+    if (this._onSessionCancel) {
+      try {
+        this._onSessionCancel(sessionId);
+      } catch (error) {
+        this._connection.reportProtocolIssue(
+          "session_cancel_hook_error",
+          error instanceof Error ? error.message : String(error),
+          { onceKey: "session_cancel_hook_error" }
+        );
+      }
+    }
     this._connection.notify("session/cancel", { sessionId });
   }
 
@@ -470,7 +487,39 @@ export class AcpV1Adapter {
         );
         return;
       }
+      if (this._onSessionUpdate) {
+        try {
+          this._onSessionUpdate(params.sessionId, params.update, { replay: session.replaying });
+        } catch (error) {
+          this._connection.reportProtocolIssue(
+            "session_update_hook_error",
+            error instanceof Error ? error.message : String(error),
+            { onceKey: "session_update_hook_error" }
+          );
+        }
+      }
       session._deliver(params.update);
+      return;
+    }
+    if (method === "$/cancel_request") {
+      let handled = false;
+      if (isPlainObject(params) && this._onCancelRequest) {
+        try {
+          handled = this._onCancelRequest(params) === true;
+        } catch (error) {
+          this._connection.reportProtocolIssue(
+            "cancel_request_hook_error",
+            error instanceof Error ? error.message : String(error),
+            { onceKey: "cancel_request_hook_error" }
+          );
+        }
+      }
+      if (!handled) {
+        const detail = isPlainObject(params) && (typeof params.requestId === "string" || typeof params.requestId === "number")
+          ? `requestId=${String(params.requestId).slice(0, 128)}`
+          : "invalid_params";
+        this._connection.reportProtocolIssue("cancel_request_ignored", detail, { onceKey: "cancel_request_ignored" });
+      }
       return;
     }
     this._connection.reportProtocolIssue(

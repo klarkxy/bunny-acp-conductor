@@ -49,7 +49,7 @@
 - `env_passthrough`：从进程环境按名复制的变量名数组；值只在内存中使用。
 - `env`：可选的非敏感常量对象；拒绝凭据风格的键名与值。
 - `allowed_cwd_roots`：非空绝对路径数组；会话 `cwd` 解析真实路径后必须位于其中任一目录内。
-- `permission`：`{ "default": "deny", "allow": [rule...] }`；每条 rule 至少包含 `tool_kinds` 或 `path_prefixes` 之一，可带唯一 `id`。
+- `permission`：`{ "default": "deny", "allow": [rule...] }`；每条 rule 至少包含 `tool_kinds` 或 `path_prefixes` 之一，可带唯一 `id`。匹配语义、outcome 选择、审计与启动前校验示例见 [permissions.md](./permissions.md)。
 - `cancel_grace_ms`：1000–300000，默认 10000。
 - `setup_timeout_ms`：1000–90000，默认 30000。
 - `max_concurrent_turns`：1–64，默认 4。
