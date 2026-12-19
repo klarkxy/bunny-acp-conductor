@@ -854,6 +854,52 @@ export class ConductorStore {
     });
   }
 
+  async taskHasEvent({ task_id, type, predicate = null } = {}) {
+    this.#assertOpen();
+    const errors = [];
+    if (typeof task_id !== "string" || task_id === "") {
+      errors.push({ path: "$.task_id", message: "must be a non-empty string" });
+    }
+    if (typeof type !== "string" || type.length === 0 || type.length > 128 || CONTROL_CHARS.test(type)) {
+      errors.push({ path: "$.type", message: "must be a non-empty string of at most 128 characters without control characters" });
+    }
+    if (predicate !== null && typeof predicate !== "function") {
+      errors.push({ path: "$.predicate", message: "must be a function or null" });
+    }
+    if (errors.length > 0) throw validationError(errors, "Event query input is invalid.");
+    let eventFile;
+    try {
+      eventFile = this.#paths.eventsFile(task_id);
+    } catch (error) {
+      throw validationError([{ path: "$.task_id", message: error.message }], "Task id is invalid.");
+    }
+    return this.#enqueue(async () => {
+      let raw;
+      try {
+        raw = await fsp.readFile(eventFile, "utf8");
+      } catch (error) {
+        if (error && error.code === "ENOENT") return false;
+        throw new StoreError(STORE_ERROR_CODES.IO, `Unable to read event log for task ${task_id}: ${error.message}`, {
+          retryable: false,
+          details: { task_id }
+        });
+      }
+      for (const line of raw.split(/\r?\n/)) {
+        if (line.trim() === "") continue;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (!isPlainObject(parsed) || parsed.type !== type) continue;
+        const payload = isPlainObject(parsed.payload) ? parsed.payload : null;
+        if (predicate === null || predicate(payload, parsed) === true) return true;
+      }
+      return false;
+    });
+  }
+
   readTurnResult(turnId) {
     this.#assertOpen();
     return this.#readResultFile(turnId);

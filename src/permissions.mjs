@@ -40,6 +40,15 @@ function auditRequestId(value, secrets) {
   return null;
 }
 
+function isClosedTransportError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.code === ERROR_CODES.PROCESS_EXITED) return true;
+  const reason = error.details && typeof error.details === "object" ? error.details.reason : null;
+  if (reason === "connection_closed" || reason === "unknown_request_id") return true;
+  const message = typeof error.message === "string" ? error.message.toLowerCase() : "";
+  return message.includes("transport closed") || message.includes("connection is closed") || message.includes("connection closed");
+}
+
 function defaultPathImpl(platform) {
   return platform === "win32" ? path.win32 : path.posix;
 }
@@ -286,6 +295,12 @@ export class PermissionPolicy {
       return denyDecision(options, { policy: "default_deny", reason: "cache_miss", matchedRule: null });
     }
 
+    let kindValid = cached.kindValid !== false && request.kindValid !== false;
+    if (cached.kind !== undefined && cached.kind !== null && typeof cached.kind !== "string") kindValid = false;
+    if (request.kind !== undefined && request.kind !== null && typeof request.kind !== "string") kindValid = false;
+    if (!kindValid) {
+      return denyDecision(options, { policy: "default_deny", reason: "invalid_kind", matchedRule: null });
+    }
     const kinds = [];
     for (const source of [cached.kind, request.kind]) {
       if (typeof source === "string" && source.length > 0 && !kinds.includes(source)) kinds.push(source);
@@ -369,8 +384,14 @@ export class PermissionPolicy {
 }
 
 function applyToolCallFields(entry, update) {
-  if (typeof update.kind === "string" && update.kind.length > 0 && update.kind.length <= MAX_KIND_CHARS) {
-    entry.kind = update.kind;
+  if (Object.prototype.hasOwnProperty.call(update, "kind") && update.kind !== undefined) {
+    if (typeof update.kind === "string" && update.kind.length > 0 && update.kind.length <= MAX_KIND_CHARS) {
+      entry.kind = update.kind;
+      entry.kindValid = true;
+    } else {
+      entry.kind = null;
+      entry.kindValid = false;
+    }
   }
   if (typeof update.title === "string" && update.title.length > 0) {
     entry.title = clipChars(update.title, MAX_CACHED_TITLE_CHARS);
@@ -402,6 +423,8 @@ export class PermissionController {
     reportIssue = null,
     logger = null,
     isKnownSession = null,
+    hasRecordedUnsupported = null,
+    isConnectionAlive = null,
     beforeRespond = null,
     maxCachedToolCalls = MAX_CACHED_TOOL_CALLS
   } = {}) {
@@ -419,9 +442,11 @@ export class PermissionController {
     this._reportIssue = typeof reportIssue === "function" ? reportIssue : null;
     this._logger = logger;
     this._isKnownSession = typeof isKnownSession === "function" ? isKnownSession : null;
+    this._hasRecordedUnsupported = typeof hasRecordedUnsupported === "function" ? hasRecordedUnsupported : null;
+    this._isConnectionAlive = typeof isConnectionAlive === "function" ? isConnectionAlive : null;
     this._beforeRespond = typeof beforeRespond === "function"
       ? beforeRespond
-      : () => new Promise((resolve) => setImmediate(resolve));
+      : () => new Promise((resolve) => setTimeout(resolve, 10));
     this._maxCachedToolCalls = Number.isInteger(maxCachedToolCalls) && maxCachedToolCalls > 0
       ? maxCachedToolCalls
       : MAX_CACHED_TOOL_CALLS;
@@ -450,12 +475,12 @@ export class PermissionController {
     const key = permissionCacheKey(sessionId, toolCallId);
     let entry = this._toolCalls.get(key) ?? null;
     if (updateKind === "tool_call") {
-      entry = { sessionId, kind: null, title: null, locations: [], locationsValid: true };
+      entry = { sessionId, kind: null, kindValid: true, title: null, locations: [], locationsValid: true };
       applyToolCallFields(entry, update);
     } else if (entry) {
       applyToolCallFields(entry, update);
     } else {
-      entry = { sessionId, kind: null, title: null, locations: [], locationsValid: true };
+      entry = { sessionId, kind: null, kindValid: true, title: null, locations: [], locationsValid: true };
       applyToolCallFields(entry, update);
     }
     this._toolCalls.delete(key);
@@ -523,18 +548,32 @@ export class PermissionController {
     if (!entry) return null;
     return {
       kind: entry.kind,
+      kindValid: entry.kindValid !== false,
       title: entry.title,
       locations: [...entry.locations],
       locationsValid: entry.locationsValid
     };
   }
 
+  #connectionClosed() {
+    if (this._disposed) return true;
+    if (!this._isConnectionAlive) return false;
+    try {
+      return this._isConnectionAlive() !== true;
+    } catch {
+      return true;
+    }
+  }
+
   #respond(entry, outcome) {
+    entry.delivered = false;
+    if (this.#connectionClosed()) return;
     try {
       entry.context.respondResult({ outcome });
       entry.delivered = true;
     } catch (error) {
       entry.delivered = false;
+      if (this.#connectionClosed() || isClosedTransportError(error)) return;
       this.#report("permission_response_failed", error instanceof Error ? error.message : "respond_failed", {
         onceKey: "permission_response_failed"
       });
@@ -602,9 +641,13 @@ export class PermissionController {
     const locationExtract = hasRequestLocations
       ? extractLocations(toolCall.locations)
       : { paths: [], valid: true };
+    const hasRequestKind = Object.prototype.hasOwnProperty.call(toolCall, "kind") && toolCall.kind !== undefined;
+    const requestKindValid = !hasRequestKind ||
+      (typeof toolCall.kind === "string" && toolCall.kind.length > 0 && toolCall.kind.length <= MAX_KIND_CHARS);
     const requestSnapshot = {
       toolCallId,
-      kind: typeof toolCall.kind === "string" && toolCall.kind.length > 0 && toolCall.kind.length <= MAX_KIND_CHARS ? toolCall.kind : null,
+      kind: requestKindValid && hasRequestKind ? toolCall.kind : null,
+      kindValid: requestKindValid,
       title: typeof toolCall.title === "string" && toolCall.title.length > 0 ? toolCall.title : null,
       locations: locationExtract.paths,
       locationsValid: locationExtract.valid
@@ -632,7 +675,7 @@ export class PermissionController {
     }
     if (!entry.settled) {
       let decision;
-      if (this._disposed) decision = cancelledDecision("connection_closed");
+      if (this.#connectionClosed()) decision = cancelledDecision("connection_closed");
       else if (this._cancellingSessions.has(entry.sessionId)) decision = cancelledDecision("session_cancelling");
       else {
         decision = this._policy.evaluate({
@@ -646,6 +689,11 @@ export class PermissionController {
       entry.settled = true;
       this._pending.delete(entry.requestId);
       this.#respond(entry, decision.outcome);
+      if (!entry.delivered && this.#connectionClosed()) {
+        entry.finalDecision = cancelledDecision("connection_closed");
+        entry.decidedAt = this._now();
+        entry.delivered = false;
+      }
     }
     await this.#flushAudit(entry);
     return { deferred: true };
@@ -683,6 +731,20 @@ export class PermissionController {
     if (this._recordedUnsupported.has(method)) return;
     this._recordedUnsupported.add(method);
     if (!this._auditSink) return;
+    const auditedMethod = auditText(method, this._secrets, MAX_METHOD_CHARS);
+    if (this._hasRecordedUnsupported) {
+      try {
+        if (await this._hasRecordedUnsupported(auditedMethod) === true) return;
+      } catch {
+        if (this._logger && typeof this._logger.warn === "function") {
+          this._logger.warn("unsupported_request_dedupe_failed", {
+            task_id: this._taskId,
+            error_code: ERROR_CODES.INTERNAL_ERROR,
+            count: 1
+          });
+        }
+      }
+    }
     const turnId = this._resolveTurnId();
     const event = {
       type: "unsupported_client_request",
@@ -691,7 +753,7 @@ export class PermissionController {
       payload: {
         task_id: this._taskId,
         turn_id: turnId,
-        method: auditText(method, this._secrets, MAX_METHOD_CHARS),
+        method: auditedMethod,
         request_id: auditRequestId(requestId, this._secrets),
         recorded_at: this._now()
       }
@@ -718,7 +780,7 @@ function buildPermissionAuditPayload(entry, decision, { taskId, secrets, now }) 
     if (!locations.includes(raw)) locations.push(raw);
   }
   const titleSource = req.title ?? cached?.title ?? null;
-  const kind = req.kind ?? cached?.kind ?? null;
+  const kind = decision.reason === "invalid_kind" ? null : (req.kind ?? cached?.kind ?? null);
   const safeOptionId = decision.option
     ? auditText(decision.option.optionId, secrets, MAX_OPTION_ID_CHARS)
     : null;

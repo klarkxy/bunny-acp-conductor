@@ -13,16 +13,19 @@ import {
   makeFakeProfile,
   makeProfile,
   readTrace,
+  sleep,
   waitFor
 } from "./fixtures/acp-test-helpers.mjs";
 
 const silentLogger = createLogger({ stream: { write() { return true; } } });
 
-function writeConfig(dataDir, profiles) {
+function writeConfig(dataDir, profiles, settings = undefined) {
   fs.mkdirSync(dataDir, { recursive: true });
+  const config = { schemaVersion: 1, profiles };
+  if (settings !== undefined) config.settings = settings;
   fs.writeFileSync(
     path.join(dataDir, "config.json"),
-    JSON.stringify({ schemaVersion: 1, profiles }, null, 2),
+    JSON.stringify(config, null, 2),
     "utf8"
   );
 }
@@ -722,4 +725,224 @@ test("appendEvent reconciles a lagging state sequence with the event file tail w
     }
     removeTempDir(dataDir);
   }
+});
+
+test("runtime applies config settings max_event_bytes and max_events_per_task on open, create and follow-up", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  const profile = makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "permission-prompt",
+    trace,
+    allowedCwdRoots: [workspace],
+    permission: {
+      default: "deny",
+      allow: [{ id: "read-workspace", tool_kinds: ["read", "search"], path_prefixes: [workspace] }]
+    }
+  });
+  writeConfig(dataDir, [profile], { max_event_bytes: 256, max_events_per_task: 7 });
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+
+  const opened = await runtime.open();
+  assert.equal(opened.getRetentionPolicy().max_event_bytes, 256);
+  assert.equal(opened.getRetentionPolicy().max_events_per_task, 7);
+
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  await waitFor(() => runtime.store.getTurn(created.turn_id)?.phase === "completed", {
+    timeoutMs: 6000,
+    description: "settings create turn completion"
+  });
+  const stateOnDisk = JSON.parse(fs.readFileSync(path.join(dataDir, "store", "state.json"), "utf8"));
+  assert.equal(stateOnDisk.retention.max_event_bytes, 256);
+  assert.equal(stateOnDisk.retention.max_events_per_task, 7);
+  const retentionAfterCreate = runtime.store.getRetentionPolicy();
+  assert.equal(retentionAfterCreate.max_event_bytes, 256);
+  assert.equal(retentionAfterCreate.max_events_per_task, 7);
+
+  await waitFor(
+    () => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 2,
+    { description: "two truncated permission audit events" }
+  );
+  const events = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision");
+  for (const event of events) {
+    assert.equal(event.truncated, true);
+    assert.deepEqual(event.payload, { truncated: true });
+  }
+  const rawLines = fs.readFileSync(path.join(dataDir, "store", "events", `${created.task_id}.jsonl`), "utf8")
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== "");
+  for (const line of rawLines) assert.ok(Buffer.byteLength(line, "utf8") <= 256);
+
+  writeConfig(dataDir, [profile], { max_event_bytes: 512, max_events_per_task: 9 });
+  const followed = await runtime.handlers.acp_follow_up({
+    task_id: created.task_id,
+    prompt: [{ type: "text", text: "follow up after settings change" }],
+    idempotency_key: "follow-1"
+  });
+  assert.equal(followed.ok, true, JSON.stringify(followed));
+  await waitFor(() => runtime.store.getTurn(followed.turn_id)?.phase === "completed", {
+    timeoutMs: 6000,
+    description: "settings follow-up turn completion"
+  });
+  const retentionAfterFollowUp = runtime.store.getRetentionPolicy();
+  assert.equal(retentionAfterFollowUp.max_event_bytes, 512);
+  assert.equal(retentionAfterFollowUp.max_events_per_task, 9);
+  const stateAfterFollowUp = JSON.parse(fs.readFileSync(path.join(dataDir, "store", "state.json"), "utf8"));
+  assert.equal(stateAfterFollowUp.retention.max_event_bytes, 512);
+  assert.equal(stateAfterFollowUp.retention.max_events_per_task, 9);
+});
+
+test("runtime rejects out-of-range config settings on open and before creating tasks or spawning agents", async (t) => {
+  const cases = [
+    { settings: { max_event_bytes: 16 * 1024 * 1024 + 1 }, expectedPath: "$.settings.max_event_bytes" },
+    { settings: { max_events_per_task: 1000001 }, expectedPath: "$.settings.max_events_per_task" }
+  ];
+  for (const entry of cases) {
+    const { root, workspace, dataDir } = setupRoot();
+    const trace = path.join(root, "trace.jsonl");
+    writeConfig(dataDir, [makeFakeProfile(workspace, {
+      profileId: "fake-acp",
+      scenario: "normal",
+      trace,
+      allowedCwdRoots: [workspace]
+    })], entry.settings);
+    const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+    try {
+      await assert.rejects(
+        () => runtime.open(),
+        (error) => error.code === "invalid_params" &&
+          error.details.reason === "config_invalid" &&
+          error.details.errors.some((item) => item.path === entry.expectedPath)
+      );
+      const result = await runtime.handlers.acp_create_task(createArgs(workspace));
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, "invalid_params");
+      assert.equal(result.error.details.reason, "config_invalid");
+      assert.ok(result.error.details.errors.some((item) => item.path === entry.expectedPath));
+      assert.equal(fs.existsSync(trace), false, "no child process may be spawned");
+      assert.equal(runtime.store.listTasksByBunny("item-1", "task-1").length, 0);
+    } finally {
+      await runtime.close();
+      removeTempDir(root);
+    }
+  }
+});
+
+test("unsupported request events stay once per task across follow-ups, reconnect and runtime restart", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "unsupported-requests-each-prompt",
+    trace,
+    allowedCwdRoots: [workspace],
+    permission: { default: "deny", allow: [] }
+  })]);
+  const runtime1 = createConductorRuntime({ dataDir, logger: silentLogger });
+  let runtime2 = null;
+  t.after(async () => {
+    await runtime1.close();
+    if (runtime2) await runtime2.close();
+    removeTempDir(root);
+  });
+
+  const created = await runtime1.handlers.acp_create_task(createArgs(workspace));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  await waitFor(() => runtime1.store.getTurn(created.turn_id)?.phase === "completed", {
+    timeoutMs: 6000,
+    description: "first unsupported-request turn completion"
+  });
+  await waitFor(
+    () => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request").length === 1,
+    { description: "first unsupported request event" }
+  );
+  assert.equal(
+    readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request")[0].payload.method,
+    "fs/read_text_file"
+  );
+
+  const second = await runtime1.handlers.acp_follow_up({
+    task_id: created.task_id,
+    prompt: [{ type: "text", text: "second turn" }],
+    idempotency_key: "follow-1"
+  });
+  assert.equal(second.ok, true, JSON.stringify(second));
+  await waitFor(() => runtime1.store.getTurn(second.turn_id)?.phase === "completed", {
+    timeoutMs: 6000,
+    description: "second unsupported-request turn completion"
+  });
+  await sleep(120);
+  assert.equal(
+    readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request").length,
+    1
+  );
+
+  await runtime1.close();
+  runtime2 = createConductorRuntime({ dataDir, logger: silentLogger });
+  const third = await runtime2.handlers.acp_follow_up({
+    task_id: created.task_id,
+    prompt: [{ type: "text", text: "third turn after restart" }],
+    idempotency_key: "follow-2"
+  });
+  assert.equal(third.ok, true, JSON.stringify(third));
+  await waitFor(() => runtime2.store.getTurn(third.turn_id)?.phase === "completed", {
+    timeoutMs: 6000,
+    description: "third unsupported-request turn completion"
+  });
+  await sleep(150);
+  const unsupportedEvents = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request");
+  assert.equal(unsupportedEvents.length, 1);
+  assert.equal(unsupportedEvents[0].payload.method, "fs/read_text_file");
+  const errorResponses = readTrace(trace).filter((message) =>
+    !message.method && message.id === 941 && Object.prototype.hasOwnProperty.call(message, "error"));
+  assert.equal(errorResponses.length, 3);
+  assert.ok(errorResponses.every((response) => response.error.code === -32601));
+});
+
+test("agent exit during a pending permission request disposes it as connection_closed without a response write", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const trace = path.join(root, "trace.jsonl");
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "permission-then-exit",
+    trace,
+    allowedCwdRoots: [workspace],
+    permission: {
+      default: "deny",
+      allow: [{ id: "read-workspace", tool_kinds: ["read"], path_prefixes: [workspace] }]
+    }
+  })]);
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  await waitFor(() => runtime.store.getTurn(created.turn_id)?.phase === "unknown", {
+    timeoutMs: 6000,
+    description: "permission-then-exit turn convergence to unknown"
+  });
+  assert.equal(runtime.store.getTask(created.task_id).status, "unknown");
+
+  await waitFor(
+    () => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 1,
+    { timeoutMs: 3000, description: "connection_closed permission audit event" }
+  );
+  const events = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision");
+  const payload = events[0].payload;
+  assert.equal(payload.decision, "cancelled");
+  assert.equal(payload.policy, "cancelled");
+  assert.equal(payload.reason, "connection_closed");
+  assert.equal(payload.matched_rule, null);
+  assert.equal(payload.delivered, false);
+  assert.deepEqual(payload.outcome, { outcome: "cancelled" });
+  const response = responseFor(trace, 861);
+  assert.equal(response, undefined, "no permission response may be written for the exited agent");
 });

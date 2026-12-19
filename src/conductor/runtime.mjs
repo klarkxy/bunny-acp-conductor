@@ -127,7 +127,11 @@ export class ConductorRuntime {
 
   async open() {
     this.#assertAcceptingWork();
-    return this.#ensureStore();
+    const store = await this.#ensureStore();
+    this.#assertAcceptingWork();
+    const config = this.#loadConfig(store);
+    await this.#applyConfigSettings(store, config);
+    return store;
   }
 
   #runtimeClosingError() {
@@ -253,6 +257,32 @@ export class ConductorRuntime {
     return loaded.config;
   }
 
+  async #applyConfigSettings(store, config) {
+    const desired = {
+      max_event_bytes: config.settings.max_event_bytes,
+      max_events_per_task: config.settings.max_events_per_task
+    };
+    const current = store.getRetentionPolicy();
+    if (current.max_event_bytes === desired.max_event_bytes && current.max_events_per_task === desired.max_events_per_task) {
+      return;
+    }
+    try {
+      await store.setRetentionPolicy(desired);
+    } catch (error) {
+      throw new AcpError(createError(
+        ERROR_CODES.INVALID_PARAMS,
+        "Agent profile configuration settings are invalid for the store.",
+        {
+          retryable: false,
+          details: {
+            reason: "config_invalid",
+            errors: [{ path: "$.settings", message: error instanceof Error ? error.message : "settings rejected by store" }]
+          }
+        }
+      ));
+    }
+  }
+
   #findProfile(config, profileId) {
     const profile = config.profiles.find((entry) => entry.profile_id === profileId) ?? null;
     if (!profile) {
@@ -281,6 +311,7 @@ export class ConductorRuntime {
     const store = await this.#ensureStore();
     this.#assertAcceptingWork();
     const config = this.#loadConfig(store);
+    await this.#applyConfigSettings(store, config);
     const profile = this.#findProfile(config, args.agent_profile_id);
     const plan = this.#prepareProfileLaunch(profile, args.cwd);
     const secrets = collectProfileSecrets(profile, this.#env(), this.#platform());
@@ -376,6 +407,7 @@ export class ConductorRuntime {
       ));
     }
     const config = this.#loadConfig(store);
+    await this.#applyConfigSettings(store, config);
     const profile = this.#findProfile(config, taskSnapshot.agent_profile_id);
     const secrets = collectProfileSecrets(profile, this.#env(), this.#platform());
     const digest = computePromptDigest(prompt);
@@ -491,6 +523,12 @@ export class ConductorRuntime {
             return false;
           }
         },
+        hasRecordedUnsupported: (method) => store.taskHasEvent({
+          task_id: taskId,
+          type: "unsupported_client_request",
+          predicate: (payload) => isPlainObject(payload) && payload.method === method
+        }),
+        isConnectionAlive: () => Boolean(connection && connection.alive && connection.processAlive),
         resolveTurnId: () => {
           try {
             return store.getTask(taskId)?.current_turn_id ?? null;
@@ -539,6 +577,13 @@ export class ConductorRuntime {
     this.#connections.set(taskId, entry);
     entry.exitUnsubscribe = connection.onExit(() => {
       if (this.#connections.get(taskId) === entry) this.#connections.delete(taskId);
+      if (entry.permissions) {
+        try {
+          entry.permissions.dispose();
+        } catch {
+          // Permission cleanup must not throw from an exit listener.
+        }
+      }
     });
     try {
       entry.adapter = createProtocolAdapter(ACP_PROTOCOL_VERSION, connection, {

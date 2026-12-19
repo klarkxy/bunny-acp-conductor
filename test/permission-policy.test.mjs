@@ -899,10 +899,256 @@ test("dispose cancels pending permission requests", async () => {
   const ctx = makeContext(42);
   const pending = controller.handleAgentRequest("session/request_permission", permissionParams("sess-6", "call-1"), ctx.context);
   controller.dispose();
-  assert.deepEqual(ctx.outcomes, [{ outcome: { outcome: "cancelled" } }]);
+  assert.equal(ctx.outcomes.length, 0);
   releaseGate();
   await pending;
   assert.equal(events.length, 1);
   assert.equal(events[0].payload.reason, "connection_closed");
+  assert.equal(events[0].payload.delivered, false);
   assert.equal(cancelledDecision("x").outcome.outcome, "cancelled");
+});
+
+test("explicit invalid toolCall.kind in requests and tool_call_update fails closed", async (t) => {
+  const root = createTempDir("bac-perm-kind-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  const inside = path.join(workspace, "a.txt");
+  const events = [];
+  const controller = new PermissionController({
+    profile: { permission: { default: "deny", allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }] } },
+    taskId: "ct_task-kind",
+    auditSink: async (event) => { events.push(event); },
+    beforeRespond: () => Promise.resolve()
+  });
+  controller.observeSessionUpdate("sess-kind", {
+    sessionUpdate: "tool_call",
+    toolCallId: "call-read",
+    kind: "read",
+    locations: [{ path: inside }]
+  });
+  let nextRequestId = 1100;
+  const request = async (toolCall) => {
+    const ctx = makeContext(nextRequestId);
+    nextRequestId += 1;
+    await controller.handleAgentRequest("session/request_permission", {
+      sessionId: "sess-kind",
+      toolCall,
+      options: [allowOnce("allow-once-k"), rejectOnce("reject-once-k")]
+    }, ctx.context);
+    const event = events.find((entry) => entry.payload.request_id === ctx.context.requestId);
+    return { ctx, event };
+  };
+
+  const invalidKinds = [123, "", "k".repeat(65), null];
+  for (const kind of invalidKinds) {
+    const { ctx, event } = await request({ toolCallId: "call-read", kind, locations: [{ path: inside }] });
+    assert.deepEqual(ctx.outcomes, [{ outcome: { outcome: "selected", optionId: "reject-once-k" } }]);
+    assert.equal(event.payload.decision, "denied");
+    assert.equal(event.payload.reason, "invalid_kind");
+    assert.equal(event.payload.policy, "default_deny");
+    assert.equal(event.payload.matched_rule, null);
+    assert.equal(event.payload.tool_call.kind, null);
+  }
+
+  const explicitExecute = await request({ toolCallId: "call-read", kind: "execute", locations: [{ path: inside }] });
+  assert.equal(explicitExecute.event.payload.decision, "denied");
+  assert.equal(explicitExecute.event.payload.reason, "default_deny");
+
+  const absentKind = await request({ toolCallId: "call-read", locations: [{ path: inside }] });
+  assert.deepEqual(absentKind.ctx.outcomes, [{ outcome: { outcome: "selected", optionId: "allow-once-k" } }]);
+  assert.equal(absentKind.event.payload.matched_rule, "read-ws");
+
+  for (const [index, kind] of invalidKinds.entries()) {
+    const toolCallId = `call-update-${index}`;
+    controller.observeSessionUpdate("sess-kind", {
+      sessionUpdate: "tool_call",
+      toolCallId,
+      kind: "read",
+      locations: [{ path: inside }]
+    });
+    controller.observeSessionUpdate("sess-kind", {
+      sessionUpdate: "tool_call_update",
+      toolCallId,
+      kind
+    });
+    const { ctx, event } = await request({ toolCallId });
+    assert.deepEqual(ctx.outcomes, [{ outcome: { outcome: "selected", optionId: "reject-once-k" } }]);
+    assert.equal(event.payload.decision, "denied");
+    assert.equal(event.payload.reason, "invalid_kind");
+    assert.equal(event.payload.tool_call.kind, null);
+  }
+
+  controller.observeSessionUpdate("sess-kind", {
+    sessionUpdate: "tool_call",
+    toolCallId: "call-update-valid-execute",
+    kind: "read",
+    locations: [{ path: inside }]
+  });
+  controller.observeSessionUpdate("sess-kind", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "call-update-valid-execute",
+    kind: "execute"
+  });
+  const updatedExecute = await request({ toolCallId: "call-update-valid-execute" });
+  assert.equal(updatedExecute.event.payload.decision, "denied");
+  assert.equal(updatedExecute.event.payload.reason, "default_deny");
+
+  controller.observeSessionUpdate("sess-kind", {
+    sessionUpdate: "tool_call",
+    toolCallId: "call-update-valid-read",
+    kind: "read",
+    locations: [{ path: inside }]
+  });
+  controller.observeSessionUpdate("sess-kind", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "call-update-valid-read",
+    kind: "read"
+  });
+  const updatedRead = await request({ toolCallId: "call-update-valid-read" });
+  assert.deepEqual(updatedRead.ctx.outcomes, [{ outcome: { outcome: "selected", optionId: "allow-once-k" } }]);
+  assert.equal(updatedRead.event.payload.matched_rule, "read-ws");
+
+  const policy = new PermissionPolicy({
+    default: "deny",
+    allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }]
+  }, { platform: process.platform });
+  const cachedInvalid = policy.evaluate({
+    cachedToolCall: { kind: "read", kindValid: false, locations: [inside], locationsValid: true },
+    requestToolCall: { kind: "read", locations: [] },
+    options: [allowOnce()]
+  });
+  assert.equal(cachedInvalid.decision, "denied");
+  assert.equal(cachedInvalid.reason, "invalid_kind");
+});
+
+test("unsupported request events are deduplicated across controller instances using persisted lookup", async () => {
+  const events = [];
+  const hasRecordedUnsupported = async (method) =>
+    events.some((event) => event.type === "unsupported_client_request" && event.payload.method === method);
+  const makeController = () => new PermissionController({
+    profile: { permission: { default: "deny", allow: [] } },
+    taskId: "ct_task-dedupe",
+    resolveTurnId: () => "trn_turn-dedupe",
+    auditSink: async (event) => { events.push(event); },
+    hasRecordedUnsupported,
+    beforeRespond: () => Promise.resolve()
+  });
+  const flush = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  const first = makeController();
+  await first.handleAgentRequest("fs/read_text_file", {}, makeContext(1).context);
+  await flush();
+  assert.equal(events.length, 1);
+  assert.equal(events[0].payload.method, "fs/read_text_file");
+
+  const second = makeController();
+  await second.handleAgentRequest("fs/read_text_file", {}, makeContext(2).context);
+  await flush();
+  assert.equal(events.length, 1);
+
+  const third = makeController();
+  await third.handleAgentRequest("terminal/create", {}, makeContext(3).context);
+  await flush();
+  assert.equal(events.length, 2);
+  assert.deepEqual(events.map((event) => event.payload.method), ["fs/read_text_file", "terminal/create"]);
+
+  await third.handleAgentRequest("terminal/create", {}, makeContext(4).context);
+  await flush();
+  assert.equal(events.length, 2);
+});
+
+test("dispose and closed transports suppress permission writes and permission_response_failed diagnostics", async () => {
+  let releaseA;
+  const gateA = new Promise((resolve) => { releaseA = resolve; });
+  const eventsA = [];
+  const issuesA = [];
+  let attemptsA = 0;
+  const controllerA = new PermissionController({
+    profile: { permission: { default: "deny", allow: [] } },
+    taskId: "ct_closed-a",
+    auditSink: async (event) => { eventsA.push(event); },
+    reportIssue: (type, detail) => issuesA.push({ type, detail }),
+    beforeRespond: () => gateA
+  });
+  const ctxA = {
+    requestId: 77,
+    respondResult: () => {
+      attemptsA += 1;
+      throw new Error("transport closed");
+    },
+    respondError: () => {}
+  };
+  const pendingA = controllerA.handleAgentRequest("session/request_permission", permissionParams("sess-a", "call-a"), ctxA);
+  controllerA.dispose();
+  releaseA();
+  await pendingA;
+  assert.equal(attemptsA, 0);
+  assert.equal(issuesA.length, 0);
+  assert.equal(eventsA.length, 1);
+  assert.equal(eventsA[0].payload.decision, "cancelled");
+  assert.equal(eventsA[0].payload.policy, "cancelled");
+  assert.equal(eventsA[0].payload.reason, "connection_closed");
+  assert.equal(eventsA[0].payload.delivered, false);
+  assert.deepEqual(eventsA[0].payload.outcome, { outcome: "cancelled" });
+
+  let releaseB;
+  const gateB = new Promise((resolve) => { releaseB = resolve; });
+  const eventsB = [];
+  const issuesB = [];
+  let attemptsB = 0;
+  const controllerB = new PermissionController({
+    profile: { permission: { default: "deny", allow: [] } },
+    taskId: "ct_closed-b",
+    auditSink: async (event) => { eventsB.push(event); },
+    reportIssue: (type, detail) => issuesB.push({ type, detail }),
+    beforeRespond: () => gateB
+  });
+  const ctxB = {
+    requestId: 78,
+    respondResult: () => {
+      attemptsB += 1;
+      const error = new Error("transport closed");
+      error.code = "process_exited";
+      error.details = { reason: "connection_closed" };
+      throw error;
+    },
+    respondError: () => {}
+  };
+  const pendingB = controllerB.handleAgentRequest("session/request_permission", permissionParams("sess-b", "call-b"), ctxB);
+  controllerB.cancelSessionPermissions("sess-b", "session_cancel");
+  releaseB();
+  await pendingB;
+  assert.equal(attemptsB, 1);
+  assert.equal(issuesB.filter((issue) => issue.type === "permission_response_failed").length, 0);
+  assert.equal(eventsB.length, 1);
+  assert.equal(eventsB[0].payload.decision, "cancelled");
+  assert.equal(eventsB[0].payload.reason, "session_cancel");
+  assert.equal(eventsB[0].payload.delivered, false);
+
+  const eventsC = [];
+  const issuesC = [];
+  let attemptsC = 0;
+  const controllerC = new PermissionController({
+    profile: { permission: { default: "deny", allow: [] } },
+    taskId: "ct_closed-c",
+    auditSink: async (event) => { eventsC.push(event); },
+    reportIssue: (type, detail) => issuesC.push({ type, detail }),
+    isConnectionAlive: () => false,
+    beforeRespond: () => Promise.resolve()
+  });
+  const ctxC = {
+    requestId: 79,
+    respondResult: () => { attemptsC += 1; },
+    respondError: () => {}
+  };
+  await controllerC.handleAgentRequest("session/request_permission", permissionParams("sess-c", "call-c"), ctxC);
+  assert.equal(attemptsC, 0);
+  assert.equal(issuesC.length, 0);
+  assert.equal(eventsC.length, 1);
+  assert.equal(eventsC[0].payload.decision, "cancelled");
+  assert.equal(eventsC[0].payload.reason, "connection_closed");
+  assert.equal(eventsC[0].payload.delivered, false);
 });

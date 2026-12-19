@@ -535,6 +535,43 @@ async function handleMessage(message) {
       sendResult(id, { stopReason: "end_turn" });
       return;
     }
+    if (scenario === "permission-then-exit") {
+      const insidePath = sessionCwd + "/notes.txt";
+      const updateLine = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: promptSessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-exit",
+            kind: "read",
+            title: "Read notes.txt",
+            locations: [{ path: insidePath }]
+          }
+        }
+      }) + "\n";
+      const permissionLine = JSON.stringify(requestMessage("session/request_permission", {
+        sessionId: promptSessionId,
+        toolCall: { toolCallId: "call-exit", kind: "read", locations: [{ path: insidePath }] },
+        options: [{ optionId: "allow-once-exit", name: "Allow once", kind: "allow_once" }]
+      }, 861)) + "\n";
+      fs.writeSync(1, updateLine + permissionLine);
+      process.kill(process.pid, "SIGKILL");
+      return;
+    }
+    if (scenario === "unsupported-requests-each-prompt") {
+      send({ jsonrpc: "2.0", id: 941, method: "fs/read_text_file", params: { sessionId: promptSessionId, path: sessionCwd + "/a.txt" } });
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "unsupported request sent" }
+        }
+      });
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
     const sessionId = params?.sessionId;
     notify("session/update", {
       sessionId,

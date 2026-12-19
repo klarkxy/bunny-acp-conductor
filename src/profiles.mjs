@@ -363,6 +363,14 @@ function validateSettings(raw, errors) {
       errors.push({ path: `$.settings.${key}`, message: "must be a positive integer" });
       continue;
     }
+    if (key === "max_event_bytes" && value > 16 * 1024 * 1024) {
+      errors.push({ path: "$.settings.max_event_bytes", message: "must be between 1 and 16777216" });
+      continue;
+    }
+    if (key === "max_events_per_task" && value > 1000000) {
+      errors.push({ path: "$.settings.max_events_per_task", message: "must be between 1 and 1000000" });
+      continue;
+    }
     if (key === "result_page_max_chars" && value > 60000) {
       errors.push({ path: "$.settings.result_page_max_chars", message: "must be between 1 and 60000" });
       continue;
