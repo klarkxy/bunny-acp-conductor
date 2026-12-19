@@ -49,11 +49,13 @@
   - `dispatching → dispatched`：要求任务为 `starting` 或 `cancelling`（后者只可能是 turn 已进入 `dispatching` 后接受取消），写 `dispatched_at`；任务为 `starting` 时转 `running`，`cancelling` 时保持 `cancelling`。
   - `dispatched → completed`：要求任务为 `running` 或 `cancelling` 且合法 `stop_reason`（`end_turn`、`max_tokens`、`max_turn_requests`、`refusal`），`prompt_delivered=true`。
   - `prepared → cancelled`：仅任务处于 `cancelling`，要求 `forced_cancel=true`、`prompt_delivered=false`、`stop_reason=null`。
+- `prepared → unknown`：仅任务处于 `cancelling`，用于预派发取消无法确认终止；要求 `prompt_delivered="unknown"`、`forced_cancel=null`、`stop_reason=null`，结果评估 `evaluateTurnResult` 接受同条件的结果文件。
   - `dispatched → cancelled`：`forced_cancel=false` 允许任务为 `running` 或 `cancelling`，要求 `prompt_delivered=true` 且 `stop_reason="cancelled"`；`forced_cancel=true` 仅允许任务处于 `cancelling`，要求 `prompt_delivered="unknown"` 且 `stop_reason=null`。
   - `prepared → failed`：任务为 `created` 或 `starting`，`prompt_delivered=false`，必须提供结构化 `error`。`dispatched → failed`：任务为 `running` 或 `cancelling`，`prompt_delivered=true`，必须提供 `error`。
   - `dispatching/dispatched → unknown`：`prompt_delivered="unknown"`。`prepared → unknown` 仅在任务处于 `cancelling` 时允许（预派发取消无法确认进程退出，`reason="cancel_termination_unconfirmed"`）；其他任务的 `prepared` 运行期 `unknown` 转换保持拒绝，派发前失败收敛为 `failed`，确认终止的预派发取消收敛为 `cancelled`。
   - `interrupted` 仅由启动恢复产生；运行期 `transitionTurn` 拒绝该转换。
 - `transitionTurn` 的 `patch.outcome` 接受 ≤256 字符且无控制字符的字符串或 `null`，`patch.reason` 接受 ≤512 字符且无控制字符的字符串或 `null`；超出边界返回 `store_validation_failed`。
+- `transitionTurn(input, { result })`：当第二参数提供 `result` 且目标为终态时，事务内先校验结果（`evaluateTurnResult`）并原子写入 `store/results/<turn_id>.json`，随后提交状态；结果不兼容或已存在时保持原状态并返回校验/不可变错误。`ensureTurnResult({ task_id, turn_id, result })` 为已终态但缺少结果文件的 turn 补写结果，结果已存在时返回既有内容。
 - 非法转换抛出 `StoreError`（`code="invalid_state_transition"`，`details` 含 `from`、`to`、`task_id`、`turn_id`、`reason`），状态文件保持不变；传入 `logger` 时记录 `invalid_state_transition` 警告。终态 Turn 不可再次转换。
 
 ## 主要接口
@@ -65,9 +67,9 @@
 | 分类 | 方法 |
 | - | - |
 | 生命周期 | `open()`、`close()`、`dataDir`、`paths`、`schemaVersion`、`getStats()` |
-| 读取 | `getTask(task_id)`、`listTasksByBunny(bunny_item_id, bunny_task_id)`、`lookupCreateIdempotency({ bunny_item_id, bunny_task_id, idempotency_key })`、`getBinding(task_id)`、`getBindingBySessionId(external_session_id)`、`getTurn(turn_id)`、`getCurrentTurn(task_id)`、`getTurnByIdempotencyKey(task_id, idempotency_key)`、`listTurns(task_id)`、`findInFlightTurnBySession(external_session_id)`、`hasInFlightTurn(task_id)` |
+| 读取 | `getTask(task_id)`、`listTasks()`、`listTasksByBunny(bunny_item_id, bunny_task_id)`、`lookupCreateIdempotency({ bunny_item_id, bunny_task_id, idempotency_key })`、`getBinding(task_id)`、`getBindingBySessionId(external_session_id)`、`getTurn(turn_id)`、`getCurrentTurn(task_id)`、`getTurnByIdempotencyKey(task_id, idempotency_key)`、`listTurns(task_id)`、`findInFlightTurnBySession(external_session_id)`、`hasInFlightTurn(task_id)` |
 | 创建与续派 | `createTask(input, { maxConcurrentTurns })`、`followUp(input, { maxConcurrentTurns })`、`bindSession(input)` |
-| 请求记录与更新 | `writeTurnRequest({ task_id, turn_id, request })`、`readTurnRequest(turn_id)`、`updateTask(task_id, patch)`、`transitionTask(input)`、`transitionTurn(input)`、`writeTurnResult({ task_id, turn_id, result })`、`readTurnResult(turn_id)` |
+| 请求记录与更新 | `writeTurnRequest({ task_id, turn_id, request })`、`readTurnRequest(turn_id)`、`updateTask(task_id, patch)`、`transitionTask(input)`、`transitionTurn(input, options)`、`writeTurnResult({ task_id, turn_id, result })`、`ensureTurnResult({ task_id, turn_id, result })`、`readTurnResult(turn_id)` |
 | 恢复与维护 | `recoverOnStartup({ now })`、`repairCreateIdempotencyIndex()` |
 | 保留策略 | `getRetentionPolicy()`、`setRetentionPolicy(patch)`、`applyEventRetention(task_id)`、`purgeSupersededTasks({ older_than_ms, now })`、`purgeExpiredResults({ older_than_ms, now })`、`runRetention({ now })` |
 

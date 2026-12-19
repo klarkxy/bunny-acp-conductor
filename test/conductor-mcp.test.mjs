@@ -286,6 +286,45 @@ test("stdio MCP server exposes acp_create_task and acp_follow_up through the con
 
   server.send({
     jsonrpc: "2.0",
+    id: 9,
+    method: "tools/call",
+    params: {
+      name: "acp_get_result",
+      arguments: { task_id: created.task_id, max_chars: 5 }
+    }
+  });
+  const resultResponse = await server.waitForId(9);
+  assert.equal(resultResponse.result.isError, false, JSON.stringify(resultResponse));
+  const resultPayload = resultResponse.result.structuredContent;
+  assert.equal(resultPayload.ok, true);
+  assert.equal(resultPayload.final, true);
+  assert.equal(resultPayload.turn_id, followed.turn_id);
+  assert.equal(resultPayload.status, "completed");
+  assert.equal(resultPayload.stop_reason, "end_turn");
+  assert.equal(resultPayload.output_text, "hello");
+  assert.equal(resultPayload.has_more, true);
+  assert.equal(resultPayload.next_cursor, "5");
+
+  server.send({
+    jsonrpc: "2.0",
+    id: 10,
+    method: "tools/call",
+    params: {
+      name: "acp_get_transcript",
+      arguments: { task_id: created.task_id, limit: 2 }
+    }
+  });
+  const transcriptResponse = await server.waitForId(10);
+  assert.equal(transcriptResponse.result.isError, false, JSON.stringify(transcriptResponse));
+  const transcriptPayload = transcriptResponse.result.structuredContent;
+  assert.equal(transcriptPayload.ok, true);
+  assert.equal(transcriptPayload.items.length, 2);
+  assert.equal(transcriptPayload.items[0].seq, 1);
+  assert.equal(transcriptPayload.has_more, true);
+  assert.equal(transcriptPayload.next_cursor, "2");
+
+  server.send({
+    jsonrpc: "2.0",
     id: 8,
     method: "tools/call",
     params: {

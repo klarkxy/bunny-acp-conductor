@@ -85,7 +85,7 @@
 
 ## 后续集成点
 
-- **Issue #8 结果回收与诊断**：本 Issue 只落库 turn 终态、`forced_cancel`、`stop_reason`、`reason` 与取消事件，不写 `turns/<turn_id>.result.json`。结果回收实现应把 `cancelled`（Agent 确认或强制终止）与 `unknown` 的 `TurnResult` 固化纳入终态路径，并从 turn 字段、`cancel_diagnostics` 事件与错误 details 汇总 `diagnostics`（`phase="cancel"`、`prompt_delivered`、`retry_safe`、退出码、stderr 摘要）。
+- **Issue #8 结果回收与诊断**：取消终态的结果固化与诊断汇总已由 Issue #8 接入，见 [results.md](./results.md)。Agent 确认取消、宽限期强制终止取消、预派发取消确认/未确认与取消 `unknown` 终态都会写入结果文件，并从 turn 字段、`cancel_diagnostics` 事件与错误 details 汇总 `diagnostics`（含 `phase="cancel"`、`prompt_delivered`、`retry_safe`、退出码与 stderr 摘要）；`prepared → unknown` 结果在恢复时保持 `unknown/prompt_delivered=unknown`。
 - **Issue #10 真实 Agent 联调**：使用本 Issue 的 fake Agent 场景与定向测试作为协议基线；真实第三方 Agent 对 `session/cancel` 的响应差异、权限请求时序与进程树行为在联调矩阵中记录。
 
 ## 定向测试

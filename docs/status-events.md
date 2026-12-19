@@ -102,6 +102,6 @@ node scripts/validate-package.mjs
 ## 边界与已知限制
 
 - 取消、超时与进程收尾（Issue #9，见 [cancellation.md](./cancellation.md)）在开始强制终止时把对应连接条目的 `lateUpdates`/`forceCancelling` 置真，后续更新按本 Issue 的 `late` 约定以 `turn_id=null`、`late=true` 归档，随后把强制取消或不确定终态写入存储。
-- 终态结果固化、分页输出与 transcript 导出属于 Issue #8；本 Issue 的事件流只承担状态回传、工具调用摘要与增量查询，结果聚合保持独立。
+- 终态结果固化、分页输出与 transcript 导出由 Issue #8 实现，见 [results.md](./results.md)；本 Issue 的事件流承担状态回传、工具调用摘要与增量查询，结果聚合读取事件流并独立固化。
 - 首版以查询与有界等待为主，不主动推送通知到 Bunny。
 - 真实外部 ACP Agent 的联调矩阵由 Issue #10 记录；本 Issue 的自动化与 MCP 往返使用内置 fake ACP Agent 子进程，不改动外部 Agent 登录态或 MiniMax Code 配置。
