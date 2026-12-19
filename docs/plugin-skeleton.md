@@ -19,7 +19,7 @@
 - `initialize`：协商协议版本并返回 `serverInfo` 与 `tools` 能力；支持 `2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`。
 - `notifications/initialized`、`ping`：按 MCP 生命周期处理。
 - `tools/list`：返回九个工具的完整 `inputSchema`。
-- `tools/call`：统一校验入参；校验失败返回 `invalid_params` 或专用错误码，校验通过后调用业务 handler。Issue #2 的默认 handler 返回 `not_implemented` 结构化错误；`acp_create_task` 与 `acp_follow_up` 已由 Issue #5 接入业务实现，其余工具沿用默认 handler。
+- `tools/call`：统一校验入参；校验失败返回 `invalid_params` 或专用错误码，校验通过后调用业务 handler。Issue #2 的默认 handler 返回 `not_implemented` 结构化错误；`acp_create_task` 与 `acp_follow_up` 由 Issue #5 接入业务实现，`acp_get_status`、`acp_list_events` 与 `acp_wait` 由 Issue #7 接入，其余工具沿用默认 handler。
 
 所有工具结果使用统一对象：成功为 `{ "ok": true, ... }`；失败为 `{ "ok": false, "error": { "code", "message", "retryable", "details" } }`。MCP 响应同时提供 `content[0].text`（JSON 文本）与 `structuredContent`，失败时 `isError: true`。
 

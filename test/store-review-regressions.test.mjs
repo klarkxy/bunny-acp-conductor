@@ -646,7 +646,8 @@ test("event retention rewrite stays ordered with superseded task cleanup", async
     store.applyEventRetention(oldTask.task.task_id),
     store.purgeSupersededTasks({ now: "2026-12-19T07:00:00.000Z" })
   ]);
-  assert.equal(retentionResult.trimmed, 4);
+  assert.equal(retentionResult.trimmed, 0);
+  assert.equal(retentionResult.kept, 2);
   assert.deepEqual(purgeResult.removed_task_ids, [oldTask.task.task_id]);
   assert.equal(store.getTask(oldTask.task.task_id), null);
   assert.equal(fs.existsSync(eventFile), false);

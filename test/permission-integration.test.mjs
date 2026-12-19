@@ -115,8 +115,12 @@ test("runtime enforces the profile allowlist, default deny, and persists redacte
   await waitFor(() => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 2, {
     description: "two permission audit events"
   });
-  const events = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision");
-  assert.deepEqual(events.map((event) => event.seq), [1, 2]);
+  const allEvents = readTaskEvents(dataDir, created.task_id);
+  assert.deepEqual(allEvents.map((event) => event.seq), allEvents.map((_, index) => index + 1));
+  assert.ok(allEvents.some((event) => event.type === "tool_call"), "normalized session updates share the same event stream");
+  const events = allEvents.filter((event) => event.type === "permission_decision");
+  assert.equal(events.length, 2);
+  assert.ok(events[0].seq < events[1].seq);
   for (const event of events) {
     assert.equal(event.turn_id, created.turn_id);
     assert.equal(event.payload.task_id, created.task_id);
@@ -740,7 +744,7 @@ test("runtime applies config settings max_event_bytes and max_events_per_task on
       allow: [{ id: "read-workspace", tool_kinds: ["read", "search"], path_prefixes: [workspace] }]
     }
   });
-  writeConfig(dataDir, [profile], { max_event_bytes: 256, max_events_per_task: 7 });
+  writeConfig(dataDir, [profile], { max_event_bytes: 512, max_events_per_task: 7 });
   const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
   t.after(async () => {
     await runtime.close();
@@ -748,7 +752,7 @@ test("runtime applies config settings max_event_bytes and max_events_per_task on
   });
 
   const opened = await runtime.open();
-  assert.equal(opened.getRetentionPolicy().max_event_bytes, 256);
+  assert.equal(opened.getRetentionPolicy().max_event_bytes, 512);
   assert.equal(opened.getRetentionPolicy().max_events_per_task, 7);
 
   const created = await runtime.handlers.acp_create_task(createArgs(workspace));
@@ -758,10 +762,10 @@ test("runtime applies config settings max_event_bytes and max_events_per_task on
     description: "settings create turn completion"
   });
   const stateOnDisk = JSON.parse(fs.readFileSync(path.join(dataDir, "store", "state.json"), "utf8"));
-  assert.equal(stateOnDisk.retention.max_event_bytes, 256);
+  assert.equal(stateOnDisk.retention.max_event_bytes, 512);
   assert.equal(stateOnDisk.retention.max_events_per_task, 7);
   const retentionAfterCreate = runtime.store.getRetentionPolicy();
-  assert.equal(retentionAfterCreate.max_event_bytes, 256);
+  assert.equal(retentionAfterCreate.max_event_bytes, 512);
   assert.equal(retentionAfterCreate.max_events_per_task, 7);
 
   await waitFor(
@@ -776,7 +780,7 @@ test("runtime applies config settings max_event_bytes and max_events_per_task on
   const rawLines = fs.readFileSync(path.join(dataDir, "store", "events", `${created.task_id}.jsonl`), "utf8")
     .split(/\r?\n/)
     .filter((line) => line.trim() !== "");
-  for (const line of rawLines) assert.ok(Buffer.byteLength(line, "utf8") <= 256);
+  for (const line of rawLines) assert.ok(Buffer.byteLength(line + "\n", "utf8") <= 512);
 
   writeConfig(dataDir, [profile], { max_event_bytes: 512, max_events_per_task: 9 });
   const followed = await runtime.handlers.acp_follow_up({
@@ -800,7 +804,9 @@ test("runtime applies config settings max_event_bytes and max_events_per_task on
 test("runtime rejects out-of-range config settings on open and before creating tasks or spawning agents", async (t) => {
   const cases = [
     { settings: { max_event_bytes: 16 * 1024 * 1024 + 1 }, expectedPath: "$.settings.max_event_bytes" },
-    { settings: { max_events_per_task: 1000001 }, expectedPath: "$.settings.max_events_per_task" }
+    { settings: { max_event_bytes: 511 }, expectedPath: "$.settings.max_event_bytes" },
+    { settings: { max_events_per_task: 1000001 }, expectedPath: "$.settings.max_events_per_task" },
+    { settings: { max_events_per_task: -1 }, expectedPath: "$.settings.max_events_per_task" }
   ];
   for (const entry of cases) {
     const { root, workspace, dataDir } = setupRoot();

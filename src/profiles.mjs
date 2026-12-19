@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ERROR_CODES, createError, isPlainObject } from "./errors.mjs";
+import { EVENT_RETENTION_LIMITS } from "./limits.mjs";
 
 export const CONFIG_SCHEMA_VERSION = 1;
 export const PROFILE_ID_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
@@ -359,16 +360,17 @@ function validateSettings(raw, errors) {
   for (const key of Object.keys(DEFAULT_SETTINGS)) {
     if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
     const value = raw[key];
+    if (Object.prototype.hasOwnProperty.call(EVENT_RETENTION_LIMITS, key)) {
+      const limits = EVENT_RETENTION_LIMITS[key];
+      if (typeof value !== "number" || !Number.isInteger(value) || value < limits.min || value > limits.max) {
+        errors.push({ path: `$.settings.${key}`, message: `must be an integer between ${limits.min} and ${limits.max}` });
+        continue;
+      }
+      settings[key] = value;
+      continue;
+    }
     if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
       errors.push({ path: `$.settings.${key}`, message: "must be a positive integer" });
-      continue;
-    }
-    if (key === "max_event_bytes" && value > 16 * 1024 * 1024) {
-      errors.push({ path: "$.settings.max_event_bytes", message: "must be between 1 and 16777216" });
-      continue;
-    }
-    if (key === "max_events_per_task" && value > 1000000) {
-      errors.push({ path: "$.settings.max_events_per_task", message: "must be between 1 and 1000000" });
       continue;
     }
     if (key === "result_page_max_chars" && value > 60000) {

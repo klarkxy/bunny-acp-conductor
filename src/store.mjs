@@ -205,7 +205,7 @@ async function scanEventLogFile(file, taskId) {
     raw = await fsp.readFile(file, "utf8");
   } catch (error) {
     if (error && error.code === "ENOENT") {
-      return { exists: false, size: 0, maxSeq: 0, lastTs: null, valid: true, needsNewline: false, hasTrailingBlankLines: false };
+      return { exists: false, size: 0, events: [], maxSeq: 0, lastTs: null, valid: true, needsNewline: false, hasTrailingBlankLines: false };
     }
     throw new StoreError(STORE_ERROR_CODES.IO, `Unable to read event log for task ${taskId}: ${error.message}`, {
       retryable: false,
@@ -221,6 +221,7 @@ async function scanEventLogFile(file, taskId) {
   let lastTs = null;
   let previousSeq = 0;
   let valid = true;
+  const events = [];
   for (let index = 0; index < end; index += 1) {
     const line = lines[index];
     if (line.trim() === "") {
@@ -240,6 +241,7 @@ async function scanEventLogFile(file, taskId) {
     previousSeq = parsed.seq;
     maxSeq = parsed.seq;
     lastTs = typeof parsed.ts === "string" && validateIsoTimestamp(parsed.ts) ? parsed.ts : null;
+    events.push(parsed);
   }
   let hasTrailingBlankLines = false;
   if (raw.length > 0) {
@@ -255,12 +257,32 @@ async function scanEventLogFile(file, taskId) {
   return {
     exists: true,
     size,
+    events,
     maxSeq,
     lastTs,
     valid,
     needsNewline: raw.length > 0 && !raw.endsWith("\n"),
     hasTrailingBlankLines
   };
+}
+
+function serializeEventLine(event) {
+  return `${JSON.stringify(event)}\n`;
+}
+
+function defaultEventFields(event) {
+  const normalized = {
+    seq: event.seq,
+    ts: typeof event.ts === "string" ? event.ts : null,
+    turn_id: typeof event.turn_id === "string" ? event.turn_id : null,
+    type: typeof event.type === "string" ? event.type : "unknown_update",
+    payload: event.payload === undefined ? null : event.payload,
+    replay: event.replay === true,
+    late: event.late === true,
+    truncated: event.truncated === true,
+    unknown: event.unknown === true
+  };
+  return clone(normalized);
 }
 
 function validateStateDocument(state) {
@@ -330,6 +352,7 @@ export class ConductorStore {
   #lockTimeoutMs;
   #lockPollMs;
   #defaultRetention;
+  #onChange;
 
   constructor(options = {}) {
     this.#options = options;
@@ -342,6 +365,7 @@ export class ConductorStore {
     this.#lockTimeoutMs = Number.isInteger(options.lockTimeoutMs) ? options.lockTimeoutMs : 10000;
     this.#lockPollMs = Number.isInteger(options.lockPollMs) ? options.lockPollMs : 15;
     this.#defaultRetention = { ...DEFAULT_RETENTION_POLICY };
+    this.#onChange = typeof options.onChange === "function" ? options.onChange : null;
   }
 
   get dataDir() {
@@ -533,11 +557,21 @@ export class ConductorStore {
         draft.updated_at = this.#now();
         await atomicWriteFile(this.#paths.state, serializeState(draft));
         this.#state = draft;
+        this.#notifyChange(null);
         return result;
       } finally {
         await release();
       }
     });
+  }
+
+  #notifyChange(taskId) {
+    if (typeof this.#onChange !== "function") return;
+    try {
+      this.#onChange(taskId ?? null);
+    } catch {
+      // Change observers must not break store transactions.
+    }
   }
 
   #currentState() {
@@ -748,17 +782,23 @@ export class ConductorStore {
   async appendEvent({ task_id, turn_id = null, type, payload = {}, replay = false, late = false, unknown = false } = {}) {
     this.#assertOpen();
     const errors = [];
-    if (typeof task_id !== "string" || task_id === "") {
-      errors.push({ path: "$.task_id", message: "must be a non-empty string" });
+    if (typeof task_id !== "string" || task_id.length < 1 || task_id.length > 256 || CONTROL_CHARS.test(task_id)) {
+      errors.push({ path: "$.task_id", message: "must be a non-empty string of at most 256 characters without control characters" });
     }
-    if (turn_id !== null && turn_id !== undefined && (typeof turn_id !== "string" || turn_id === "")) {
-      errors.push({ path: "$.turn_id", message: "must be a non-empty string or null" });
+    if (turn_id !== null && (typeof turn_id !== "string" || turn_id.length < 1 || turn_id.length > 256 || CONTROL_CHARS.test(turn_id))) {
+      errors.push({ path: "$.turn_id", message: "must be a non-empty string of at most 256 characters without control characters or null" });
     }
-    if (typeof type !== "string" || type.length === 0 || type.length > 128 || CONTROL_CHARS.test(type)) {
+    if (typeof type !== "string" || type.trim() === "" || type.length > 128 || CONTROL_CHARS.test(type)) {
       errors.push({ path: "$.type", message: "must be a non-empty string of at most 128 characters without control characters" });
     }
     if (!isPlainObject(payload)) {
       errors.push({ path: "$.payload", message: "must be an object" });
+    } else {
+      try {
+        JSON.stringify(payload);
+      } catch {
+        errors.push({ path: "$.payload", message: "must be JSON-serializable" });
+      }
     }
     for (const [field, value] of [["replay", replay], ["late", late], ["unknown", unknown]]) {
       if (typeof value !== "boolean") errors.push({ path: `$.${field}`, message: "must be a boolean" });
@@ -768,11 +808,13 @@ export class ConductorStore {
     return this.#enqueue(async () => {
       const release = await this.#acquireStateLock();
       let eventFile = null;
+      let appended = false;
       let previousSize = null;
       try {
         const draft = await this.#readStateFile();
         const task = this.#requireTask(draft, task_id);
-        const normalizedTurnId = turn_id ?? null;
+        let normalizedTurnId = turn_id;
+        let effectiveLate = late === true;
         if (normalizedTurnId !== null) {
           const turn = draft.turns[normalizedTurnId];
           if (!turn || turn.task_id !== task_id) {
@@ -781,7 +823,12 @@ export class ConductorStore {
               "Event input is invalid."
             );
           }
+          if (TURN_TERMINAL_PHASES.has(turn.phase) || isTerminalTaskStatus(task.status)) {
+            effectiveLate = true;
+            normalizedTurnId = null;
+          }
         }
+        if (effectiveLate) normalizedTurnId = null;
         try {
           eventFile = this.#paths.eventsFile(task_id);
         } catch (error) {
@@ -796,8 +843,7 @@ export class ConductorStore {
           );
         }
         previousSize = summary.size;
-        // Reconcile with the event file tail so a crash between append and state write never reuses a sequence number.
-        const seq = Math.max(task.last_event_seq, summary.maxSeq) + 1;
+        const seq = Math.max(task.last_event_seq ?? 0, summary.maxSeq) + 1;
         const ts = this.#now();
         const maxEventBytes = Number.isInteger(draft.retention?.max_event_bytes)
           ? draft.retention.max_event_bytes
@@ -808,45 +854,84 @@ export class ConductorStore {
           turn_id: normalizedTurnId,
           type,
           payload: clone(payload),
-          replay,
-          late,
+          replay: replay === true,
+          late: effectiveLate,
           truncated: false,
-          unknown
+          unknown: unknown === true
         };
-        const buildLine = () => `${summary.needsNewline ? "\n" : ""}${JSON.stringify(event)}\n`;
-        let line;
-        try {
-          line = buildLine();
-        } catch {
-          throw validationError([{ path: "$.payload", message: "must be JSON-serializable" }], "Event input is invalid.");
-        }
+        let line = serializeEventLine(event);
         if (Buffer.byteLength(line, "utf8") > maxEventBytes) {
           event.payload = { truncated: true };
           event.truncated = true;
-          line = buildLine();
+          line = serializeEventLine(event);
+          if (Buffer.byteLength(line, "utf8") > maxEventBytes) {
+            throw validationError(
+              [{ path: "$.type", message: `event envelope exceeds max_event_bytes (${maxEventBytes}) even with a truncated payload` }],
+              "Event input is invalid."
+            );
+          }
         }
-        try {
-          await fsp.appendFile(eventFile, line, "utf8");
-        } catch (error) {
-          throw new StoreError(STORE_ERROR_CODES.IO, `Unable to append event log for task ${task_id}: ${error.message}`, {
-            retryable: false,
-            details: { task_id }
-          });
+        const maxEvents = Number.isInteger(draft.retention?.max_events_per_task)
+          ? draft.retention.max_events_per_task
+          : DEFAULT_RETENTION_POLICY.max_events_per_task;
+        const shouldKeep = maxEvents > 0;
+        if (shouldKeep) {
+          const text = `${summary.needsNewline ? "\n" : ""}${line}`;
+          try {
+            const handle = await fsp.open(eventFile, "a");
+            try {
+              await handle.writeFile(text, "utf8");
+              await handle.sync();
+            } finally {
+              await handle.close();
+            }
+          } catch (error) {
+            throw new StoreError(STORE_ERROR_CODES.IO, `Unable to append event log for task ${task_id}: ${error.message}`, {
+              retryable: false,
+              details: { task_id }
+            });
+          }
+          appended = true;
+        }
+        let rewriteText = null;
+        let earliest;
+        if (!shouldKeep) {
+          rewriteText = "";
+          earliest = seq + 1;
+        } else {
+          const allEvents = [...summary.events, event];
+          if (allEvents.length > maxEvents) {
+            const kept = allEvents.slice(allEvents.length - maxEvents);
+            earliest = kept.length > 0 ? kept[0].seq : seq + 1;
+            rewriteText = kept.map((entry) => serializeEventLine(entry)).join("");
+          } else {
+            earliest = Number.isInteger(task.earliest_available_seq) && task.earliest_available_seq >= 1
+              ? task.earliest_available_seq
+              : (summary.events.length > 0 ? summary.events[0].seq : seq);
+          }
         }
         task.last_event_seq = seq;
         task.last_event_at = ts;
-        draft.updated_at = this.#now();
+        task.earliest_available_seq = earliest;
+        task.updated_at = ts;
+        draft.updated_at = ts;
         try {
           await atomicWriteFile(this.#paths.state, serializeState(draft));
+          this.#state = draft;
         } catch (error) {
-          try {
-            await fsp.truncate(eventFile, previousSize);
-          } catch {
-            // Restoring the event file is best effort; the state file keeps the old sequence.
+          if (appended) {
+            try {
+              await fsp.truncate(eventFile, previousSize);
+            } catch {
+              // Restoring the event file is best effort; the state file keeps the old sequence.
+            }
           }
           throw error;
         }
-        this.#state = draft;
+        if (rewriteText !== null) {
+          await atomicWriteFile(eventFile, rewriteText);
+        }
+        this.#notifyChange(task_id);
         return clone(event);
       } finally {
         await release();
@@ -897,6 +982,57 @@ export class ConductorStore {
         if (predicate === null || predicate(payload, parsed) === true) return true;
       }
       return false;
+    });
+  }
+
+  async listEvents(taskId, { after_cursor = 0, limit = 100 } = {}) {
+    this.#assertOpen();
+    if (typeof taskId !== "string" || taskId.length < 1 || taskId.length > 256 || CONTROL_CHARS.test(taskId)) {
+      throw validationError([{ path: "$.task_id", message: "must be a non-empty string of at most 256 characters without control characters" }], "Task id is invalid.");
+    }
+    if (!Number.isInteger(after_cursor) || after_cursor < 0) {
+      throw validationError([{ path: "$.after_cursor", message: "must be a non-negative integer" }], "Event cursor is invalid.");
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw validationError([{ path: "$.limit", message: "must be an integer between 1 and 500" }], "Event limit is invalid.");
+    }
+    return this.#enqueue(async () => {
+      const state = this.#currentState();
+      const task = this.#requireTask(state, taskId);
+      let file;
+      try {
+        file = this.#paths.eventsFile(taskId);
+      } catch (error) {
+        throw validationError([{ path: "$.task_id", message: error.message }], "Task id is invalid.");
+      }
+      let raw = null;
+      try {
+        raw = fs.readFileSync(file, "utf8");
+      } catch (error) {
+        if (!error || error.code !== "ENOENT") {
+          throw new StoreError(STORE_ERROR_CODES.IO, `Unable to read event log for task ${taskId}: ${error.message}`, {
+            retryable: false,
+            details: { task_id: taskId }
+          });
+        }
+      }
+      const events = raw === null ? [] : parseEventLines(raw, taskId).events;
+      const earliest = task.earliest_available_seq ?? 1;
+      const gap = after_cursor < earliest - 1;
+      const threshold = gap ? earliest - 1 : after_cursor;
+      const matched = events.filter((event) => event.seq > threshold);
+      const page = matched.slice(0, limit).map(defaultEventFields);
+      const hasMore = matched.length > limit;
+      const nextCursor = page.length > 0 ? page[page.length - 1].seq : after_cursor;
+      return {
+        task_id: task.task_id,
+        events: page,
+        next_cursor: nextCursor,
+        has_more: hasMore,
+        earliest_cursor: earliest,
+        trimmed_before: gap,
+        gap
+      };
     });
   }
 
@@ -1870,6 +2006,7 @@ export class ConductorStore {
 
   async #reconcileEventStateWithLogs(state, timestamp) {
     let reconciled = 0;
+    const rewrites = [];
     for (const task of Object.values(state.tasks)) {
       let file;
       try {
@@ -1879,12 +2016,46 @@ export class ConductorStore {
       }
       const summary = await scanEventLogFile(file, task.task_id);
       if (!summary.exists || !summary.valid || summary.maxSeq <= 0) continue;
-      if (summary.maxSeq > task.last_event_seq) {
+      let changed = false;
+      if (summary.maxSeq > (task.last_event_seq ?? 0)) {
         task.last_event_seq = summary.maxSeq;
         if (typeof summary.lastTs === "string") task.last_event_at = summary.lastTs;
+        changed = true;
+      } else if (
+        typeof summary.lastTs === "string" &&
+        (typeof task.last_event_at !== "string" || Date.parse(summary.lastTs) > Date.parse(task.last_event_at))
+      ) {
+        task.last_event_at = summary.lastTs;
+        changed = true;
+      }
+      const events = summary.events;
+      const maxEvents = state.retention.max_events_per_task ?? DEFAULT_RETENTION_POLICY.max_events_per_task;
+      let earliest = task.earliest_available_seq;
+      if (maxEvents <= 0) {
+        earliest = task.last_event_seq + 1;
+        rewrites.push({ file, text: "" });
+      } else if (events.length > maxEvents) {
+        const kept = events.slice(events.length - maxEvents);
+        earliest = kept[0].seq;
+        rewrites.push({ file, text: kept.map((entry) => serializeEventLine(entry)).join("") });
+      } else {
+        const first = events[0];
+        earliest = Math.max(
+          Number.isInteger(task.earliest_available_seq) ? task.earliest_available_seq : 1,
+          first ? first.seq : 1
+        );
+      }
+      if (task.earliest_available_seq !== earliest) {
+        task.earliest_available_seq = earliest;
+        changed = true;
+      }
+      if (changed) {
         task.updated_at = timestamp;
         reconciled += 1;
       }
+    }
+    for (const rewrite of rewrites) {
+      await atomicWriteFile(rewrite.file, rewrite.text);
     }
     return reconciled;
   }
@@ -2120,10 +2291,22 @@ export class ConductorStore {
 
   async setRetentionPolicy(patch) {
     const normalized = validateRetentionPolicyPatch(patch);
-    return this.#withTransaction((state) => {
+    const result = await this.#withTransaction((state) => {
       state.retention = { ...DEFAULT_RETENTION_POLICY, ...state.retention, ...normalized };
       return clone(state.retention);
     });
+    if (normalized.max_events_per_task !== undefined) {
+      for (const taskId of Object.keys(this.#currentState().tasks)) {
+        let file;
+        try {
+          file = this.#paths.eventsFile(taskId);
+        } catch {
+          continue;
+        }
+        if (fs.existsSync(file)) await this.applyEventRetention(taskId);
+      }
+    }
+    return result;
   }
 
   async applyEventRetention(taskId) {
@@ -2190,6 +2373,7 @@ export class ConductorStore {
           const nextText = kept.length > 0 ? `${kept.map((event) => JSON.stringify(event)).join("\n")}\n` : "";
           await atomicWriteFile(file, nextText);
         }
+        this.#notifyChange(taskId);
         return result;
       } finally {
         await release();

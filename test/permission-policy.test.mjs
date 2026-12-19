@@ -1152,3 +1152,46 @@ test("dispose and closed transports suppress permission writes and permission_re
   assert.equal(eventsC[0].payload.reason, "connection_closed");
   assert.equal(eventsC[0].payload.delivered, false);
 });
+
+test("PermissionController keeps the tool-call cache at 512 LRU entries", async (t) => {
+  const root = createTempDir("bac-perm-lru-");
+  t.after(() => removeTempDir(root));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const inside = path.join(workspace, "notes.txt");
+  fs.writeFileSync(inside, "hello");
+  const controller = new PermissionController({
+    profile: { permission: { default: "deny", allow: [{ id: "read-ws", tool_kinds: ["read"], path_prefixes: [workspace] }] } },
+    taskId: "ct_task-lru",
+    auditSink: async () => {},
+    beforeRespond: () => Promise.resolve()
+  });
+  for (let index = 0; index < 512; index += 1) {
+    controller.observeSessionUpdate("sess-lru", {
+      sessionUpdate: "tool_call",
+      toolCallId: `call-${index}`,
+      kind: "read",
+      locations: [{ path: inside }]
+    });
+  }
+  controller.observeSessionUpdate("sess-lru", {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "call-0",
+    status: "completed"
+  });
+  controller.observeSessionUpdate("sess-lru", {
+    sessionUpdate: "tool_call",
+    toolCallId: "call-512",
+    kind: "read",
+    locations: [{ path: inside }]
+  });
+  const recent = makeContext(951);
+  await controller.handleAgentRequest("session/request_permission", permissionParams("sess-lru", "call-0"), recent.context);
+  assert.deepEqual(recent.outcomes, [{ outcome: { outcome: "selected", optionId: "allow-once-1" } }]);
+  const evicted = makeContext(952);
+  await controller.handleAgentRequest("session/request_permission", permissionParams("sess-lru", "call-1"), evicted.context);
+  assert.deepEqual(evicted.outcomes, [{ outcome: { outcome: "selected", optionId: "reject-once-1" } }]);
+  const newest = makeContext(953);
+  await controller.handleAgentRequest("session/request_permission", permissionParams("sess-lru", "call-512"), newest.context);
+  assert.deepEqual(newest.outcomes, [{ outcome: { outcome: "selected", optionId: "allow-once-1" } }]);
+});

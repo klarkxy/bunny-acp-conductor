@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isPlainObject } from "../errors.mjs";
+import { EVENT_RETENTION_LIMITS } from "../limits.mjs";
 import { validationError } from "./errors.mjs";
 
 export const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
@@ -538,8 +539,18 @@ export function validateRetentionPolicyPatch(patch) {
       pushError(errors, `$.${key}`, "is not a supported retention policy field");
     }
   }
-  integerRange("max_events_per_task", 0, 1000000, false);
-  integerRange("max_event_bytes", 1, 16 * 1024 * 1024, false);
+  integerRange(
+    "max_events_per_task",
+    EVENT_RETENTION_LIMITS.max_events_per_task.min,
+    EVENT_RETENTION_LIMITS.max_events_per_task.max,
+    false
+  );
+  integerRange(
+    "max_event_bytes",
+    EVENT_RETENTION_LIMITS.max_event_bytes.min,
+    EVENT_RETENTION_LIMITS.max_event_bytes.max,
+    false
+  );
   integerRange("superseded_task_retention_ms", 0, Number.MAX_SAFE_INTEGER, true);
   integerRange("result_retention_ms", 0, Number.MAX_SAFE_INTEGER, true);
   if (errors.length > 0) throw validationError(errors, "Retention policy is invalid.");

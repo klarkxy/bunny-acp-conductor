@@ -49,7 +49,7 @@
 | `allow[].path_prefixes` | 可选，非空绝对路径数组，无控制字符。 |
 
 - 每条规则至少定义 `tool_kinds` 或 `path_prefixes` 之一；未知字段、未知 kind、重复 ID、相对路径、空数组都会在配置校验阶段报错。
-- `config.json` 顶层 `settings.max_event_bytes`（1–16,777,216）与 `settings.max_events_per_task`（1–1,000,000）同样在配置校验阶段检查范围；通过后由运行时同步到 store 的 `retention`，作用于后续 `appendEvent()` 的单事件截断与保留策略。
+- `config.json` 顶层 `settings.max_event_bytes`（512–16,777,216）与 `settings.max_events_per_task`（0–1,000,000，`0` 表示保留窗口为空）在配置校验阶段检查范围，与 store `retention` 共用 `src/limits.mjs`；通过后由运行时在 `open()`、`acp_create_task`、`acp_follow_up` 同步到 store 的 `retention`，作用于后续 `appendEvent()` 的最终 JSONL 行字节上限与保留策略。
 - `validateConfig()` / `loadConfigFile()` 在 `acp_create_task`、`acp_follow_up` 启动连接前完成校验，失败返回 `invalid_params`，`details.reason = "config_invalid"`，`details.errors` 给出精确路径（例如 `$.profiles[0].permission.default`），此过程不启动外部 Agent 子进程。
 - `PermissionController` / `PermissionPolicy` 构造时再次执行同一校验，直接使用模块 API 时非法配置同样得到 `invalid_params`。
 - 示例见仓库根目录 `config.example.json`。
@@ -58,7 +58,7 @@
 
 权限请求到达后立即独立评估并响应，不存在等待人工审批的中间状态，也不引入 `needs_input` 状态。
 
-1. **缓存要求**：`session/update` 中 `tool_call` 与 `tool_call_update` 的 `toolCallId`、`kind`、`title`、`locations` 按会话缓存（LRU 上限 512 条，缓存键使用无碰撞的二元组编码）。缓存只在当前 turn 内有效：`beginTurn(sessionId)` 清空该会话的全部 tool call 缓存，旧 turn 的 `toolCallId` 进入新 turn 后按缓存缺失处理；`replay=true` 的重放更新不写入缓存。权限请求的 `toolCallId` 未出现在当前 turn 缓存中时直接按 `default_deny` 拒绝（审计 `reason: "cache_miss"`），请求自身携带的 `kind` / `locations` 不能绕过缓存要求。
+1. **缓存要求**：`session/update` 中 `tool_call` 与 `tool_call_update` 的 `toolCallId`、`kind`、`title`、`locations` 按会话缓存（LRU 上限 512 条，缓存键使用无碰撞的二元组编码）。缓存只在当前 turn 内有效：`beginTurn(sessionId)` 清空该会话的全部 tool call 缓存，旧 turn 的 `toolCallId` 进入新 turn 后按缓存缺失处理；`replay=true` 的重放更新不写入缓存。权限请求的 `toolCallId` 未出现在当前 turn 缓存中时直接按 `default_deny` 拒绝（审计 `reason: "cache_miss"`），请求自身携带的 `kind` / `locations` 不能绕过缓存要求。该缓存是首版唯一的工具调用缓存；每个任务连接各自持有独立的 `PermissionController`（跨任务隔离），Issue #7 的状态事件归一化只生成工具调用事件摘要，不维护第二份缓存。
 2. **字段合并**：缓存命中后，工具类型取缓存与请求中出现的所有 `kind`（任一不在规则内即不命中）；显式出现但非法的 `kind`（数字、空串、超过 64 字符、`null` 或其他非字符串）在权限请求或 `tool_call` / `tool_call_update` 中都会把该缓存的 `kindValid` 置为 false，并以 `default_deny` / `reason: "invalid_kind"` 拒绝，不再沿用旧缓存的合法 kind。路径取缓存与请求中所有 location 的并集，任一 location 字段不是数组、条目格式非法、为相对路径或位于规则前缀之外即不命中。
 3. **维度为 AND**：规则同时定义 `tool_kinds` 与 `path_prefixes` 时两者都必须命中；只定义 `tool_kinds` 的规则按类型匹配，只定义 `path_prefixes` 的规则按路径匹配（仍需缓存命中且 locations 非空）。
 4. **路径解析**：前缀与 location 都按原始路径逐段解析（不做会折叠 `..` 的词法规范化）：遇到符号链接时按链接目标继续解析，`link/..` 中的 `..` 作用于链接目标目录；不含符号链接的缺失尾段按词法保留，用于尚不存在的目标路径；悬空符号链接、缺失符号链接目标、符号链接环、缺失组件后的 `..` 及无法检查的路径一律 fail-closed。目录前缀含不可解析路径时该规则不参与命中。解析结果按目录边界比较（`/ws` 不匹配 `/ws-evil`）；Windows 与 macOS 大小写不敏感，Linux 大小写敏感。
@@ -137,7 +137,7 @@
 
 ### 存储约定
 
-`appendEvent({ task_id, turn_id, type, payload, replay, late, unknown })` 在进程内队列与 `.state.lock` 内执行：读取状态与事件文件末尾，按 `seq = max(last_event_seq, 事件文件最后合法 seq) + 1` 分配序号（保证崩溃后序号永不复用），追加一行 JSONL、更新任务 `last_event_seq` / `last_event_at` 并原子写回状态文件。状态写回失败时尽力把事件文件截回追加前长度，避免 `seq` 与文件内容不一致；事件文件存在非法行、乱序或尾部空行时拒绝追加并返回 `store_corrupt`。启动恢复 `recoverOnStartup()` 在清理不完整尾行后对账每个任务的事件文件与状态，把落后于事件文件尾部的 `last_event_seq` / `last_event_at` 校正并持久化，报告字段 `reconciled_event_sequences` 给出校正任务数。单条事件序列化后超过 `settings.max_event_bytes` 时把 `payload` 替换为 `{ "truncated": true }` 并置 `truncated: true`；`settings.max_event_bytes` 与 `settings.max_events_per_task` 在 runtime `open()`、`acp_create_task`、`acp_follow_up` 时从 `config.json` 同步到 store `retention`（值未变化时跳过写盘），非法范围在配置校验阶段返回 `invalid_params` / `config_invalid` 且不创建任务或启动子进程。`taskHasEvent({ task_id, type, predicate })` 在与写入相同的进程内队列中只读扫描该任务事件日志，用于 `unsupported_client_request` 等幂等查询。事件保留窗口裁剪、`acp_list_events` 查询与 `session/update` 全量归一化由 Issue #7 继续接入；本接口只定义追加、启动对账、幂等查询与单事件截断。
+`appendEvent({ task_id, turn_id, type, payload, replay, late, unknown })` 在进程内队列与 `.state.lock` 内执行：读取状态与事件文件末尾，按 `seq = max(last_event_seq, 事件文件最后合法 seq) + 1` 分配序号（保证崩溃后序号永不复用），追加一行 JSONL、更新任务 `last_event_seq` / `last_event_at` / `earliest_available_seq` 并原子写回状态文件。状态写回失败时尽力把事件文件截回追加前长度，避免 `seq` 与文件内容不一致；事件文件存在非法行、乱序或尾部空行时拒绝追加并返回 `store_corrupt`。显式 `turn_id: null` 保留空归属，`late: true` 或指向已终态 turn/任务的事件强制 `turn_id: null` 并置 `late: true`；非空 `turn_id` 必须属于该任务。最终序列化 JSONL 行（含结尾换行）超过 `settings.max_event_bytes`（合法范围 512–16,777,216）时把 `payload` 替换为 `{ "truncated": true }` 并置 `truncated: true`，替换后仍超限则拒绝写入；`settings.max_events_per_task`（合法范围 0–1,000,000，`0` 表示空窗口）超限时裁剪最早连续前缀并推进 `earliest_available_seq`，降低保留策略时立即重新裁剪已有事件文件。`settings.max_event_bytes` 与 `settings.max_events_per_task` 在 runtime `open()`、`acp_create_task`、`acp_follow_up` 时从 `config.json` 同步到 store `retention`（值未变化时跳过写盘），两侧共享 `src/limits.mjs` 边界，非法范围在配置校验阶段返回 `invalid_params` / `config_invalid` 且不创建任务或启动子进程。`taskHasEvent({ task_id, type, predicate })` 在与写入相同的进程内队列中只读扫描该任务事件日志，用于 `unsupported_client_request` 等幂等查询。启动恢复 `recoverOnStartup()` 在清理不完整尾行后通过单一 `#reconcileEventStateWithLogs()` 对账每个任务的事件文件与状态：校正落后于事件文件尾部的 `last_event_seq` / `last_event_at`、对账 `earliest_available_seq` 并按 `max_events_per_task` 重新裁剪连续后缀，报告字段 `reconciled_event_sequences` 给出发生校正的任务数；保留窗口查询、游标 gap 与 `session/update` 全量归一化由 Issue #7 提供，见 [status-events.md](./status-events.md)。
 
 ## 风险说明与已知限制
 

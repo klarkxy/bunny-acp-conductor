@@ -227,7 +227,7 @@ export class JsonRpcTransport {
     });
   }
 
-  async startRequest(method, params, { timeoutMs = this._requestTimeoutMs, phase = null, beforeWrite = null, deadlineAt = null } = {}) {
+  async startRequest(method, params, { timeoutMs = this._requestTimeoutMs, phase = null, beforeWrite = null, deadlineAt = null, onSyncResult = null } = {}) {
     if (this._closed) throw this._closedError(phase, method);
     if (typeof method !== "string" || method.length === 0) {
       throw new AcpError(createError(
@@ -253,7 +253,8 @@ export class JsonRpcTransport {
       phase,
       resolve: resolveResponse,
       reject: rejectResponse,
-      timer: null
+      timer: null,
+      onSyncResult: typeof onSyncResult === "function" ? onSyncResult : null
     };
     if (timeout !== null) {
       pending.timer = setTimeout(() => {
@@ -325,7 +326,7 @@ export class JsonRpcTransport {
     }
   }
 
-  request(method, params, { timeoutMs = this._requestTimeoutMs, phase = null } = {}) {
+  request(method, params, { timeoutMs = this._requestTimeoutMs, phase = null, onSyncResult = null } = {}) {
     return new Promise((resolve, reject) => {
       if (this._closed) {
         reject(this._closedError(phase, method));
@@ -348,7 +349,8 @@ export class JsonRpcTransport {
         phase,
         resolve,
         reject,
-        timer: null
+        timer: null,
+        onSyncResult: typeof onSyncResult === "function" ? onSyncResult : null
       };
       if (timeout !== null) {
         pending.timer = setTimeout(() => {
@@ -516,6 +518,17 @@ export class JsonRpcTransport {
     }
   }
 
+  _invokeSyncResult(pending, outcome) {
+    if (!pending || typeof pending.onSyncResult !== "function") return;
+    try {
+      pending.onSyncResult(outcome.ok === true
+        ? Object.freeze({ ok: true, result: outcome.result })
+        : Object.freeze({ ok: false, error: outcome.error }));
+    } catch (error) {
+      this.reportProtocolIssue("sync_result_hook_error", error instanceof Error ? error.message : String(error));
+    }
+  }
+
   _handleLine(line) {
     if (typeof line !== "string" || line.trim() === "") return;
     let message;
@@ -559,6 +572,7 @@ export class JsonRpcTransport {
       if (pending.timer !== null) clearTimeout(pending.timer);
       this._pending.delete(id);
       if (hasError) {
+        this._invokeSyncResult(pending, { ok: false, error: message.error });
         const structured = classifyJsonRpcError(message.error, {
           phase: pending.phase,
           method: pending.method,
@@ -566,6 +580,7 @@ export class JsonRpcTransport {
         });
         pending.reject(asAcpError(structured));
       } else {
+        this._invokeSyncResult(pending, { ok: true, result: message.result });
         pending.resolve(message.result);
       }
       return;

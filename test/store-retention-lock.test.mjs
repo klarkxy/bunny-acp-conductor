@@ -304,20 +304,21 @@ test("event retention trims the oldest contiguous prefix and advances earliest_a
   fs.writeFileSync(file, eventLines(10));
 
   await store.setRetentionPolicy({ max_events_per_task: 3 });
-  const first = await store.applyEventRetention(taskId);
-  assert.deepEqual(first, {
-    task_id: taskId,
-    trimmed: 7,
-    kept: 3,
-    earliest_available_seq: 8,
-    last_event_seq: 10,
-    discarded_trailing: 0
-  });
+  // Lowering the retention limit immediately re-applies to existing event logs.
   const keptLines = fs.readFileSync(file, "utf8").trim().split(/\r?\n/).map((line) => JSON.parse(line));
   assert.deepEqual(keptLines.map((event) => event.seq), [8, 9, 10]);
   assert.equal(store.getTask(taskId).earliest_available_seq, 8);
   assert.equal(store.getTask(taskId).last_event_seq, 10);
   assert.equal(JSON.parse(fs.readFileSync(store.paths.state, "utf8")).tasks[taskId].earliest_available_seq, 8);
+  const first = await store.applyEventRetention(taskId);
+  assert.deepEqual(first, {
+    task_id: taskId,
+    trimmed: 0,
+    kept: 3,
+    earliest_available_seq: 8,
+    last_event_seq: 10,
+    discarded_trailing: 0
+  });
 
   const second = await store.applyEventRetention(taskId);
   assert.equal(second.trimmed, 0);
@@ -332,12 +333,13 @@ test("event retention trims the oldest contiguous prefix and advances earliest_a
   assert.equal(fs.readFileSync(file, "utf8").trim().split(/\r?\n/).length, 3);
 
   await store.setRetentionPolicy({ max_events_per_task: 0 });
+  assert.equal(store.getTask(taskId).earliest_available_seq, 11);
+  assert.equal(fs.readFileSync(file, "utf8"), "");
   const emptied = await store.applyEventRetention(taskId);
-  assert.equal(emptied.trimmed, 3);
+  assert.equal(emptied.trimmed, 0);
   assert.equal(emptied.kept, 0);
   assert.equal(emptied.earliest_available_seq, 11);
   assert.equal(emptied.last_event_seq, 10);
-  assert.equal(fs.readFileSync(file, "utf8"), "");
 
   // a corrupt middle line is rejected without changing task state or the file
   fs.writeFileSync(file, [
@@ -465,7 +467,7 @@ test("runRetention applies event trimming, superseded cleanup and result pruning
   const report = await store.runRetention({ now: "2026-12-19T06:00:00.000Z" });
   assert.equal(report.events.length, 2);
   const currentEvents = report.events.find((entry) => entry.task_id === superseded.task.task_id);
-  assert.equal(currentEvents.trimmed, 6);
+  assert.equal(currentEvents.trimmed, 0);
   assert.equal(currentEvents.kept, 2);
   assert.equal(currentEvents.earliest_available_seq, 7);
   assert.deepEqual(report.superseded_tasks.removed_task_ids, [oldTask.task.task_id]);

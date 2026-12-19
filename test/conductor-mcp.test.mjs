@@ -206,6 +206,97 @@ test("stdio MCP server exposes acp_create_task and acp_follow_up through the con
     description: "MCP-followed turn to complete"
   });
 
+  server.send({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: {
+      name: "acp_get_status",
+      arguments: { task_id: created.task_id, bunny_item_id: "item-mcp", bunny_task_id: "task-mcp" }
+    }
+  });
+  const statusResponse = await server.waitForId(4);
+  assert.equal(statusResponse.result.isError, false, JSON.stringify(statusResponse));
+  const status = statusResponse.result.structuredContent;
+  assert.equal(status.ok, true);
+  assert.equal(status.status, "completed");
+  assert.equal(status.prompt_delivered, true);
+  assert.equal(status.external_session_id, created.external_session_id);
+  assert.equal(status.current_turn.turn_id, followed.turn_id);
+  assert.equal(status.current_turn.phase, "completed");
+  assert.equal(status.last_event_seq, 4);
+
+  server.send({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "tools/call",
+    params: {
+      name: "acp_list_events",
+      arguments: { task_id: created.task_id, after_cursor: 0, limit: 100 }
+    }
+  });
+  const eventsResponse = await server.waitForId(5);
+  assert.equal(eventsResponse.result.isError, false, JSON.stringify(eventsResponse));
+  const eventsPayload = eventsResponse.result.structuredContent;
+  assert.equal(eventsPayload.ok, true);
+  assert.deepEqual(eventsPayload.events.map((event) => event.seq), [1, 2, 3, 4]);
+  assert.deepEqual(eventsPayload.events.map((event) => event.type), [
+    "agent_message_chunk",
+    "tool_call",
+    "agent_message_chunk",
+    "tool_call"
+  ]);
+  assert.equal(eventsPayload.events[0].payload.content.text, "hello from fake agent");
+  assert.equal(eventsPayload.events[2].turn_id, followed.turn_id);
+  assert.equal(eventsPayload.next_cursor, 4);
+  assert.equal(eventsPayload.has_more, false);
+  assert.equal(eventsPayload.gap, false);
+
+  server.send({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "tools/call",
+    params: {
+      name: "acp_list_events",
+      arguments: { task_id: created.task_id, after_cursor: 2, limit: 10 }
+    }
+  });
+  const pageResponse = await server.waitForId(6);
+  assert.equal(pageResponse.result.isError, false, JSON.stringify(pageResponse));
+  assert.deepEqual(pageResponse.result.structuredContent.events.map((event) => event.seq), [3, 4]);
+  assert.equal(pageResponse.result.structuredContent.next_cursor, 4);
+
+  server.send({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: {
+      name: "acp_wait",
+      arguments: { task_id: created.task_id, after_cursor: 4, timeout_ms: 50 }
+    }
+  });
+  const waitResponse = await server.waitForId(7);
+  assert.equal(waitResponse.result.isError, false, JSON.stringify(waitResponse));
+  const waitPayload = waitResponse.result.structuredContent;
+  assert.equal(waitPayload.ok, true);
+  assert.equal(waitPayload.timed_out, true);
+  assert.equal(waitPayload.changed, false);
+  assert.equal(waitPayload.cursor, 4);
+  assert.equal(waitPayload.status, "completed");
+
+  server.send({
+    jsonrpc: "2.0",
+    id: 8,
+    method: "tools/call",
+    params: {
+      name: "acp_get_status",
+      arguments: { task_id: created.task_id, bunny_item_id: "wrong-item" }
+    }
+  });
+  const mismatchResponse = await server.waitForId(8);
+  assert.equal(mismatchResponse.result.isError, true);
+  assert.equal(mismatchResponse.result.structuredContent.error.code, "task_mapping_mismatch");
+
   const exitCode = await server.stop();
   assert.equal(exitCode, 0, server.getStderr());
   const messages = readTrace(trace);

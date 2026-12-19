@@ -20,6 +20,7 @@ import {
   normalizePrompt,
   validatePromptForCapabilities
 } from "./prompt.mjs";
+import { normalizeSessionUpdate } from "./events.mjs";
 
 const STORE_FIELDS = ["dataDir", "env", "homedir", "now", "ownerLock", "recoverOnOpen", "lockTimeoutMs", "lockPollMs", "retention"];
 
@@ -108,6 +109,7 @@ export class ConductorRuntime {
   #closeRequested = false;
   #inFlight = new Set();
   #background = new Set();
+  #waiters = new Map();
 
   constructor(options = {}) {
     this.#options = isPlainObject(options) ? options : {};
@@ -121,7 +123,10 @@ export class ConductorRuntime {
   get handlers() {
     return {
       acp_create_task: (args) => this.handleCreateTask(args),
-      acp_follow_up: (args) => this.handleFollowUp(args)
+      acp_follow_up: (args) => this.handleFollowUp(args),
+      acp_get_status: (args) => this.#runTool("acp_get_status", args, (value) => this.getStatus(value)),
+      acp_list_events: (args) => this.#runTool("acp_list_events", args, (value) => this.listEvents(value)),
+      acp_wait: (args) => this.#runTool("acp_wait", args, (value) => this.waitForTask(value))
     };
   }
 
@@ -155,6 +160,7 @@ export class ConductorRuntime {
         for (const key of STORE_FIELDS) {
           if (this.#options[key] !== undefined) openOptions[key] = this.#options[key];
         }
+        openOptions.onChange = (taskId) => this.#notifyTaskChange(taskId);
         const store = await openStore(openOptions);
         this.#store = store;
         return store;
@@ -169,6 +175,7 @@ export class ConductorRuntime {
   async close() {
     if (this.#closing) return this.#closing;
     this.#closeRequested = true;
+    this.#wakeAllWaiters();
     this.#closing = (async () => {
       const closeTrackedConnections = async () => {
         const entries = [...this.#connections.values()];
@@ -203,6 +210,70 @@ export class ConductorRuntime {
     return this.#runTool("acp_follow_up", rawArgs, (args) => this.followUp(args));
   }
 
+  async getStatus(args) {
+    this.#assertAcceptingWork();
+    const store = await this.#ensureStore();
+    this.#assertAcceptingWork();
+    const task = this.#requireTaskForRead(store, args);
+    return { ok: true, ...this.#statusSummary(store, task) };
+  }
+
+  async listEvents(args) {
+    this.#assertAcceptingWork();
+    const store = await this.#ensureStore();
+    this.#assertAcceptingWork();
+    this.#requireTaskForRead(store, args);
+    const page = await store.listEvents(args.task_id, {
+      after_cursor: args.after_cursor ?? 0,
+      limit: args.limit ?? 100
+    });
+    return { ok: true, ...page };
+  }
+
+  async waitForTask(args) {
+    this.#assertAcceptingWork();
+    const store = await this.#ensureStore();
+    this.#assertAcceptingWork();
+    const task = this.#requireTaskForRead(store, args);
+    const timeoutMs = args.timeout_ms ?? 15000;
+    const afterCursor = args.after_cursor !== undefined ? args.after_cursor : task.last_event_seq;
+    const initialTurn = task.current_turn_id ? store.getTurn(task.current_turn_id) : null;
+    const baseline = {
+      status: task.status,
+      current_turn_id: task.current_turn_id ?? null,
+      turn_phase: initialTurn?.phase ?? null,
+      prompt_delivered: task.prompt_delivered
+    };
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (this.#closeRequested) throw this.#runtimeClosingError();
+      const freshTask = store.getTask(args.task_id);
+      if (!freshTask) {
+        throw new AcpError(createError(
+          ERROR_CODES.TASK_NOT_FOUND,
+          `Conductor task ${args.task_id} was not found.`,
+          { retryable: false, details: { task_id: args.task_id } }
+        ));
+      }
+      const freshTurn = freshTask.current_turn_id ? store.getTurn(freshTask.current_turn_id) : null;
+      const summary = this.#statusSummary(store, freshTask);
+      const statusChanged =
+        freshTask.status !== baseline.status ||
+        (freshTask.current_turn_id ?? null) !== baseline.current_turn_id ||
+        (freshTurn?.phase ?? null) !== baseline.turn_phase ||
+        freshTask.prompt_delivered !== baseline.prompt_delivered;
+      const hasNewEvents = (freshTask.last_event_seq ?? 0) > afterCursor;
+      if (statusChanged || hasNewEvents) {
+        return { ok: true, timed_out: false, changed: true, cursor: summary.last_event_seq, ...summary };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        return { ok: true, timed_out: true, changed: false, cursor: summary.last_event_seq, ...summary };
+      }
+      await this.#awaitChange(args.task_id, remaining);
+    }
+  }
+
   async #runTool(toolName, rawArgs, fn) {
     if (this.#closeRequested) {
       return { ok: false, error: mapToolError(this.#runtimeClosingError()) };
@@ -230,6 +301,129 @@ export class ConductorRuntime {
 
   #nowIso() {
     return typeof this.#options.now === "function" ? this.#options.now() : new Date().toISOString();
+  }
+
+  #requireTaskForRead(store, args) {
+    const task = store.getTask(args.task_id);
+    if (!task) {
+      throw new AcpError(createError(
+        ERROR_CODES.TASK_NOT_FOUND,
+        `Conductor task ${args.task_id} was not found.`,
+        { retryable: false, details: { task_id: args.task_id } }
+      ));
+    }
+    if (args.bunny_item_id !== undefined && task.bunny_item_id !== args.bunny_item_id) {
+      throw new AcpError(createError(
+        ERROR_CODES.TASK_MAPPING_MISMATCH,
+        "The bunny_item_id does not match the persisted task mapping.",
+        { retryable: false, details: { task_id: task.task_id } }
+      ));
+    }
+    if (args.bunny_task_id !== undefined && task.bunny_task_id !== args.bunny_task_id) {
+      throw new AcpError(createError(
+        ERROR_CODES.TASK_MAPPING_MISMATCH,
+        "The bunny_task_id does not match the persisted task mapping.",
+        { retryable: false, details: { task_id: task.task_id } }
+      ));
+    }
+    return task;
+  }
+
+  #statusSummary(store, task) {
+    const current = task.current_turn_id ? store.getTurn(task.current_turn_id) : null;
+    const binding = store.getBinding(task.task_id);
+    const lastError = task.last_error && typeof task.last_error === "object"
+      ? {
+          code: task.last_error.code,
+          message: task.last_error.message,
+          retryable: task.last_error.retryable === true
+        }
+      : null;
+    let blockingReason = null;
+    if (task.status === "failed") blockingReason = lastError?.code ?? current?.reason ?? "failed";
+    else if (task.status === "unknown") blockingReason = lastError?.code ?? current?.reason ?? "unknown";
+    else if (task.status === "interrupted") blockingReason = lastError?.code ?? current?.reason ?? "interrupted";
+    const currentTurn = current
+      ? {
+          turn_id: current.turn_id,
+          seq: current.seq,
+          phase: current.phase,
+          stop_reason: current.stop_reason,
+          prompt_delivered: current.prompt_delivered,
+          outcome: current.outcome ?? null,
+          forced_cancel: current.forced_cancel ?? null,
+          reason: current.reason ?? null,
+          started_at: current.started_at,
+          finished_at: current.finished_at,
+          error: current.error && typeof current.error === "object"
+            ? {
+                code: current.error.code,
+                message: current.error.message,
+                retryable: current.error.retryable === true
+              }
+            : null
+        }
+      : null;
+    return {
+      task_id: task.task_id,
+      bunny_item_id: task.bunny_item_id,
+      bunny_task_id: task.bunny_task_id,
+      agent_profile_id: task.agent_profile_id,
+      cwd: task.cwd,
+      status: task.status,
+      prompt_delivered: task.prompt_delivered,
+      current_turn: currentTurn,
+      external_session_id: binding?.external_session_id ?? current?.external_session_id ?? null,
+      last_event_seq: task.last_event_seq ?? 0,
+      earliest_cursor: task.earliest_available_seq ?? 1,
+      last_event_at: task.last_event_at ?? null,
+      last_error: lastError,
+      blocking_reason: blockingReason,
+      cancel_requested_at: task.cancel_requested_at ?? null,
+      superseded_by_task_id: task.superseded_by_task_id ?? null,
+      created_at: task.created_at,
+      updated_at: task.updated_at
+    };
+  }
+
+  #notifyTaskChange(taskId) {
+    if (taskId === null || taskId === undefined) {
+      for (const set of this.#waiters.values()) {
+        for (const wake of [...set]) wake();
+      }
+      return;
+    }
+    const set = this.#waiters.get(taskId);
+    if (!set) return;
+    for (const wake of [...set]) wake();
+  }
+
+  #wakeAllWaiters() {
+    this.#notifyTaskChange(null);
+  }
+
+  #awaitChange(taskId, timeoutMs) {
+    if (timeoutMs <= 0) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const wake = () => finish(true);
+      const finish = (changed) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        const set = this.#waiters.get(taskId);
+        if (set) {
+          set.delete(wake);
+          if (set.size === 0) this.#waiters.delete(taskId);
+        }
+        resolve(changed);
+      };
+      const set = this.#waiters.get(taskId) ?? new Set();
+      set.add(wake);
+      this.#waiters.set(taskId, set);
+      timer = setTimeout(() => finish(false), timeoutMs);
+    });
   }
 
   #loadConfig(store) {
@@ -572,7 +766,10 @@ export class ConductorRuntime {
       adapter: null,
       permissions,
       sessionId: null,
-      exitUnsubscribe: null
+      exitUnsubscribe: null,
+      secrets: Array.isArray(secrets) ? [...secrets] : [],
+      lateUpdates: false,
+      responseSettled: false
     };
     this.#connections.set(taskId, entry);
     entry.exitUnsubscribe = connection.onExit(() => {
@@ -590,7 +787,14 @@ export class ConductorRuntime {
         initializeTimeoutMs: setupTimeoutMs,
         sessionSetupTimeoutMs: setupTimeoutMs,
         onAgentRequest: (method, params, context) => permissions.handleAgentRequest(method, params, context),
-        onSessionUpdate: (sessionId, update, meta) => permissions.observeSessionUpdate(sessionId, update, meta),
+        onSessionUpdate: (sessionId, update, meta) => {
+          permissions.observeSessionUpdate(sessionId, update, meta);
+          this.#recordSessionUpdate(taskId, entry, {
+            sessionId,
+            update,
+            replay: meta?.replay === true
+          });
+        },
         onSessionCancel: (sessionId) => {
           permissions.cancelSessionPermissions(sessionId, "session_cancel");
         },
@@ -713,10 +917,13 @@ export class ConductorRuntime {
       if (action === "follow_up") {
         sessionId = binding.external_session_id;
         entry = this.#liveEntry(task.task_id, sessionId);
-        if (!entry) {
+        if (entry) {
+          entry.responseSettled = false;
+        } else {
           phase = "initialize";
           entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline, store, secrets);
           phase = "session_resume";
+          entry.sessionId = sessionId;
           await this.#restoreSession(entry, sessionId, plan.cwd, deadline, setupTimeoutMs);
         }
         phase = "prompt_validate";
@@ -734,6 +941,7 @@ export class ConductorRuntime {
           setupTimeoutMs
         );
         sessionId = session.sessionId;
+        entry.sessionId = sessionId;
         const capabilities = entry.adapter.capabilities ?? {};
         await store.bindSession({
           task_id: task.task_id,
@@ -823,7 +1031,13 @@ export class ConductorRuntime {
     let started;
     try {
       started = await this.#withinDeadline(
-        () => entry.adapter.dispatchPrompt(sessionId, prompt, { beforeWrite, deadlineAt: deadline }),
+        () => entry.adapter.dispatchPrompt(sessionId, prompt, {
+          beforeWrite,
+          deadlineAt: deadline,
+          onResponseSettled: () => {
+            entry.responseSettled = true;
+          }
+        }),
         deadline,
         "prompt_dispatch",
         setupTimeoutMs
@@ -1072,6 +1286,46 @@ export class ConductorRuntime {
         ...extra
       }
     }));
+  }
+
+  #recordSessionUpdate(taskId, entry, sessionEvent) {
+    if (!entry || !sessionEvent || typeof sessionEvent !== "object" || !sessionEvent.update) return;
+    const replay = sessionEvent.replay === true;
+    const normalized = normalizeSessionUpdate(sessionEvent.update, { secrets: entry.secrets ?? [] });
+    const store = this.#store;
+    if (!store) return;
+    const late = entry.lateUpdates === true || entry.responseSettled === true;
+    let turnId = null;
+    if (!late) {
+      try {
+        turnId = store.getTask(taskId)?.current_turn_id ?? null;
+      } catch {
+        turnId = null;
+      }
+    }
+    const task = Promise.resolve().then(() => store.appendEvent({
+      task_id: taskId,
+      turn_id: late ? null : turnId,
+      type: normalized.type,
+      payload: normalized.payload,
+      replay,
+      unknown: normalized.unknown,
+      late
+    })).catch((error) => {
+      this.#logEventAppendFailure(taskId, error);
+      return null;
+    }).finally(() => {
+      this.#background.delete(task);
+    });
+    this.#background.add(task);
+  }
+
+  #logEventAppendFailure(taskId, error) {
+    if (typeof this.#logger?.warn !== "function") return;
+    const code = isPlainObject(error) && typeof error.code === "string"
+      ? error.code
+      : (error instanceof Error && typeof error.code === "string" ? error.code : ERROR_CODES.INTERNAL_ERROR);
+    this.#logger.warn("turn_event_append_failed", { task_id: taskId, error_code: code, count: 1 });
   }
 
   async #closeConnectionQuietly(connection) {
