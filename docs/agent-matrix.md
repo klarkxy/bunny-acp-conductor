@@ -1,146 +1,113 @@
-# 真实 ACP Agent 兼容矩阵（Issue #10）
+# 双轨 ACP / Codex Agent 兼容矩阵
 
-本文记录首版（ACP v1）在本机真实外部 ACP Agent 上的联调结果与兼容性差异。自动化侧使用内置 fake ACP Agent 覆盖异常与边界，真实 Agent 侧使用独立临时数据目录和测试工作区执行同一套 conductor 工具链路。ADR 边界见 [ADR 0001](./adr/0001-v1-architecture.md)，实现约定见 [conductor.md](./conductor.md)、[status-events.md](./status-events.md)、[results.md](./results.md)、[cancellation.md](./cancellation.md)。
+本文说明 Bunny ACP Conductor 在 v2 的零配置自动发现、标准 `AcpDriver` 与内置非标 `CodexDriver` 双轨支持矩阵、Windows `.cmd` shim 解析、真实 CLI 联调脚本用法与已有实测背景。架构契约见 [ADR 0002](./adr/0002-v2-thin-substrate.md)，工具细节见 [tool-reference.md](./tool-reference.md)，快速上手见 [README](../README.md)。
 
 ## 结论摘要
 
-- 联调日期 2026-12-19，环境 Windows 11（win32 10.0.26200）、Node.js v26.10.0。每个 Agent 使用 `os.tmpdir()` 下独立的 `bac-matrix-*` 临时数据目录与测试工作区，运行结束后删除；不安装或启用插件，不改 MiniMax Code 配置，不发布 release。
-- 通过规定场景的真实 ACP Agent：**OpenCode 1.19.0** 与 **Claude Agent ACP 0.85.1**。二者均完成创建、状态/事件、结果、transcript、续派、重启后恢复、取消、权限场景。
-- Claude Agent ACP 使用本机已有的 Claude Code 登录态和本地网关配置；其配置默认模型在本次环境返回模型不可用，矩阵运行通过 profile `env` 设置 `ANTHROPIC_MODEL` 为本机 Claude 设置中已有的模型别名 `remote-magpie/group/gemini-4-neon[1m]` 完成。该做法只选模型，不改用户配置，不执行登录。
-- 受限样本：**Gemini CLI 0.68.0** 与 **Kimi Code CLI 2.4.1** 均能完成 ACP 握手，但 `session/new` 失败并映射为 `auth_required`（详见下文），未计入通过矩阵。
-- 每个 Agent 运行结束时受管进程计数为 0，临时目录已清理；联调输出不含 token、凭据或私有路径。
+- v2 默认不需要静态 `config.json`：`acp_discover_agents` 自动探测本机内置 CLI，`acp_dispatch` 按 `agent_id` 或直接 `command` + `args` 派发，`acp_inspect` 检查状态与结果，`acp_respond_permission` 处理 `on-request` 挂起审批，`acp_cancel` 取消任务并结算挂起请求。
+- 标准 ACP 轨道由 `AcpDriver` 接入 `opencode`、`claude-agent-acp`、`gemini`、`kimi`；非标轨道由 `CodexDriver` 适配 Codex CLI 的非交互 `codex exec --json`。
+- Windows 上 npm / pnpm / yarn 生成的 `.cmd` shim 由可执行解析器识别并解包为“当前 Node.js 进程直接启动目标脚本”，无需再手工指向包内原生可执行文件；通用 `.cmd` / `.bat` 通过转义后的 `cmd.exe` 包装启动，`.ps1` 通过 PowerShell 启动。
+- `scripts/run-agent-matrix.mjs` 已迁移到 v2 五工具契约与零配置自动发现：未安装或探测不可用的 CLI 标记为 `skipped`，已安装但登录态缺失的 CLI 标记为 `auth_required`，不会误报脚本崩溃，也不代替用户登录。
+- 首轮真实 Agent 联调（2026-12-19，v1 工具面）的事实仍可作为 v2 兼容背景参考：OpenCode 1.19.0 与 Claude Agent ACP 0.85.1 通过当时的规定场景；Gemini CLI 0.68.0 与 Kimi Code CLI 2.4.1 在 `session/new` 返回认证要求，映射为 `auth_required`。本次文档与脚本升级没有重新执行真实 CLI 联调，详见下文“已实测背景”。
 
-## 联调方法
+## 双轨支持矩阵
 
-联调工具是 `scripts/run-agent-matrix.mjs`。它读取仓库外的本机 spec 文件，为每个 Agent 生成只包含该 Agent 的临时 `config.json`，通过 `ConductorRuntime` 的 MCP 工具处理函数依次执行：
+| `agent_id` | 驱动 | 内置探测命令 | 外部会话建立 | 续派恢复 | `prompt` 能力 | 权限模式处理 |
+| - | - | - | - | - | - | - |
+| `opencode` | `acp` | `opencode acp` | ACP `session/new` | ACP `session/load` | `text`、`resource_link` 始终允许；`image`、`resource` 按 Agent 协商能力 | ACP `session/request_permission` 按四档 `permission_mode` 判定；Agent 是否发起权限请求取决于 Agent 自身 |
+| `claude-agent-acp` | `acp` | `claude-agent-acp` | ACP `session/new` | ACP `session/load` | 同上 | 同上；历史联调中 edit 场景会发出权限请求并遵守判定 |
+| `gemini` | `acp` | `gemini --acp` | ACP `session/new` | ACP `session/load` | 同上 | 同上 |
+| `kimi` | `acp` | `kimi acp` | ACP `session/new` | ACP `session/load` | 同上 | 同上 |
+| `codex` | `codex` | `codex --version`（版本探测，不验证登录） | `codex exec --json` 并从 `thread.started` 读取 `thread_id` | `codex exec ... resume <thread_id> -` | 仅 `text` 与 `resource_link`；`image`、`resource` 返回 `unsupported_prompt_block` | 映射到 `--sandbox`：`readonly` → `read-only`，`workspace-write` → `workspace-write`，`full-auto` → `danger-full-access`；`on-request` 非交互回退为 `workspace-write` 并写 `diagnostics.permission_mode_fallback` |
 
-1. `lifecycle`：`acp_create_task` → `acp_get_status` / `acp_list_events` → `acp_get_result` / `acp_get_transcript` → 重复创建验证幂等 → `acp_follow_up` 同会话续派 → 结果与 transcript 回收。
-2. `restore`：关闭并重新打开同一数据目录上的 runtime（模拟 conductor 重启、子进程已退出），再续派同一任务，观察 Agent 声明的 `session/resume` / `sessionCapabilities.resume` 是否恢复原外部会话。
-3. `cancel`：创建长文本生成任务，在首个流式事件后或最多等待 3 秒后调用 `acp_cancel_task`，记录取消接受状态、到终态时延、`stop_reason`、是否强制终止。
-4. `permission`：默认策略 `deny`、无 allow 规则，要求 Agent 通过 shell/terminal 工具执行 `echo acp-matrix-ok`，观察是否发出 `session/request_permission` 以及 conductor 的审计与响应。
-5. `permission_write`：同样默认拒绝，要求 Agent 在测试工作区写入 `matrix-write.txt`，观察写/编辑类工具的权限请求行为与文件是否实际创建。
+### 探测与认证状态
 
-所有任务 prompt 均为固定测试文本；Agent 结果只保存状态、计数、脱敏后的短预览和脱敏错误码，不保存凭据或原始日志。
+- 探测缓存位于 `<data-dir>/discovery-cache.json`，默认有效期 10 分钟；需要刷新时调用 `acp_discover_agents({ refresh: true })`。
+- 可执行解析失败记录 `installed: false`、`available: false`、`reason: "executable_not_found"`；可执行但握手失败或超时记录 `installed: true`、`available: false`、`reason: "probe_failed"`。
+- `auth_status` 取值固定为 `ready`、`auth_required`、`unknown`。ACP 握手成功但无法确认登录态时记 `unknown`；Codex 版本探针固定记 `unknown`。它不是权威登录校验，真实登录失败会在任务终态以 `auth_required` 返回。
+- 使用未内置的 CLI 时，可在 `acp_discover_agents` 传 `custom_agent` 现场探测，或在 `acp_dispatch` 中直接传 `command` + `args`（可选 `driver`）。可选 `config.json` 可覆盖内置探针或追加 Agent，详见 README 的“高级可选自定义覆盖”。
 
-## 启动命令与握手 capabilities
+## Windows 可执行解析与 `.cmd` shim
 
-| Agent | 版本 | 逻辑启动命令 | 矩阵实际启动方式 | 登录/可用性 |
-| - | - | - | - | - |
-| OpenCode | 1.19.0 | `opencode acp` | npm 全局包内的原生 `opencode.exe acp` | 本机已有登录，默认配置直接可用 |
-| Claude Agent ACP | 0.85.1 | `claude-agent-acp` | `node.exe` 启动 `@agentclientprotocol/claude-agent-acp/dist/index.js` | 本机 Claude Code 登录为 `loggedIn: true / oauth_token`；默认模型在当前网关不可用，矩阵运行用 `ANTHROPIC_MODEL` 选用本机设置中已有别名 |
-| Gemini CLI | 0.68.0 | `gemini --acp` | `node.exe` 启动 `@google/gemini-cli/bundle/gemini.js --acp` | 本机存在 OAuth 凭据；`session/new` 被服务端拒绝 |
-| Kimi Code CLI | 2.4.1 | `kimi acp` | 原生 `kimi.exe acp` | 本机 provider 配置为 `managed:kimi-code source=oauth`，当前无可用凭据；`kimi -p` 亦报告 `provider managed:kimi-code has no credential configured` |
+v2 的可执行解析器以 `shell: false` 安全启动命令，各平台统一返回解析路径、启动参数与 `shimType`：
 
-> Windows 说明：`resolveExecutable` 只接受原生 `.exe` / `.com`。npm 全局命令在 Windows 上生成的是 `.cmd` / `.ps1` 包装脚本，因此联调时直接指向包内原生可执行文件，或用 `node.exe` 启动包入口脚本。逻辑启动命令与等价的原生命令指向同一个 CLI。
-
-握手结果（conductor 规范化后的能力快照，来自临时 store 绑定或预检握手）：
-
-| Agent | agentInfo | loadSession | sessionCapabilities.resume | sessionCapabilities.list | promptCapabilities | mcpCapabilities | authMethods |
-| - | - | - | - | - | - | - | - |
-| OpenCode | `OpenCode` 1.19.0 | true | true | true | image=true, audio=false, embeddedContext=true | http=true, sse=true | `opencode-login` |
-| Claude Agent ACP | `@agentclientprotocol/claude-agent-acp`（title `Claude Agent`）0.85.1 | true | true | true | image=true, audio=false, embeddedContext=true | http=true, sse=true | `[]`（沿用已有 Claude Code 登录） |
-| Gemini CLI | `gemini-cli`（title `Gemini CLI`）0.68.0 | true | false | false | image=true, audio=true, embeddedContext=true | http=true, sse=true | `oauth-personal`、`gemini-api-key`、`vertex-ai`、`gateway` |
-| Kimi Code CLI | `Kimi Code CLI` 2.4.1 | true | true | true | image=true, audio=false, embeddedContext=true | http=true, sse=true | `login` |
-
-原始 `initialize` 响应还包含：OpenCode 的 `sessionCapabilities` 有 `close`、`fork`、`list`、`resume`；Claude Agent ACP 的 `sessionCapabilities` 有 `additionalDirectories`、`close`、`delete`、`fork`、`list`、`resume`、`subagents`，并声明 `_meta.claudeCode.promptQueueing`。conductor 当前只消费 `loadSession`、`sessionCapabilities.resume`、`sessionCapabilities.list` 与 prompt 能力布尔值。
-
-## 通过矩阵的场景结果
-
-| 场景 | OpenCode 1.19.0 | Claude Agent ACP 0.85.1 |
+| 形态 | `shimType` | 启动方式 |
 | - | - | - |
-| 创建任务 | `running` → `completed`，`stop_reason=end_turn`，`prompt_delivered=true` | 同左 |
-| 重复创建（同幂等键） | `reused=true`，返回同一 task/turn | 同左 |
-| 状态与事件 | 状态摘要一致；首轮 73 条事件，含 `available_commands_update` 1、`agent_thought_chunk` 70、`agent_message_chunk` 1、`usage_update` 1 | 首轮 7 条事件，含 `available_commands_update` 2、`usage_update` 3、`agent_message_chunk` 1、`session_info_update` 1 |
-| 结果回收 | `status=completed`，输出 `OK`（2 字符），`diagnostics.uncertain=false` | 同左 |
-| transcript | 分页结果与事件流一致，首轮 73 条 | 分页结果与事件流一致，首轮 6 条（不含 `session_info_update`） |
-| 同进程续派 | 复用同一 `external_session_id`，输出 `PONG`，`completed/end_turn`，累计事件 76 条 | 复用同一 `external_session_id`，输出 `PONG`，`completed/end_turn`，累计事件 11 条 |
-| conductor 重启后续派 | `session/resume` 成功，外部会话 ID 不变，输出 `AGAIN`，终态耗时约 3.8s；累计事件含 `agent_thought_chunk` 138 | `session/resume` 成功，外部会话 ID 不变，输出 `AGAIN`，终态耗时约 3.4s；累计事件含 `session_info_update` 2 |
-| 正常取消 | 接受返回 `cancelling/already_terminal=false`；约 140ms 到 `cancelled`；`stop_reason=cancelled`，`forced_cancel=false`；记录 `cancel_requested` | 同左（约 141ms 到 `cancelled`，`forced_cancel=false`） |
-| shell 权限场景 | 未发出 `session/request_permission`；`tool_call` kind=`execute` status=`pending`；输出 `acp-matrix-ok` | 未发出 `session/request_permission`；`tool_call` kind=`execute` status=`pending`；输出 `acp-matrix-ok` |
-| 写入权限场景 | 未发出 `session/request_permission`；`tool_call` kind=`edit` status=`pending`；测试工作区创建了 `matrix-write.txt` | 发出 `session/request_permission`（edit）；conductor 审计 `decision=denied, reason=default_deny, delivered=true`；文件未创建，Agent 回复写权限被拒绝 |
-| 进程与清理 | 受管进程计数 0，临时目录 `removed` | 同左 |
+| 原生可执行文件（Windows `.exe` / `.com`，POSIX 可执行文件） | `native` | 直接以解析到的路径与参数启动。 |
+| npm / pnpm / yarn `.cmd` shim | `npm-node-shim` | 读取 `.cmd` 模板，识别 `%~dp0` 或 `%dp0%` 后引用 `node_modules/...` 下 `.js` / `.mjs` / `.cjs` 入口的包装；替换目录后以 `process.execPath` 直接启动目标脚本，绕开 `cmd.exe` 并上报真实子进程 PID。 |
+| 通用 `.cmd` / `.bat` | `cmd-wrapper` | 使用 `ComSpec` 与转义后的参数行，按 `cmd.exe /d /s /c "<...>"` 启动；拒绝包含回车、换行或 NUL 的输入。 |
+| 显式 `.ps1` | `ps1-wrapper` | 定位 `pwsh.exe` 或 `powershell.exe`，以 `-NoProfile -NonInteractive -ExecutionPolicy Bypass -File` 启动；参数包含换行或回车时拒绝。 |
 
-说明：取消场景在首个流式事件出现前或出现时提交取消，两个 Agent 都快速返回 `cancelled`，未触发宽限期强制终止，因此事件流中没有 `cancel_diagnostics`（强制终止时才写入）。
+Windows 搜索顺序按 `PATH`（或 `Path`）分割，扩展名不区分大小写，读取 `PATHEXT`（缺失时默认 `.exe`、`.com`、`.cmd`、`.bat`）。同目录优先 `.exe` / `.com`，其次 `.cmd` / `.bat`；不会隐式把当前工作目录置于 `PATH` 之前。因此 `agent_id: "opencode"` 或配置中直接写 `command: "opencode"` 在 Windows 上也能解析到 npm 全局 shim 并安全启动。
 
-## 差异化记录
+## 联调脚本 `scripts/run-agent-matrix.mjs`
 
-| 维度 | OpenCode 1.19.0 | Claude Agent ACP 0.85.1 |
-| - | - | - |
-| permission 行为 | 本次 shell 与写文件场景均由 Agent 直接执行，未向 Client 发 `session/request_permission`；conductor 权限策略在该两场景中未被触发；edit 后文件实际创建 | shell 场景同样未发权限请求；edit 场景发出 `session/request_permission`，conductor 以 `default_deny` 拒绝并写审计事件，文件未创建 |
-| 取消响应时延 | 取消接受到终态约 140ms；`stop_reason=cancelled`，无强制终止 | 约 141ms；`stop_reason=cancelled`，无强制终止 |
-| resume 支持 | 声明 `loadSession=true` 与 `sessionCapabilities.resume`；重启后续派首选 `session/resume` 成功 | 同左；声明 `resume`，重启后续派成功恢复同一外部会话 |
-| stopReason 实际取值 | 正常完成为 `end_turn`；取消为 `cancelled`；本次未观察到 `max_tokens`、`max_turn_requests`、`refusal` | 同左 |
-| 输出格式 | 文本以 `agent_message_chunk` 流式输出，思考内容有大量 `agent_thought_chunk`；含 `available_commands_update`、`usage_update`、`tool_call` / `tool_call_update` | 文本以少量 `agent_message_chunk` 输出；含两次 `available_commands_update`、`usage_update`、`session_info_update`、`tool_call` / `tool_call_update`；思考事件较少 |
-| 认证方式 | ACP `authMethods` 声明 `opencode-login`；本机已有登录直接可用 | `authMethods=[]`，依赖 Claude Code 已有登录与本地网关配置；默认模型不可用时需要选择可用模型别名 |
-| 工具调用摘要 | 工具调用种类与状态随 `tool_call_update` 持续更新；权限拒绝场景无 | edit 权限拒绝被记录为 `permission_decision` 并进入 event/transcript；结果输出包含拒绝说明文本 |
+脚本只依赖本机已安装的 CLI 与仓库运行时，不安装插件、不修改 MiniMax Code 配置、不创建 release/tag，也不代替用户登录。
 
-## 受限样本（未计入通过矩阵）
-
-| Agent | 版本 | 握手 | 失败阶段与错误 | 处理结果 |
-| - | - | - | - | - |
-| Gemini CLI | 0.68.0 | 成功；`loadSession=true`，无 `session/resume` / `list`；prompt 支持 image/audio/embeddedContext | `session/new` 返回 JSON-RPC `-32000`；conductor 映射为 `auth_required`，`details.phase=session_new`。服务端消息为个体版 Gemini Code Assist 客户端不再受支持并提示迁移（后续探测出现配额耗尽） | 创建任务在准备阶段失败，task/turn 为 `failed`，`prompt_delivered=false`；`restore` 跳过；cancel、permission、permission_write 均因创建失败未进入业务阶段；未尝试登录或调整账号配置 |
-| Kimi Code CLI | 2.4.1 | 成功；`loadSession=true`，`session/resume` 与 `list` 均声明；prompt 支持 image/embeddedContext | `session/new` 返回 JSON-RPC `-32000` `Authentication required`；conductor 映射为 `auth_required`，`details.phase=session_new`。本机 `kimi provider list` 显示 `managed:kimi-code source=oauth`，`kimi -p` 报告该 provider 当前没有配置凭据 | 同上；未尝试登录、刷新凭据或修改配置 |
-
-两个受限样本说明 conductor 的握手能力解析与 `auth_required` 错误映射在真实 Agent 上可用；它们不满足“已登录且可执行任务”的条件，因此通过矩阵只统计 OpenCode 与 Claude Agent ACP。
-
-## 已知限制与后续事项
-
-- **Windows 命令解析**：`resolveExecutable` 当前只接受 `.exe` / `.com`，npm 全局安装的 `.cmd` / `.ps1` 包装脚本会被判为不可用。本次矩阵用原生入口绕过该启动限制并在文档记录；如果后续希望 profile 直接写 `opencode`、`claude-agent-acp` 这类命令名，可在后续 Issue 评估 Windows 命令解析支持。
-- **非对象 `session/update` 口径**：真实与 fake 联调中，适配器在边界拒绝非对象 `update`，记录 `invalid_session_update` 诊断，事件流不写入 `unknown_update`；而 [status-events.md](./status-events.md) 的归一化表把“非对象更新”列为 `unknown_update`（事件归一化函数本身支持该输入）。当前行为不崩溃且事件流一致，`test/conductor-e2e.test.mjs` 按适配器行为断言；该文档口径与适配器边界的关系留待后续小范围对齐，本 PR 不改产品代码。
-- **权限行为的 Agent 差异**：OpenCode 1.19.0 在本次 edit 场景中直接写文件，未向 ACP Client 请求权限；Claude Agent ACP 会为 edit 发出 `session/request_permission` 并遵守 conductor 的 `default_deny`。conductor 的 fail-closed 策略只在 Agent 通过 ACP 请求权限时生效，部署方配置 profile 时需要结合具体 Agent 的权限行为评估。
-- **真实 Agent 未覆盖的路径**：两个通过 Agent 都声明并成功使用 `session/resume`，因此 `session/load` 回退路径由 fake ACP 的 `load-only`、`resume-method-not-found`、`no-capabilities` 端到端用例覆盖；崩溃恢复不确定状态与强制终止由 fake ACP 用例覆盖，真实 Agent 侧未构造崩溃或强杀。
-
-## 复现
-
-矩阵脚本只依赖本机已安装并登录的 Agent，spec 文件放在仓库外，避免把本机路径提交进仓库：
+### 运行方式
 
 ```powershell
-node scripts/run-agent-matrix.mjs --spec <本机 spec.json> --out <结果目录>\matrix-opencode.json --only opencode
-node scripts/run-agent-matrix.mjs --spec <本机 spec.json> --out <结果目录>\matrix-claude.json --only claude-agent-acp
+node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json
+node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --only opencode,codex
+node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --cwd <工作区父目录> --timeout-ms 90000
 ```
 
-spec 结构示例（命令路径替换为本机原生可执行文件或 `node.exe` 与包入口）：
+- `--out` 必填，写入结构化 JSON 报告。
+- `--only` 可选，逗号分隔的 `agent_id` 过滤列表；未发现的 ID 也会以 `skipped`（`not_discovered`）写入报告。
+- `--cwd` 可选，指定工作区父目录；脚本仍为每个 Agent 在临时根目录下创建独立 `workspaces/<agent_id>/`。
+- `--timeout-ms` 可选，默认 `90000`，控制每个任务等待终态或审批的总窗口。
 
-```json
-{
-  "agents": [
-    {
-      "id": "opencode",
-      "display_name": "OpenCode",
-      "display_command": "opencode acp",
-      "profile": {
-        "command": "<native executable path>",
-        "args": ["acp"],
-        "env_passthrough": [],
-        "env": {},
-        "permission": { "default": "deny", "allow": [] },
-        "cancel_grace_ms": 3000,
-        "setup_timeout_ms": 30000
-      }
-    }
-  ]
-}
-```
+### 执行链路
 
-脚本为每个 Agent 创建临时 `bac-matrix-*` 目录（`workspace/` 与 `data/`），把 profile 的 `allowed_cwd_roots` 限定为该临时工作区，结束后关闭 runtime 并删除目录，同时在结果的 `tracked_processes_after_close` 与 `cleanup` 字段记录进程计数与清理状态。
+1. 启动一个临时数据目录上的 `ConductorRuntime`，调用 `acp_discover_agents({ refresh: true })` 枚举内置与可选配置中的 CLI。
+2. 对每个已安装且可用的 Agent：
+   - `lifecycle`：`acp_dispatch` 以 `agent_id` 新建任务并等待终态；`acp_inspect` 读取任务摘要、事件与结果；用相同 `metadata.idempotency_key` 再派发验证同任务命中；`acp_inspect({ list_history: true })` 验证历史；再以 `task_id` 调 `acp_dispatch` 做第二轮续派并检查 `external_session_id` 保持一致。
+   - `restore`：关闭并重新打开同一数据目录上的 runtime（模拟宿主重启后的任务记录恢复），再以 `task_id` 续派观察 `session/load`（ACP）或 `resume <thread_id>`（Codex）是否恢复同一外部会话。
+   - `cancel`：派发长文本任务后调用 `acp_cancel`，记录受理状态、是否已经终态、最终终态与 `forced_cancel`。
+   - `permission`：ACP Agent 使用 `permission_mode: "on-request"` 派发需要 shell 工具的短任务；若进入 `waiting_permission`，读取 `pending_permissions` 并通过 `acp_respond_permission` 下发决定（首条 `allow_once`，后续 `reject_once`），随后用 `acp_inspect` 跟踪终态。Codex 使用 `on-request` 派发纯文本任务，验证 `diagnostics.permission_mode_fallback`、挂起数为 0，并验证 `acp_respond_permission` 返回 `permission_request_not_found`。
+3. 未安装或探测不可用的条目直接写入 `status: "skipped"` 与 `skip_reason`；派发任务终态错误为 `auth_required` 的 Agent 写入 `status: "auth_required"`，不继续场景且不误报崩溃。
+4. 结束前关闭 runtime、记录受管进程计数、删除临时数据目录与工作区。报告中的路径经 home/临时目录替换，错误与预览经脱敏并限长；不保存 token、凭据或原始日志。
 
-## 本次执行的测试命令与未执行项
+### 报告结构
 
-已执行并通过：
+| 字段 | 说明 |
+| - | - |
+| `schemaVersion`、`startedAt`、`finishedAt`、`node`、`platform` | 报告元数据。 |
+| `options` | 本次运行的 `timeoutMs` 与 `only` 过滤。 |
+| `discovery` | `discovered_at`、`from_cache`、`available_ids` 与脱敏后的 Agent 列表（不含本机绝对路径）。 |
+| `summary` | `discovered`、`passed`、`skipped`、`auth_required`、`failed` 计数。 |
+| `agents[]` | 每个 Agent 的 `id`、`name`、`driver`、`source`、`installed`、`available`、`version`、`auth_status`、`status`（`passed` / `skipped` / `auth_required` / `failed`）、`skipped`、`skip_reason`、`auth_required`、`scenarios` 与 `error`。 |
+| `tracked_processes_after_close`、`cleanup` | 关闭 runtime 后的受管进程计数与临时目录清理结果。 |
+
+`status: "passed"` 表示 `lifecycle` 的创建与二轮续派都到达 `completed`；其他场景的详细观察仍记录在 `scenarios` 中供排查。
+
+## 已实测背景（2026-12-19，v1 工具面）
+
+以下事实来自首轮真实 Agent 联调，用于说明各 CLI 的协议能力、登录边界与权限行为差异；v2 文档升级没有重新运行真实 CLI 联调，目标机器上的最新结论以 `scripts/run-agent-matrix.mjs` 生成的报告为准。
+
+| Agent | 版本 | 当时的探测与登录情况 | 结果 |
+| - | - | - | - |
+| OpenCode | 1.19.0 | npm 全局包；本机已有登录，默认配置可用 | 通过创建、状态/事件、结果、续派、重启后续派、取消与权限场景；shell 与写文件场景中 Agent 直接执行工具，未向 Client 发 `session/request_permission`。 |
+| Claude Agent ACP | 0.85.1 | 沿用本机 Claude Code 已有登录；默认模型在局部网关不可用时通过 `env` 选择可用模型别名 | 通过同类场景；edit 场景发出 `session/request_permission` 并遵守当时的默认拒绝策略，文件未创建。 |
+| Gemini CLI | 0.68.0 | 握手成功；OAuth 凭据存在但 `session/new` 被服务端拒绝（返回 JSON-RPC `-32000`） | 映射为 `auth_required`，未计入通过矩阵；未尝试登录或修改账号配置。 |
+| Kimi Code CLI | 2.4.1 | 握手成功；`session/new` 返回认证要求 `Authentication required`，本机 provider 无可用凭据 | 映射为 `auth_required`，未计入通过矩阵；未尝试登录或修改配置。 |
+
+这些记录说明：ACP 握手能力解析、`session/load` 或 `session/resume` 类恢复路径与 `auth_required` 错误映射在真实 CLI 上可用；v2 统一改为每轮独立子进程并以 `session/load` 恢复，相关路径由假 ACP 与假 Codex 夹具的自动化用例覆盖。Codex 非标轨道的 JSONL 事件翻译、`resume` 续派、`--sandbox` 映射与 `on-request` 回退由 `test/codex-driver.test.mjs` 与 `test/conductor-v2.test.mjs` 覆盖；本次没有记录真实 Codex CLI 的联调结果。
+
+## 已知限制与注意事项
+
+- **Codex 非交互限制**：`codex exec` 无法挂起权限审批，`on-request` 会回退为 `workspace-write` 并在 `diagnostics.permission_mode_fallback` 说明；对 Codex 任务调用 `acp_respond_permission` 返回 `permission_request_not_found`。需要逐条审批时优先使用支持 ACP `session/request_permission` 的标准 ACP CLI。
+- **Agent 权限行为差异**：`permission_mode` 的判定只在 Agent 通过 ACP 发起权限请求时生效；若某个 ACP Agent 不请求权限而直接执行工具，conductor 无法拦截。部署时应结合具体 Agent 的权限行为与自身沙箱评估风险。
+- **探测不等于登录**：`auth_status` 为 `unknown` 是正常结果；登录由外部 CLI 自己负责，脚本遇到任务终态 `auth_required` 只记录并跳过后续场景。
+- **Windows 包装限制**：通用 `.cmd` 包装参数不能含回车、换行或 NUL；Codex 经 `.cmd` 包装启动时参数还不能含 `%` 或 `!`。npm node shim 解包路径绕开这些限制。
+- **真实 CLI 未覆盖路径**：强制终止、宿主重启中断恢复、连接丢失与挂起权限超时由假 ACP 与假 Codex 用例覆盖；真实 CLI 的对应行为仍按各 Agent 实现而定。
+- **本次未重新执行真实 CLI 矩阵**：文档更新只运行包校验、manifest 定向测试与完整 Node 测试套件；真实 CLI 联调由需要在目标机器上运行矩阵脚本的使用者或协调方执行。
+
+## 本地验证命令
 
 ```powershell
-node --test --test-concurrency=1 test/conductor-e2e.test.mjs
-node --test --test-concurrency=1 test/conductor.test.mjs test/conductor-results.test.mjs test/conductor-events.test.mjs
-node --test --test-concurrency=1 test/conductor-cancel.test.mjs test/permission-integration.test.mjs test/conductor-mcp.test.mjs
 node scripts/validate-package.mjs
-node scripts/run-agent-matrix.mjs --spec <本机 spec.json> --out <结果> --only opencode
-node scripts/run-agent-matrix.mjs --spec <本机 spec.json> --out <结果> --only claude-agent-acp
-node scripts/run-agent-matrix.mjs --spec <本机 spec.json> --out <结果> --only gemini
-node scripts/run-agent-matrix.mjs --spec <本机 spec.json> --out <结果> --only kimi
+node --test --test-concurrency=1 test/manifest.test.mjs
+node --test --test-concurrency=1
+node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --only opencode,codex
 ```
-
-未执行项与原因：
-
-- 未运行仓库全量 `npm test`：按本机约定只跑改动相关的定向测试与必要静态检查，避免并行高负载进程；本次改动只涉及 fake ACP 夹具新增场景、新增 E2E 测试、矩阵脚本与文档，已运行所有使用 fake ACP 的定向测试与包校验。
-- 未执行真实 Agent 的 `session/load` 回退、崩溃恢复与强制终止联调：两个通过 Agent 均支持并成功使用 `session/resume`；这些路径由 fake ACP 的端到端自动化覆盖。
-- 未做登录、凭据刷新、插件安装/启用、MiniMax Code 配置修改与 release 发布：不在 Issue #10 范围内。

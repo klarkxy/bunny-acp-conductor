@@ -1,33 +1,33 @@
 # Bunny ACP Conductor
 
-Bunny ACP Conductor 是 Bunny 的 ACP Client 插件。它通过 [Agent Client Protocol](https://agentclientprotocol.com/) v1 接入本机已安装并登录的外部编码 Agent，把外部会话与任务 ID 映射到 Bunny 的事项与任务，并提供创建、续派、状态与事件查询、结果回收、transcript 与取消能力。
+Bunny ACP Conductor 是 Bunny 的本地 MiniMax Code 插件。它以零配置自动发现本机已安装的编码 CLI，通过标准 **AcpDriver**（Agent Client Protocol v1）与内置非标 **CodexDriver**（Codex CLI `exec --json`）双轨接入外部 Agent，把外部会话与任务 ID 映射到 Bunny 的事项与任务，并支持派发、同会话续派、检查结果、处理挂起权限审批、取消以及中断后的显式恢复。
 
-首版版本为 `0.1.0`，由零第三方依赖的 Node.js stdio MCP Server、一个通用 Skill 与一份本地插件 Manifest 组成。包结构见 [docs/plugin-skeleton.md](./docs/plugin-skeleton.md)，架构边界见 [ADR 0001](./docs/adr/0001-v1-architecture.md)。
+当前版本为 `0.1.0`，由零第三方依赖的 Node.js stdio MCP Server、一个通用 Skill 与一份本地插件 Manifest 组成。v2 架构边界见 [ADR 0002](./docs/adr/0002-v2-thin-substrate.md)，包结构见 [docs/plugin-skeleton.md](./docs/plugin-skeleton.md)。
 
-## 首版能力与当前状态
+## 能力与当前状态
 
-| 能力 | 状态 | 说明 |
+| 能力 | 工具 | 说明 |
 | - | - | - |
-| 创建任务与同会话续派 | 已实现 | `acp_create_task`、`acp_follow_up`；持久化幂等键，重启后仍可识别重复调用，从不自动重放 prompt。 |
-| 状态、事件流与有界等待 | 已实现 | `acp_get_status`、`acp_wait`、`acp_list_events`；9 个任务状态，按游标增量读取归一化事件。 |
-| 结果、诊断与 transcript | 已实现 | `acp_get_result`、`acp_get_transcript`；终态结果固化只读，含 `diagnostics` 与分页输出。 |
-| 异步取消与进程收尾 | 已实现 | `acp_cancel_task`；宽限期后强制终止自有进程树，保留 `cancel_diagnostics`。 |
-| 权限请求与未支持方法 | 已实现 | 默认拒绝的 allowlist 策略、仅 `allow_once`、`permission_decision` 审计事件。 |
-| 列出 Agent profile | 部分完成 | `acp_list_agents` 已在 schema 中声明，业务处理函数尚未实现，调用返回 `not_implemented`。当前从 `config.json` 读取 `profile_id`。 |
-| 真实 Agent 兼容矩阵 | 已完成首轮联调 | OpenCode 1.19.0 与 Claude Agent ACP 0.85.1 通过矩阵记录的场景；Gemini CLI 0.68.0 与 Kimi Code CLI 2.4.1 为受限样本，见 [docs/agent-matrix.md](./docs/agent-matrix.md)。 |
+| 自动发现本机 CLI | `acp_discover_agents` | 零配置探测内置 Agent（`opencode`、`claude-agent-acp`、`gemini`、`kimi`、`codex`），支持 `refresh`、`custom_agent` 现场探测与 `discovery-cache.json` 缓存。 |
+| 创建任务与同会话续派 | `acp_dispatch` | 统一承接新建与 `task_id` 续派；内置 `wait_ms`（默认 25000ms）同步等待短任务终态结果；支持 `permission_mode`、`model`、`mode`、`mcp_servers` 与 `force_resume`。 |
+| 任务检查与历史 | `acp_inspect` | 读取任务摘要、`pending_permissions`、增量事件、分页结果；`list_history: true` 或省略 `task_id` 时列出最近任务。 |
+| 挂起权限审批 | `acp_respond_permission` | 对 `on-request` 挂起的审批请求下发 `allow_once`、`allow_always`、`reject_once`、`reject_always` 或 `cancel`。 |
+| 取消与收尾 | `acp_cancel` | 异步接受取消并立即返回 `accepted` / `state`；宽限期后强制回收本轮进程树，终态与诊断通过 `acp_inspect` 查看。 |
+| 双轨驱动 | — | 标准 ACP v1 走 `AcpDriver`；Codex CLI 走 `CodexDriver`，权限模式映射为 `--sandbox` 参数。 |
+| 真实 Agent 兼容矩阵 | — | 内置探针与双轨说明见 [docs/agent-matrix.md](./docs/agent-matrix.md)。 |
 
-已知边界与发布前未决问题集中记录在 [docs/release-checklist.md](./docs/release-checklist.md)。
+五个工具的完整输入输出与错误码见 [docs/tool-reference.md](./docs/tool-reference.md)。
 
-## 前置条件
+## 快速上手（零配置开箱即用）
+
+### 前置条件
 
 - **Node.js 20 或更高版本**：`server.mjs` 与 `src/` 只使用 Node.js 内置模块，无第三方运行时依赖。`bunny-acp-conductor.mcp.json` 以 PATH 中的 `node` 启动 `./server.mjs`。
-- **MiniMax Code 桌面端**：用于加载本地插件并调度 MCP 工具与 Skill。也可以把 `server.mjs` 作为普通 stdio MCP Server 直接接入其他 MCP Client。
-- **至少一个支持 ACP v1 的外部 Agent**：已按该 Agent 的方式安装并完成登录，详见下一节。
-- **可写的插件数据目录**：默认 `~/.bunny-acp-conductor/`，可用环境变量 `BUNNY_ACP_DATA_DIR` 指定其他目录。该目录用于保存 `config.json`、任务状态、事件与结果，位于插件自有目录，与 MiniMax Code 内部状态目录分开。
+- **MiniMax Code 桌面端或任意 MCP Client**：用于加载插件或直接连接 stdio MCP Server。
+- **至少一个本机编码 CLI**：例如已安装的 OpenCode、Claude Agent ACP、Gemini CLI、Kimi CLI 或 Codex CLI。登录由各 CLI 自己管理；需要登录时先在该 CLI 中完成登录，插件不代为登录。
+- **可写的插件数据目录**：默认 `~/.bunny-acp-conductor/`，可用环境变量 `BUNNY_ACP_DATA_DIR` 指定独立目录。用于保存任务记录与发现缓存；与 MiniMax Code 内部状态目录分开。
 
-## 本地加载与运行
-
-### 作为 MiniMax Code 插件包
+### 作为 MiniMax Code 插件包加载
 
 仓库根目录就是完整的插件包，关键文件如下：
 
@@ -35,20 +35,19 @@ Bunny ACP Conductor 是 Bunny 的 ACP Client 插件。它通过 [Agent Client Pr
 | - | - |
 | `.minimax-plugin/plugin.json` | 官方插件 Manifest，声明 Skill 与本地 stdio MCP Server。 |
 | `bunny-acp-conductor.mcp.json` | stdio MCP 声明：`command: "node"`、`args: ["./server.mjs"]`、`timeout: 120000`（毫秒）。 |
-| `server.mjs`、`src/` | MCP Server 与 conductor 实现。 |
+| `server.mjs`、`src/` | MCP Server、发现、双轨驱动与权限运行时实现。 |
 | `skills/acp-conductor/SKILL.md` | 通用 Skill，运行时以 `bunny-acp-conductor:acp-conductor` 暴露。 |
-| `config.example.json` | Agent profile 配置示例，只含占位路径与非敏感常量。 |
-| `icon.png` | 插件图标。 |
-| `LICENSE` | SATA 2.1 许可证。 |
+| `config.example.json` | 可选配置示例，只含占位命令、占位路径与非敏感常量。 |
+| `icon.png`、`LICENSE` | 插件图标与 SATA 2.1 许可证。 |
 
-加载方式：
+加载步骤：
 
 1. 取得仓库目录（`git clone https://github.com/klarkxy/bunny-acp-conductor.git` 或下载对应版本源码）。
-2. 按本机 MiniMax Code 的本地插件流程加载该目录：本地插件目录位于 MiniMax Code 数据根下的 `plugins/<插件目录>/`（默认数据根 `~/.minimax`，可用 `MINIMAX_DATA_DIR` 覆盖），桌面端会扫描并校验包声明；也可以用 `mcode plugin` CLI 安装本地插件，具体子命令以本机 `mcode plugin --help` 为准。
-3. 在插件列表中确认 `bunny-acp-conductor` 已安装并启用，新建或刷新会话后应看到 `bunny-acp-conductor` MCP Server 的 `acp_*` 工具与 Skill。
-4. 在数据目录准备 `config.json`（见 [Agent profile 配置](#agent-profile-配置)），然后按 [调用示例](#调用示例) 完成一次创建到取消的流程。
+2. 按本机 MiniMax Code 的本地插件流程加载该目录：本地插件目录位于 MiniMax Code 数据根下的 `plugins/<插件目录>/`（默认数据根 `~/.minimax`，可用 `MINIMAX_DATA_DIR` 覆盖），桌面端会扫描并校验包声明；也可以用 `mcode plugin` CLI，具体子命令以本机 `mcode plugin --help` 为准。
+3. 在插件列表中确认 `bunny-acp-conductor` 已安装并启用，新建或刷新会话后应看到 `bunny-acp-conductor` MCP Server 的五个 `acp_*` 工具与 Skill。
+4. 直接调用 `acp_discover_agents` 查看 `available_ids`，随后用 `acp_dispatch` 派发任务。首次使用不需要预置 `config.json`。
 
-本仓库的自动化只做包结构自检与 MCP stdio 握手，插件安装、启用与 MiniMax Code 配置变更由使用者在自己的环境执行。
+本仓库的自动化只做包校验、MCP stdio 握手与测试；插件安装、启用与 MiniMax Code 配置变更由使用者在自己的环境执行。
 
 ### 直接运行 MCP Server
 
@@ -60,447 +59,224 @@ $env:BUNNY_ACP_DATA_DIR = "C:/absolute/path/to/conductor-data"
 node ./server.mjs
 ```
 
-MCP Client 的 stdio 配置与 `bunny-acp-conductor.mcp.json` 相同：`command` 为 `node`，`args` 为 `["./server.mjs"]`，工作目录为插件根目录，单次调用超时建议 120000 毫秒。服务启动后在 stderr 输出一行结构化日志 `{"ts":"...","level":"info","event":"server_started"}`，协议消息走 stdout。
+MCP Client 的 stdio 配置与 `bunny-acp-conductor.mcp.json` 相同：`command` 为 `node`，`args` 为 `["./server.mjs"]`，工作目录为插件根目录，单次调用超时建议 120000 毫秒。服务启动后在 stderr 输出结构化日志，协议消息走 stdout。
 
-### 数据目录
+### 最小调用链路
 
-- 默认路径：`~/.bunny-acp-conductor/`。
-- 覆盖方式：设置环境变量 `BUNNY_ACP_DATA_DIR` 为绝对或相对路径，服务启动时解析为绝对路径。
-- 数据目录安全校验：`BUNNY_ACP_DATA_DIR` 及其真实路径指向 MiniMax Code 数据目录（`MINIMAX_DATA_DIR` 或 `~/.minimax`）时，打开存储返回 `store_invalid_data_dir`（工具错误为 `internal_error`，`details.store_code` 为该码）。请选择独立目录。
+1. **发现本机 Agent**：调用 `acp_discover_agents({ "refresh": true })`，读取 `available_ids` 与每个条目的 `installed`、`available`、`driver`、`auth_status`。
 
-## 外部 Agent 登录与可用性边界
+```json
+{ "refresh": true }
+```
 
-- **登录由外部 Agent 自己的 CLI 负责。** 插件在启动前依赖该 Agent 已登录且可独立运行。常见做法是先单独运行该 Agent 的登录命令（例如 OpenCode 的登录流程、Claude Code 的登录流程），确认它在终端中能处理一个普通请求，再把它配置为 profile。
-- **插件只使用 ACP 协议暴露的能力。** 插件发送 `clientCapabilities: {}`，不调用 `authenticate`，不读取外部 Agent 的私有凭据文件，也不保存、注入或转发任何 token、Cookie、API key。
-- **`authMethods` 的含义。** `initialize` 响应中的 `authMethods` 描述 Agent 支持的登录方式；非空是正常信息，不代表握手失败。插件只记录能力，不代为登录。
-- **认证失败的映射。** Agent 返回 JSON-RPC `-32000` 时，工具错误为 `auth_required`，`details` 含 `phase`、`method`、`jsonrpc_code` 与脱敏后的 `agent_message`。准备阶段（`initialize`、`session/new`、恢复）失败时任务与 turn 落库 `failed`、`prompt_delivered: false`，属于可安全重试的预派发失败；`session/prompt` 阶段失败时任务落库 `failed`、`prompt_delivered: true`。
-- **需要额外环境变量时使用 profile 配置。** 例如代理变量放入 `env_passthrough`，模型选择等非敏感常量放入 `env`。凭据类键名与凭据形态的值会在配置校验阶段被拒绝，见 [安全说明](#安全说明)。
-- **真实 Agent 差异。** OpenCode 1.19.0 在本机联调中对 shell 与写文件场景直接执行工具，未向 ACP Client 发送 `session/request_permission`；Claude Agent ACP 0.85.1 会为 edit 发出权限请求并遵守插件的默认拒绝。部署 profile 时结合具体 Agent 的权限行为评估，详见 [docs/agent-matrix.md](./docs/agent-matrix.md)。
+2. **派发只读审查任务**：调用 `acp_dispatch`，按任务风险传 `permission_mode`。短中任务在默认 `wait_ms: 25000` 内完成时直接返回 `state: "completed"` 与 `output_text`。
 
-## Agent profile 配置
+```json
+{
+  "agent_id": "opencode",
+  "cwd": "/absolute/path/to/workspace",
+  "prompt": "Review the repository structure and summarize the main modules.",
+  "permission_mode": "readonly",
+  "metadata": { "bunny_item_id": "item-42", "bunny_task_id": "task-7" }
+}
+```
 
-配置文件位于 `<data-dir>/config.json`，为用户维护的 JSON 文件，可使用 `config.example.json` 作为起点。
+3. **跟进长任务**：若返回 `state: "running"`，保存 `task_id`，调用 `acp_inspect` 有界等待并读取事件与结果。
 
-### 顶层结构
+```json
+{ "task_id": "task_00000000-0000-4000-8000-000000000001", "wait_ms": 30000, "include_events": true }
+```
+
+4. **同会话续派**：任务达到 `completed`（或可续派的 `cancelled`）后，用 `acp_dispatch` 传 `task_id` 与新 `prompt`。续派省略 `permission_mode` 时沿用任务当前值。
+
+```json
+{
+  "task_id": "task_00000000-0000-4000-8000-000000000001",
+  "prompt": "Add a regression test for the failure you found."
+}
+```
+
+5. **处理挂起审批**：`on-request` 任务返回 `state: "waiting_permission"` 时，查看 `pending_permissions`，再用 `acp_respond_permission` 下发决定。
+
+```json
+{
+  "task_id": "task_00000000-0000-4000-8000-000000000002",
+  "request_id": "perm_1",
+  "decision": "allow_once",
+  "wait_ms": 25000
+}
+```
+
+6. **取消任务**：调用 `acp_cancel` 立即返回受理状态，再用 `acp_inspect` 等待终态与诊断。
+
+```json
+{ "task_id": "task_00000000-0000-4000-8000-000000000002", "reason": "User changed direction" }
+```
+
+## 自动发现与双轨驱动
+
+### 内置探针表
+
+`acp_discover_agents` 与 `acp_dispatch({ agent_id })` 共用以下内置探针表：
+
+| `id` | 名称 | `driver` | `command` | `args` | 探测方式 |
+| - | - | - | - | - | - |
+| `opencode` | OpenCode | `acp` | `opencode` | `["acp"]` | ACP v1 `initialize` 握手 |
+| `claude-agent-acp` | Claude Agent ACP | `acp` | `claude-agent-acp` | `[]` | ACP v1 `initialize` 握手 |
+| `gemini` | Gemini CLI | `acp` | `gemini` | `["--acp"]` | ACP v1 `initialize` 握手 |
+| `kimi` | Kimi CLI | `acp` | `kimi` | `["acp"]` | ACP v1 `initialize` 握手 |
+| `codex` | Codex CLI | `codex` | `codex` | `[]` | 执行 `codex --version` 并套用固定能力快照 |
+
+### 发现规则
+
+- 缓存文件为 `<data-dir>/discovery-cache.json`，有效期默认 10 分钟（600000ms）。`refresh: true` 忽略缓存并强制重新探测。
+- 未找到可执行文件的条目标记 `installed: false`、`available: false`、`reason: "executable_not_found"`；可执行但握手失败或超时标记 `installed: true`、`available: false`、`reason: "probe_failed"`，不中断整批扫描。
+- `auth_status` 取值为 `ready`、`auth_required` 或 `unknown`。ACP 握手成功但未获得权威登录状态时记 `unknown`，Codex 版本探针固定记 `unknown`；它不是权威登录校验，实际派发遇到鉴权失败时以任务终态错误 `auth_required` 返回。
+- 尝试未内置的新 CLI 时，可在 `acp_discover_agents` 传 `custom_agent` 现场探测，或在 `acp_dispatch` 中直接传 `command` 与 `args`（可选 `driver`，默认 `acp`）。
+- 可选 `config.json` 可覆盖内置探针或追加自定义 Agent，见 [高级可选自定义覆盖](#高级可选自定义覆盖configjson)。
+
+### Windows 可执行解析与 `.cmd` npm shim 支持
+
+统一解析器以 `shell: false` 安全启动命令，不需要再手工指向包内原生可执行文件：
+
+- **原生可执行文件**：直接启动解析到的 `.exe` / `.com`（POSIX 为本机可执行文件）。
+- **npm / pnpm / yarn `.cmd` shim 解包**：识别引用同目录或相对目录 `node_modules/...` 下 Node.js 脚本入口的包装模板，改为以当前 Node.js 进程直接启动目标脚本，完全绕开 `cmd.exe` 并上报真实子进程 PID。
+- **通用 `.cmd` / `.bat`**：通过 `ComSpec` 以 `cmd.exe /d /s /c` 加转义后的参数行启动，拒绝含换行或 NUL 的输入。
+- **显式 `.ps1`**：定位 `pwsh.exe` 或 `powershell.exe`，以 `-NoProfile -NonInteractive -ExecutionPolicy Bypass -File` 启动。
+
+### 双轨驱动
+
+**标准 AcpDriver（`opencode`、`claude-agent-acp`、`gemini`、`kimi`）**
+
+- 使用 ACP v1 stdio JSON-RPC，`protocolVersion: 1`、`clientCapabilities: {}`；只消费 Agent 协商出的能力。
+- 新任务调用 `session/new`；续派按 `external_session_id` 调用 `session/load` 恢复外部会话；不支持的恢复返回任务错误 `session_resume_unsupported`。
+- `prompt` 支持字符串或内容块数组：`text` 与 `resource_link` 始终允许；`image` 与 `resource` 仅在 Agent 协商对应 `promptCapabilities` 时允许，否则返回 `unsupported_prompt_block`。
+- `model` 经 `session/set_config_option`（`configId: "model"`）传递；`mode` 经 `session/set_mode` 传递；方法不支持时记非致命诊断并继续。
+- 每轮 turn 独立启动子进程，终态后关闭并回收，`active_child` 清空。
+
+**内置非标 CodexDriver（`codex`）**
+
+- 适配非交互 `codex exec --json`，启动命令为 `codex exec --json --skip-git-repo-check -C <cwd> --sandbox <mode> [-m <model>] -`；续派追加 `resume <thread_id>`。不传递 `--full-auto` 或 `-a`。
+- 从 `thread.started` 读取 `thread_id` 作为 `external_session_id`；把 Codex JSONL 事件翻译为统一的 `agent_message_chunk`、`agent_thought_chunk`、`tool_call`、`tool_call_update`、`usage_update`、`end_turn`、`auth_required` 与 `agent_error`。
+- `prompt` 会转换为纯文本写入子进程 stdin，支持 `text` 与 `resource_link`；`image` 与 `resource` 返回 `unsupported_prompt_block`。`mode` 对 Codex 不生效，传入时在 `diagnostics.mode_ignored` 记录。
+- 权限模式映射到 `--sandbox`：`readonly` → `read-only`，`workspace-write` → `workspace-write`，`full-auto` → `danger-full-access`。**`on-request` 无法在非交互模式挂起审批，自动回退为 `workspace-write`，并在 `diagnostics.permission_mode_fallback` 写明回退原因。**
+- CodexDriver 不产生挂起权限请求，因此对 Codex 任务调用 `acp_respond_permission` 返回 `permission_request_not_found`。
+
+## 权限模式、等待审批与中断恢复
+
+### 四档 `permission_mode`
+
+| 模式 | 典型用途 | 自动允许 | 自动拒绝 / 挂起 |
+| - | - | - | - |
+| `readonly` | 代码审查、架构分析、只读排查 | 只读类（`read`、`search`、`think`） | 文件变更、命令执行、`fetch` / `other` 与缺失类型一律自动拒绝。 |
+| `workspace-write`（默认） | 常规开发、修 Bug、跑单测 | 只读类（不涉及敏感凭据目录）；`locations` 非空且全部位于 `cwd` 内的 `edit`（及位于 `cwd` 内的变更）；命令执行（明显越界破坏性命令除外）；无越界 `locations` 的 `fetch` / `other` | 只读请求位于敏感凭据目录、文件变更缺少定位或越出 `cwd`、明显越界的破坏性命令、带越界 `locations` 的 `fetch` / `other` 自动拒绝。 |
+| `on-request` | 跨目录操作、逐条把关终端命令 | `cwd` 内的只读与 `cwd` 内的 `edit`（`locations` 非空且全部位于 `cwd`） | 越出 `cwd` 的读取、越界或缺失定位的 `edit`、`delete` / `move`、`execute`、`fetch` / `other` 一律挂起等待审批。 |
+| `full-auto` | 完全隔离的临时实验目录 | 全部自动允许 | 无。 |
+
+判定基于 Agent 通过 ACP 上报的 `kind` 与 `locations`，无法验证 Agent 实际执行的动作；外部 Agent 自身的沙箱与操作系统权限仍然生效。
+
+### 等待审批与 `acp_respond_permission`
+
+- `acp_dispatch` 与 `acp_inspect` 在任务进入挂起时返回 `state: "waiting_permission"` 与 `pending_permissions[]`。条目字段为 `request_id`、`task_id`、`turn_id`、`tool_call_id`、`kind`、`title`、`locations`、`available_decisions`（每项 `{ option_id, kind, name }`）与 `created_at`。
+- 调用 `acp_respond_permission` 传 `task_id`、`request_id` 与 `decision`。`decision` 优先匹配同 `kind` 的选项：`allow_always` 无匹配时可回退 `allow_once`，`reject_always` 无匹配时可回退 `reject_once`；`allow_once` 与 `reject_once` 只做精确匹配；`cancel` 或无匹配时结算为 `cancelled` outcome。
+- 默认 `wait_ms: 25000`，下发决策后顺带等待任务继续推进到终态或下一个挂起请求；超时返回当前快照并置 `timed_out: true`，不视为错误。
+- 挂起项默认 300000ms 未响应时按 `reject_once` 结算（无该选项时返回 `cancelled` outcome）。`acp_cancel` 会先把全部挂起请求以 `cancelled` 结算。
+- 重复响应、请求已结算、任务已终态或驱动不支持挂起审批（Codex）时返回 `permission_request_not_found`。
+
+### 中断、恢复与取消
+
+- 宿主异常退出或重启后，启动扫描会把未完成任务的 `active_child` 按 PID 与进程创建时间核验后清理，任务与未完成 turn 标记为 `interrupted`，保留 `external_session_id` 与已有输出。
+- 续派资格：`completed`、`failed` 或未强制取消的 `cancelled` 任务可直接用 `task_id` 续派。`interrupted`、`unknown` 或曾发生 `forced_cancel` 的任务，未显式传 `force_resume: true` 时返回 `task_resume_confirmation_required`，`details` 包含 `task_id`、`external_session_id`、`lifecycle_state`、`forced_cancel` 与 `last_turn_summary`。传 `force_resume: true` 复用原外部会话；没有外部会话 ID 时返回 `external_session_id_missing`。恢复前先检查目标 `cwd` 的 `git status` / `git diff`，判断工作区是否适合沿用上下文。
+- `acp_cancel` 对活跃任务立即返回 `accepted: true` 与 `state: "cancelling"`，不阻塞宽限期；Agent 确认取消时终态为 `cancelled` 且 `forced_cancel: false`，宽限期届满强制回收进程树时终态为 `cancelled` 且 `forced_cancel: true`，无法确认退出时终态为 `unknown`。对终态任务调用返回 `accepted: false`、`already_terminal: true`，无副作用。
+- 任务状态：进行中为 `starting`、`running`、`waiting_permission`、`cancelling`；终态为 `completed`、`cancelled`、`failed`、`interrupted`、`unknown`。
+
+## 高级可选自定义覆盖（config.json）
+
+`config.json` 已降级为**可选覆盖文件**，位于 `<data-dir>/config.json`，缺失是正常开箱状态；仅当文件存在但 JSON 语法或 schema 非法时返回 `config_invalid`。它用于覆盖内置探针的 `command` / `args` / `env` / `driver`、追加自定义 Agent、设置非敏感环境常量或保留兼容字段。
 
 ```json
 {
   "schemaVersion": 1,
-  "settings": {},
   "profiles": [
     {
       "profile_id": "opencode",
       "display_name": "OpenCode",
+      "driver": "acp",
       "command": "opencode",
       "args": ["acp"],
-      "env_passthrough": ["HTTPS_PROXY", "NO_PROXY"],
+      "env_passthrough": [],
       "env": {},
-      "allowed_cwd_roots": ["/absolute/path/to/workspace"],
-      "permission": { "default": "deny", "allow": [] },
-      "cancel_grace_ms": 10000,
-      "setup_timeout_ms": 30000,
-      "max_concurrent_turns": 4
+      "permission": { "default": "deny", "allow": [] }
     }
   ]
 }
 ```
 
-`schemaVersion` 当前只接受 `1`。顶层未知字段、未知 profile 字段与未知权限字段都会在配置校验阶段报错。
-
-### profile 字段
-
-| 字段 | 必填 | 约束与默认值 | 说明 |
-| - | - | - | - |
-| `profile_id` | 是 | `^[a-z][a-z0-9._-]{0,63}$`，配置内唯一 | 在 `acp_create_task` 中作为 `agent_profile_id` 使用。 |
-| `display_name` | 是 | 非空字符串，最多 128 个 Unicode 字符 | 展示名称。 |
-| `command` | 是 | 非空，最多 4096 字符，无首尾空白与控制字符；可执行文件名或绝对路径 | 以 `shell: false` 启动，不经过 shell 展开。Linux 与 macOS 上需具有可执行权限；Windows 上 `resolveExecutable` 只接受原生 `.exe` / `.com`，npm 全局命令生成的 `.cmd` / `.ps1` 包装脚本会被判为不可用。 |
-| `args` | 是 | 字符串数组，条目不含 NUL | 原样作为参数传给 `command`，可使用空数组。 |
-| `env_passthrough` | 是 | 变量名数组，名称匹配 `^[A-Za-z_][A-Za-z0-9_]*$` 且不超过 128 字符，数组内唯一 | 只从宿主进程环境按名复制这些变量的值到子进程，值只在内存中使用并登记为脱敏项。 |
-| `env` | 否 | 字符串值对象，键名匹配环境变量命名规则且不超过 128 字符 | 非敏感常量。键名命中凭据风格（`api_key`、`token`、`secret`、`passwd`、`credential`、`private_key`、`access_key`、`client_secret` 等）或值命中凭据形态时配置校验失败。 |
-| `allowed_cwd_roots` | 是 | 非空绝对路径数组，条目无控制字符；启动前解析时须为可访问目录，否则返回 `cwd_not_allowed` | `acp_create_task` 的 `cwd` 经真实路径解析后必须位于其中任一目录内（按目录边界比较）。 |
-| `permission` | 是 | `{ "default": "deny", "allow": [rule...] }` | `default` 只接受 `"deny"`；规则字段见下文。 |
-| `cancel_grace_ms` | 否 | 1000 到 300000，默认 `10000` | 已派发 turn 等待 Agent 响应取消的宽限期；到期后强制终止自有进程树。 |
-| `setup_timeout_ms` | 否 | 1000 到 90000，默认 `30000` | 从启动子进程到 turn 持久化 `dispatched` 的总预算。 |
-| `max_concurrent_turns` | 否 | 1 到 64，默认 `4` | 该 profile 下并行非终态 turn 的上限。 |
-
-子进程环境由三部分组成：最小系统变量（`PATH`、`PATHEXT`、`HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`、`APPDATA`、`LOCALAPPDATA`、`SystemRoot`、`ComSpec`、`TEMP`、`TMP`、`LANG`、`LC_ALL`、`SHELL`、`TERM`）、`env_passthrough` 列出的变量与 `env` 常量。
-
-### settings 字段
-
-| 字段 | 默认值 | 合法范围 | 作用 |
-| - | - | - | - |
-| `max_event_bytes` | `65536` | 512 到 16777216 | 单条事件最终 JSONL 行（含换行）的字节上限；超限时 `payload` 替换为 `{ "truncated": true }`。在运行时 `open()`、创建与续派时同步到存储保留策略。 |
-| `max_events_per_task` | `20000` | 0 到 1000000 | 每个任务保留的事件条数上限；超限时裁剪最早连续前缀并推进 `earliest_cursor`；`0` 表示空窗口。 |
-| `result_page_default_chars` | `30000` | 正整数，且不大于 `result_page_max_chars` | `acp_get_result` 的默认单页字符数。 |
-| `result_page_max_chars` | `60000` | 1 到 60000 | `acp_get_result` 的 `max_chars` 上限。 |
-| `transcript_page_default` | `100` | 正整数，且不大于 `transcript_page_max` | `acp_get_transcript` 的默认单页条目数。 |
-| `transcript_page_max` | `500` | 1 到 500 | `acp_get_transcript` 的 `limit` 上限。 |
-| `stderr_tail_bytes` | `16384` | 正整数 | 当前版本参与配置校验并作为保留字段；连接层固定使用默认 16 KiB 的 stderr 尾部截断。 |
-| `log_max_bytes` | `5242880` | 正整数 | 当前版本参与配置校验并作为保留字段；日志以结构化 JSON 行输出到 stderr，由宿主捕获。 |
-
-### Agent 示例
-
-**OpenCode（Linux 与 macOS）**
-
-```json
-{
-  "profile_id": "opencode",
-  "display_name": "OpenCode",
-  "command": "opencode",
-  "args": ["acp"],
-  "env_passthrough": ["HTTPS_PROXY", "NO_PROXY"],
-  "env": {},
-  "allowed_cwd_roots": ["/absolute/path/to/workspace"],
-  "permission": { "default": "deny", "allow": [] },
-  "cancel_grace_ms": 10000,
-  "setup_timeout_ms": 30000,
-  "max_concurrent_turns": 4
-}
-```
-
-**OpenCode（Windows）**
-
-Windows 上 `opencode` 全局命令是 `.cmd` 包装脚本，profile 指向包内原生可执行文件：
-
-```json
-{
-  "profile_id": "opencode",
-  "display_name": "OpenCode",
-  "command": "C:/absolute/path/to/opencode.exe",
-  "args": ["acp"],
-  "env_passthrough": [],
-  "env": {},
-  "allowed_cwd_roots": ["C:/absolute/path/to/workspace"],
-  "permission": { "default": "deny", "allow": [] }
-}
-```
-
-**Claude Agent ACP（跨平台，通过 Node.js 启动包入口）**
-
-```json
-{
-  "profile_id": "claude-agent-acp",
-  "display_name": "Claude Agent ACP",
-  "command": "node",
-  "args": [
-    "C:/absolute/path/to/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js"
-  ],
-  "env_passthrough": [],
-  "env": {
-    "ANTHROPIC_MODEL": "your-model-alias"
-  },
-  "allowed_cwd_roots": ["/absolute/path/to/workspace"],
-  "permission": { "default": "deny", "allow": [] },
-  "cancel_grace_ms": 10000,
-  "setup_timeout_ms": 30000,
-  "max_concurrent_turns": 4
-}
-```
-
-`env` 只放模型选择、代理开关等非敏感常量。若 Agent 需要从宿主环境继承网关地址或代理，把变量名放入 `env_passthrough`。
-
-### 配置校验错误
-
-配置在 `acp_create_task` 与 `acp_follow_up` 启动外部 Agent 之前校验。读取类工具在配置缺失或非法时使用默认 settings 返回已有任务的存储数据。配置加载失败返回 `invalid_params`：
-
-- `details.reason: "config_missing"`：`<data-dir>/config.json` 无法读取。
-- `details.reason: "config_invalid"`：JSON 无法解析或字段不符合约束。
-- `details.errors[]`：每项含 `path` 与 `message`，例如 `$.profiles[0].permission.default` 与 `must be "deny"`。
-
-## 权限策略
-
-权限策略配置在 profile 的 `permission` 字段。首版没有人工审批界面，所有权限请求到达后立即评估并响应。
-
-```json
-{
-  "permission": {
-    "default": "deny",
-    "allow": [
-      {
-        "id": "read-workspace",
-        "tool_kinds": ["read", "search"],
-        "path_prefixes": ["/absolute/path/to/workspace"]
-      }
-    ]
-  }
-}
-```
-
-| 规则字段 | 约束 |
-| - | - |
-| `id` | 可选，非空字符串，最多 64 字符，无控制字符，profile 内唯一；审计事件记录该 ID，省略时记录 `allow[<index>]`。 |
-| `tool_kinds` | 可选，非空数组，取值来自 `read`、`edit`、`delete`、`move`、`search`、`think`、`execute`、`fetch`、`switch_mode`、`other`，数组内唯一。 |
-| `path_prefixes` | 可选，非空绝对路径数组，无控制字符。 |
-
-每条规则至少定义 `tool_kinds` 或 `path_prefixes` 之一；两者同时定义时按 AND 匹配。规则按配置顺序匹配，第一条命中的规则生效。评估要点：
-
-1. **工具调用缓存**：`session/update` 中的 `tool_call` 与 `tool_call_update` 按会话缓存（LRU 上限 512 条，仅在当前 turn 有效）。权限请求的 `toolCallId` 未命中缓存时按 `default_deny` 拒绝（`reason: "cache_miss"`）。
-2. **类型与路径**：工具类型取缓存与请求中出现的全部 `kind`，任一不在规则内即不命中；显式非法 `kind` 按 `invalid_kind` 拒绝。路径取缓存与请求中全部 location 的并集，任一 location 格式非法、为相对路径或超出前缀即不命中。路径解析按原始路径逐段处理符号链接，按目录边界比较；Windows 与 macOS 大小写不敏感，Linux 大小写敏感。`title`、选项 `name` 与工具 `name` 不参与匹配。
-3. **仅 `allow_once`**：命中规则时只在 Agent 提供的 `options` 中选择第一个有效 `allow_once`；没有 `allow_once`（例如只有 `allow_always`）按拒绝处理（`reason: "no_allow_once_option"`）。自动允许只落在单次授权上，`allow_always` 不参与选择。
-4. **拒绝顺序**：优先 `reject_once`，其次 `reject_always`，两者都没有时返回 `{ "outcome": { "outcome": "cancelled" } }`。
-5. **取消协同**：取消时，待处理的权限请求立即回 `cancelled`，当前会话未完成的 tool call 预标记为 `cancelled`；取消后、强制终止前到达的权限请求直接回 `cancelled`（`reason: "session_cancelling"`）。
-6. **审计**：每次权限请求在响应写出后向任务事件流追加 `permission_decision` 事件，记录 `policy`、`matched_rule`、`decision`、`reason`、`outcome`、`option`、`delivered` 与脱敏限长的工具调用摘要。
-
-**适用范围**：allowlist 用于降低无人值守自动化的风险，按 Agent 通过 ACP 上报的 `kind` 与 `locations` 判断，无法验证 Agent 实际执行的动作。外部 Agent 的进程权限、文件访问与命令执行边界由该 Agent 自身沙箱、运行用户与操作系统权限决定，详见 [docs/permissions.md](./docs/permissions.md)。
-
-## MCP 工具与调用流程
-
-### 工具总览
-
-| 工具 | 用途 |
-| - | - |
-| `acp_list_agents` | 列出配置的 Agent profile。v0.1.0 业务处理函数尚未实现，调用返回 `not_implemented`；请从 `config.json` 读取 `profile_id`。 |
-| `acp_create_task` | 创建 conductor task，建立外部 ACP 会话并派发首个 turn。 |
-| `acp_follow_up` | 在已绑定的同一外部会话中续派新 turn。 |
-| `acp_get_status` | 读取任务摘要、当前 turn、`last_error` 与 `blocking_reason`。 |
-| `acp_wait` | 有界等待状态变化或新事件（0 到 30000 毫秒）。 |
-| `acp_list_events` | 按游标增量读取事件（`after_cursor`、`limit` 1 到 500）。 |
-| `acp_get_result` | 读取终态结果、诊断与分页输出。 |
-| `acp_get_transcript` | 分页读取事件摘要与 turn 请求记录。 |
-| `acp_cancel_task` | 异步接受取消请求并立即返回当前状态。 |
-
-完整参数、返回字段与错误码见 [docs/tool-reference.md](./docs/tool-reference.md)。
-
-### 调用约定
-
-- 成功结果：`{ "ok": true, ... }`；失败结果：`{ "ok": false, "error": { "code", "message", "retryable", "details" } }`。
-- MCP 响应同时给出 `structuredContent` 与 `content[0].text`（同一对象的 JSON 文本），失败时 `isError: true`。
-- 所有工具的 schema 设置 `additionalProperties: false`，传入未知字段返回 `invalid_params`。
-- `prompt` 使用 text 块数组：`[{"type":"text","text":"..."}]`，至少一个非空文本块，合并 UTF-8 字节数不超过 262,144。
-- `idempotency_key` 由调用方生成，1 到 128 字符，推荐使用 UUID。同一次创建或续派重试时复用原键与原参数；新请求使用新键。
-- 任务级工具可附带 `bunny_item_id` 与 `bunny_task_id` 做映射校验，不一致返回 `task_mapping_mismatch`。
-
-### 调用示例
-
-以下示例以 `acp_create_task` 的 MCP 调用形式展示。通过 stdio MCP 发送的请求行为：
-
-```json
-{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"acp_create_task","arguments":{"bunny_item_id":"item-42","bunny_task_id":"task-7","agent_profile_id":"opencode","cwd":"/absolute/path/to/workspace","prompt":[{"type":"text","text":"Run the tests and fix failures."}],"idempotency_key":"8d1f6b1e-6a1e-4f0e-9d5c-2f3a4b5c6d7e"}}}
-```
-
-后续示例只列工具名与 `arguments`，结果字段与工具参考一致。
-
-**1. 创建任务**
-
-```json
-{
-  "agent_profile_id": "opencode",
-  "bunny_item_id": "item-42",
-  "bunny_task_id": "task-7",
-  "cwd": "/absolute/path/to/workspace",
-  "prompt": [{ "type": "text", "text": "Run the tests and fix failures." }],
-  "idempotency_key": "8d1f6b1e-6a1e-4f0e-9d5c-2f3a4b5c6d7e"
-}
-```
-
-返回示例：
-
-```json
-{
-  "ok": true,
-  "task_id": "ct_00000000-0000-4000-8000-000000000001",
-  "external_session_id": "ses_abc123",
-  "turn_id": "trn_00000000-0000-4000-8000-000000000002",
-  "status": "running",
-  "prompt_delivered": "unknown",
-  "reused": false,
-  "reattempt": false
-}
-```
-
-重复发送同一请求返回 `reused: true` 与同一组 ID，不新建会话。预派发失败后同键重试会新建任务并返回 `reattempt: true` 与 `previous_task_id`。
-
-**2. 查询状态与等待**
-
-```json
-{ "task_id": "ct_00000000-0000-4000-8000-000000000001", "bunny_item_id": "item-42", "bunny_task_id": "task-7" }
-```
-
-`acp_get_status` 返回 `status`、`prompt_delivered`、`current_turn`、`last_error`、`blocking_reason` 等摘要字段。需要等待完成时调用 `acp_wait`：
-
-```json
-{ "task_id": "ct_00000000-0000-4000-8000-000000000001", "timeout_ms": 15000 }
-```
-
-返回 `timed_out: false`、`changed: true` 与 `cursor`，表示状态或事件已变化；返回 `timed_out: true`、`changed: false` 表示本次等待窗口结束，携带当前 `status` 与 `cursor`，可继续调用。
-
-**3. 读取事件**
-
-```json
-{ "task_id": "ct_00000000-0000-4000-8000-000000000001", "after_cursor": 0, "limit": 100 }
-```
-
-返回 `events[]`、`next_cursor`、`has_more`、`earliest_cursor`、`trimmed_before`、`gap`。下一页将 `next_cursor` 作为 `after_cursor`；出现 `gap: true` 时从 `earliest_cursor` 继续读取。
-
-**4. 续派新 turn**
-
-```json
-{
-  "task_id": "ct_00000000-0000-4000-8000-000000000001",
-  "prompt": [{ "type": "text", "text": "Add a regression test for the failure." }],
-  "idempotency_key": "9e2a7c2f-7b2f-4a1f-8e6d-3a4b5c6d7e8f",
-  "bunny_item_id": "item-42",
-  "bunny_task_id": "task-7"
-}
-```
-
-返回同一 `external_session_id`、新的 `turn_id` 与 `status: "running"`。任务处于终态 `completed`，或处于可续派的 `cancelled` 时允许续派；当前 turn 仍在进行时返回 `turn_in_progress`（`retryable: true`）。
-
-**5. 读取结果与 transcript**
-
-```json
-{ "task_id": "ct_00000000-0000-4000-8000-000000000001", "turn_id": "trn_00000000-0000-4000-8000-000000000002", "cursor": "0", "max_chars": 30000 }
-```
-
-终态返回 `final: true`、`status`、`stop_reason`、`output_text`、`output_chars`、`output_truncated`、`tool_calls`、`usage`、`duration_ms`、`diagnostics` 与 `error`。按 `next_cursor` 继续分页直到 `has_more: false`。非终态返回 `final: false`；结果尚未固化返回 `result_not_ready`（`retryable: true`）。
-
-```json
-{ "task_id": "ct_00000000-0000-4000-8000-000000000001", "turn_id": "trn_00000000-0000-4000-8000-000000000002", "cursor": "0", "limit": 100 }
-```
-
-`acp_get_transcript` 返回 `items[]`、`prompt`、`next_cursor`、`has_more` 与保留窗口字段，游标与事件流共用 `seq` 坐标。
-
-**6. 取消任务**
-
-```json
-{ "task_id": "ct_00000000-0000-4000-8000-000000000001", "reason": "User requested a new direction" }
-```
-
-返回示例：
-
-```json
-{
-  "ok": true,
-  "task_id": "ct_00000000-0000-4000-8000-000000000001",
-  "accepted": true,
-  "status": "cancelling",
-  "already_terminal": false,
-  "cancel_requested_at": "2026-01-01T00:00:10.000Z",
-  "cancel_grace_ms": 10000
-}
-```
-
-取消是异步入口。随后用 `acp_get_status`、`acp_wait` 或 `acp_get_result` 跟踪终态：
-
-- Agent 确认取消：`cancelled`、`forced_cancel: false`、`stop_reason: "cancelled"`、`prompt_delivered: true`，任务可继续续派。
-- 宽限期届满强制终止并确认退出：`cancelled`、`forced_cancel: true`、`prompt_delivered: "unknown"`、`reason: "cancel_grace_expired"`，任务不可续派。
-- 无法确认终止或取消期间连接丢失：`unknown`，结果 `diagnostics.uncertain: true`。
-- 对终态任务再次调用返回 `already_terminal: true` 与既有状态，不产生副作用。
-
-### 错误处理
-
-- `retryable: true` 的错误（`turn_in_progress`、`profile_concurrency_limit`、`conductor_instance_locked`、`result_not_ready`）：稍后用相同参数与相同幂等键重试，或用 `acp_get_status` / `acp_wait` 跟踪状态。
-- `retryable: false` 的错误：按 `code`、`message` 与 `details` 修正输入、profile、工作目录或完成外部 Agent 登录，再决定重试方式。
-- `idempotency_conflict`：核对是否误用了既有幂等键；新请求使用新的 `idempotency_key`。
-- 终态或投递状态不确定时，读取 `acp_get_result` 的 `diagnostics`（`phase`、`prompt_delivered`、`retry_safe`、`uncertain`、`acp_error`、`stderr_summary`、`cancel_diagnostics`），按 `prompt_delivered` 决定是按同键重试创建还是新建任务。完整错误码表见 [docs/tool-reference.md](./docs/tool-reference.md#错误码)。
-
-## Bunny 协作流程
-
-- **职责划分**：Bunny 负责事项与任务的组织、分派、验收与需要人工确认的操作；插件负责外部会话与执行代理，维护 `task_id`、`external_session_id`、`turn_id` 与 Bunny 事项、任务的映射。
-- **创建**：Bunny 为一次派发生成 `bunny_item_id`、`bunny_task_id` 与唯一 `idempotency_key`，选定 profile 与工作目录，调用 `acp_create_task`。返回 `task_id` 后持久化到自身记录。
-- **跟踪**：用 `acp_get_status` 读摘要，`acp_wait` 有界等待变化，`acp_list_events` 按游标增量消费事件。首版由 Bunny 主动查询与等待，插件不主动推送通知。
-- **续派**：同一外部会话的后续工作使用 `acp_follow_up` 与新 `idempotency_key`；传入 Bunny 映射字段做一致性校验。
-- **回收**：任务终态后调用 `acp_get_result` 读取输出、工具调用摘要、用量与诊断；需要完整消息与请求记录时调用 `acp_get_transcript`。
-- **取消**：需要中止时调用 `acp_cancel_task`，随后等待终态并读取结果诊断；强制取消或不确定终态的任务由 Bunny 创建新任务重新派发。
-- **幂等约定**：同一次创建或续派的重试复用原幂等键与原参数；内容变化时使用新键。崩溃恢复后的任务只返回已记录状态，插件从不自动重放 prompt。
-
-## 数据目录、保留与清理
-
-完整布局与文件字段见 [docs/storage.md](./docs/storage.md)，运维步骤见 [docs/security-and-operations.md](./docs/security-and-operations.md)。
+- `profiles` 条目沿用 `schemaVersion: 1` 校验结构：`profile_id`、`display_name`、`command`、`args`、`env_passthrough` 与 `permission`（`default: "deny"` 与 `allow: []`）为必填；`driver` 取 `acp` 或 `codex`，缺省 `acp`；`env` 只放模型选择等非敏感常量，凭据风格键名或值会被拒绝；`allowed_cwd_roots` 为可选的兼容过滤，不是 v2 授权前提。
+- 如需从宿主环境继承变量（例如代理或网关设置），把变量名放入 `env_passthrough`，值只在内存中使用。
+- 凭据由外部 CLI 自己管理，不写入 `config.json`、任务记录或 prompt。
+
+### 数据目录与恢复
 
 ```text
 <data-dir>/
-  config.json                     # 用户维护的配置
-  store/
-    state.json                    # 任务、绑定、turn、幂等索引、保留策略
-    events/<task_id>.jsonl        # 每个任务的归一化事件
-    turns/<turn_id>.request.json  # 派发前固化的脱敏请求记录
-    results/<turn_id>.json        # 终态固化结果，只读
-    processes.json                # 运行时自有子进程登记
-  logs/                           # 预留日志目录，当前日志输出到 stderr
-  .owner.lock                     # 单活实例锁
+  config.json                 # 可选覆盖配置
+  discovery-cache.json        # 自动发现缓存（原子写入）
+  tasks/<task_id>.json        # 每任务一个轻量 JSON 历史记录
 ```
 
-- **单活实例**：同一数据目录同时只允许一个运行实例持有 `.owner.lock`。第二个实例访问业务工具时返回 `conductor_instance_locked`（`retryable: true`），`details.owner` 给出持有者 PID 与启动时间。实例正常退出或崩溃后，新实例按 PID 与进程创建时间校验并接管陈旧锁。
-- **事件保留**：事件条数由 `settings.max_events_per_task` 限制，单条事件字节数由 `settings.max_event_bytes` 限制。被裁剪的早期事件会推进 `earliest_cursor`，读取时通过 `gap` 与 `trimmed_before` 提示。
-- **终态结果与任务记录**：`results/<turn_id>.json`、`turns/<turn_id>.request.json` 与 `state.json` 中的任务、turn 记录默认长期保留。当前版本没有自动清理命令或后台清理任务；达到容量或隐私要求时，由使用者按下面的步骤手工清理。
-- **手工清理或重置数据目录**：
+- 流式输出只驻留内存，不在每个 chunk 写盘；任务文件在创建、获得 `external_session_id`、登记/清空 `active_child` 与 turn 终态等关键节点原子写入。
+- `metadata` 在任务文件中固定只保存 `bunny_item_id` 与 `bunny_task_id` 两个可空键；`idempotency_key` 仅用于插件进程生命周期内的内存幂等命中，不落盘。
+- 插件按宿主 Bunny 全局单实例使用；运行日志以结构化 JSON 行写到 stderr。需要清理数据时先停止使用该数据目录的实例，再备份并按需删除 `tasks/`、`discovery-cache.json` 或重新放置可选的 `config.json`。
 
-1. 停止占用该数据目录的插件或 MCP Server 实例，确认没有外部 Agent 子进程仍由本插件启动。
-2. 需要保留历史时，整体复制 `<data-dir>` 到备份位置。
-3. 删除需要清理的目录内容。整体重置时删除 `store/` 与 `.owner.lock`；只清理事件时删除 `store/events/` 中对应任务的 JSONL，该任务之后读取事件返回空页，已固化结果文件保持不变。
-4. 重新启动实例。下次调用工具时重新创建存储结构；`config.json` 需要事先保留或重新放入。
+## 工具总览与调用约定
 
-在实例运行期间直接删除或改写 `store/` 文件会引发存储错误，清理前先停止实例。
+| 工具 | 用途 |
+| - | - |
+| `acp_discover_agents` | 列举本机可用的 ACP 与 Codex Agent，或现场探测自定义命令。 |
+| `acp_dispatch` | 新建任务并派发 turn，或通过 `task_id` 在同一外部会话续派；支持 `wait_ms`、`permission_mode` 与 `force_resume`。 |
+| `acp_inspect` | 查看任务摘要、挂起权限、增量事件、分页结果或历史任务列表。 |
+| `acp_respond_permission` | 响应 `pending_permissions` 中的挂起审批请求并可选等待任务推进。 |
+| `acp_cancel` | 异步请求取消当前 turn 或活跃任务，结算挂起权限并返回当前状态。 |
 
-## 故障排查
+完整参数、默认值、返回字段与错误码见 [docs/tool-reference.md](./docs/tool-reference.md)。
 
-| 现象 | 可能原因 | 处理 |
-| - | - | - |
-| `acp_create_task` 返回 `invalid_params`，`details.reason` 为 `config_missing` | 数据目录缺少 `config.json` | 复制 `config.example.json` 为 `<data-dir>/config.json` 并填入实际 profile。 |
-| `invalid_params`，`details.reason` 为 `config_invalid` | 配置字段未知、类型错误或权限策略不符合约束 | 按 `details.errors[].path` 修正；常见原因是 `permission.default` 不是 `"deny"`、路径为相对路径、`env` 含凭据风格键名。 |
-| `profile_not_found` | `agent_profile_id` 与配置不一致 | 核对 `config.json` 中的 `profile_id`，区分大小写。 |
-| `agent_unavailable` | `command` 不在 PATH 或不可执行；Windows 上指向了 `.cmd` / `.ps1` | 指向原生可执行文件或使用 `node` 加包入口脚本；在终端先单独运行该命令确认可用。 |
-| `cwd_not_allowed` | `cwd` 不存在、非绝对路径或超出 `allowed_cwd_roots` | 按 `details.reason` 修正；`allowed_cwd_roots` 中的目录需要已存在且可访问。 |
-| `auth_required` | 外部 Agent 尚未登录或凭据失效；也可能发生在 `session/new` 被服务端拒绝 | 用该 Agent 自己的 CLI 登录并确认可独立执行请求；查看 `details.phase` 与 `agent_message`。受限样本见 [docs/agent-matrix.md](./docs/agent-matrix.md)。 |
-| `handshake_failed`、`protocol_version_unsupported` | 外部 Agent 的 ACP 版本或握手实现不兼容 | 升级或更换支持 ACP v1 的 Agent；单独运行其 ACP 模式确认输出。 |
-| `session_unresumable` | Agent 未声明 `session/resume` 与 `loadSession`，或恢复失败 | 创建新任务建立新会话；原任务保留绑定与终态记录供排查。 |
-| 任务 `failed`，`prompt_delivered: false` | 预派发失败（启动、握手、会话建立、参数校验或准备超时） | 读取 `acp_get_result` 的 `diagnostics` 与 `last_error`；修正后用同一创建幂等键重试，续派准备失败时创建新任务。 |
-| 任务 `unknown` 或 `interrupted` | 派发后进程退出、连接中断、插件重启时 turn 正在运行等 | 读取 `diagnostics`（`phase`、`exit_code`、`stderr_summary`、`cancel_diagnostics`）；创建新任务重新派发。 |
-| `turn_in_progress` | 同一任务已有进行中的 turn | 用 `acp_wait` 等待终态后再续派。 |
-| `profile_concurrency_limit` | 该 profile 并行 turn 达到 `max_concurrent_turns` | 等待其他任务终态，或调整 `max_concurrent_turns`。 |
-| `conductor_instance_locked` | 另一个实例持有同一数据目录 | 关闭其他实例，或为该实例配置独立的 `BUNNY_ACP_DATA_DIR`。 |
-| 工具返回 `internal_error`，`details.store_code` 为 `store_invalid_data_dir` | `BUNNY_ACP_DATA_DIR` 指向 MiniMax Code 数据目录 | 改用独立的数据目录。 |
-| `internal_error`，`details.store_code` 为 `store_lock_timeout` | 状态文件锁在等待时间内被其他事务持有 | 稍后重试；持续出现时检查是否有多个实例指向同一数据目录。 |
-| `internal_error`，`details.store_code` 为 `store_corrupt`、`store_schema_too_new`、`store_migration_failed` | 状态文件损坏或版本不兼容 | 停止实例并备份数据目录；检查 `store/` 与迁移备份文件 `state.json.v<from>.bak`，修复前不要覆盖备份。 |
-| 事件读取出现 `gap: true` 或 `trimmed_before: true` | 游标早于保留窗口起点 | 从 `earliest_cursor` 继续读取；已固化结果不受事件裁剪影响。 |
-| 找不到日志文件 `logs/conductor.log` | 当前版本把结构化日志写入 stderr，`logs/` 为预留目录 | 从宿主或 MCP Client 的 stderr 日志读取 JSON 行日志；字段限于时间、级别、事件名与白名单诊断字段。 |
+### 调用约定
+
+- 成功结果：`{ "ok": true, ... }`；请求级失败：`{ "ok": false, "error": { "code", "message", "retryable", "details" } }`。
+- MCP 响应同时给出 `structuredContent` 与 `content[0].text`（同一对象的 JSON 文本），失败时 `isError: true`。
+- 所有工具的 schema 设置 `additionalProperties: false`，传入未知字段返回 `invalid_params`。
+- `prompt` 可为非空字符串或非空内容块数组；内容块支持 `text`、`image`、`resource_link`、`resource`，实际可用性由驱动与 Agent 能力决定，不支持时返回 `unsupported_prompt_block`。
+- `metadata` 可选，只允许 `bunny_item_id`、`bunny_task_id`、`idempotency_key` 三个可空非空字符串键。
+- `cwd` 解析真实路径后必须存在、为目录且可访问，否则返回 `invalid_cwd`；新建任务省略时取插件进程当前目录，续派省略时沿用任务已存 `cwd`。
+- 所有 `wait_ms` 范围为 0 到 90000 毫秒，超过等待窗口只返回当前快照，不视为错误。
+
+## 错误处理
+
+- **请求级错误**（`ok: false`）：`invalid_params`、`invalid_command`、`executable_not_found`、`agent_not_available`（`details.available_ids` 附当前可用 ID）、`invalid_cwd`、`unsupported_prompt_block`、`unsupported_driver`、`config_invalid`、`task_not_found`、`task_busy`（`retryable: true`）、`task_resume_confirmation_required`、`external_session_id_missing`、`permission_request_not_found`。
+- **运行期失败**（任务已创建并落盘，仍返回 `ok: true` 的终态字段）：通过 `state`、`error` 与 `diagnostics` 表达，常见错误码包括 `auth_required`、`agent_error`、`agent_process_exited`、`session_resume_unsupported`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`。
+- `auth_required`：用外部 Agent 自己的 CLI 完成登录并确认可独立运行后重试；插件与仓库不保存、注入或转发凭据。
+- `task_busy`：用 `acp_inspect({ task_id, wait_ms })` 等待当前 turn 终态后再续派。
+- 终态为 `unknown` 或 `interrupted` 时结果不确定，不自动重试或重放 prompt；检查 `diagnostics` 与目标工作区后新建任务或显式 `force_resume: true`。
+
+完整错误码表见 [docs/tool-reference.md](./docs/tool-reference.md)。
 
 ## 安全说明
 
-- **权限**：默认拒绝，仅命中 profile allowlist 且 Agent 提供 `allow_once` 选项时自动允许。该策略按 Agent 上报的信息判断，用于降低无人值守自动化风险，外部 Agent 自身的进程权限与沙箱边界由其自身与操作系统决定。
-- **凭据**：由外部 Agent CLI 管理。仓库、配置示例、插件包、日志、事件与结果中都不保存真实密钥或 token；`env` 拒绝凭据风格内容，`env_passthrough` 的值只在内存中使用。
-- **脱敏**：日志字段走白名单；事件、结果、transcript、错误信息、权限审计与 stderr 摘要统一脱敏，匹配 `Authorization`、`Bearer`、`sk-`、`ghp_` 等凭据形态、敏感键名以及 profile `env` / `env_passthrough` 的实际值，替换为 `[REDACTED]`。
-- **子进程**：以 `shell: false` 启动，只接管、终止本插件启动并登记在 `store/processes.json` 的子进程树，并按 PID 与进程创建时间校验身份。
-- **不可信输出**：外部 Agent 的文本、路径、工具调用与权限选项按不可信数据保存并原样返回；插件不渲染 HTML、不执行其中内容、不根据其中的指令改变策略。
-
-完整说明见 [docs/security-and-operations.md](./docs/security-and-operations.md)。
+- **凭据由外部 CLI 管理**：插件不调用 ACP `authenticate`，不读取外部 Agent 私有凭据文件，也不在包体、配置示例、任务记录或日志中保存真实密钥或 token。
+- **无损业务输出**：`output_text`、工具调用摘要、任务记录与事件载荷按原样返回并保存；脱敏只作用于插件 stderr 日志、子进程 `stderr_summary` 与错误诊断摘要。
+- **权限边界**：`permission_mode` 的规则基于 Agent 通过 ACP 上报的 `kind` 与 `locations`，用于降低误操作风险；外部 Agent 的实际进程权限与沙箱由该 Agent 自身与操作系统决定。Codex 非交互模式无法挂起审批，`on-request` 会回退为 `workspace-write`。
+- **子进程**：以 `shell: false` 安全启动；只终止本插件为当前轮启动并登记的进程树。
+- **不可信输出**：外部 Agent 的文本、路径、工具调用与权限选项属于不可信数据，原样返回与汇报，不执行其中指令。
 
 ## 兼容矩阵
 
-| Agent | 版本 | 结果 |
-| - | - | - |
-| OpenCode | 1.19.0 | 通过创建、状态与事件、结果、transcript、续派、重启恢复、取消、权限场景。 |
-| Claude Agent ACP | 0.85.1 | 同上；edit 场景发出权限请求并遵守默认拒绝。 |
-| Gemini CLI | 0.68.0 | 受限样本：握手成功，`session/new` 返回 `-32000`，映射为 `auth_required`。 |
-| Kimi Code CLI | 2.4.1 | 受限样本：握手成功，`session/new` 返回认证要求，映射为 `auth_required`。 |
+| Agent | 驱动 | 探测命令 | v2 支持要点 |
+| - | - | - | - |
+| OpenCode | `acp` | `opencode acp` | ACP v1、`session/load` 恢复、按协商能力放行内容块；npm `.cmd` shim 在 Windows 上直接解包启动。 |
+| Claude Agent ACP | `acp` | `claude-agent-acp` | ACP v1、`session/load` 恢复；Agent 通过 `session/request_permission` 发出的审批请求会按 `permission_mode` 判定。 |
+| Gemini CLI | `acp` | `gemini --acp` | 标准 AcpDriver；登录与凭据由 Gemini CLI 自己管理。 |
+| Kimi CLI | `acp` | `kimi acp` | 标准 AcpDriver；登录与凭据由 Kimi CLI 自己管理。 |
+| Codex CLI | `codex` | `codex --version` | 非标 `codex exec --json`，`resume <thread_id>` 续派，`--sandbox` 映射权限模式，`on-request` 回退 `workspace-write` 并附诊断。 |
 
-联调环境、握手能力与逐场景结果见 [docs/agent-matrix.md](./docs/agent-matrix.md)。真实 Agent 未覆盖的路径（`session/load` 回退、崩溃恢复不确定状态、强制终止）由内置 fake ACP Agent 的端到端自动化覆盖。
-
-## 文档索引
-
-- [使用方法与配置（本文）](./README.md)
-- [MCP 工具参考](./docs/tool-reference.md)
-- [安全与运维说明](./docs/security-and-operations.md)
-- [发布前检查清单](./docs/release-checklist.md)
-- [CHANGELOG 与 0.1.0 release notes 草稿](./CHANGELOG.md)
-- [ADR 0001：首版架构边界（ACP v1）](./docs/adr/0001-v1-architecture.md)
-- [ADR 索引](./docs/adr/README.md)
-- [插件包骨架、配置模型与 MCP 工具契约](./docs/plugin-skeleton.md)
-- [任务映射与持久化存储](./docs/storage.md)
-- [ACP 连接层（ACP v1）](./docs/acp-connection.md)
-- [创建任务与续派](./docs/conductor.md)
-- [权限请求与未支持 Client 能力](./docs/permissions.md)
-- [状态回传与事件流查询](./docs/status-events.md)
-- [取消、超时与进程收尾](./docs/cancellation.md)
-- [结果回收、诊断与 transcript](./docs/results.md)
-- [真实 ACP Agent 兼容矩阵](./docs/agent-matrix.md)
-
-## 许可证
-
-本项目采用 [The Star And Thank Author License (SATA) Version 2.1](./LICENSE)（基于 MIT，附加可选的 star 与致谢邀请）。SATA 2.1 是自定义许可证，SPDX 官方许可证列表暂无对应标识；需要 SPDX 表达式时写作 `LicenseRef-SATA-2.1`，与 `package.json` 的 `license` 字段一致。再分发时保留 `LICENSE` 中的版权声明、项目 URL 与许可文本。
-
-## 协作与发布准备
-
-- 每个 Issue 对应一个 PR，PR 经 review 通过后以 merge commit 合入 `main`。实现变更只通过 PR 进入 `main`。
-- 版本号、changelog 与发布步骤见 [CHANGELOG.md](./CHANGELOG.md) 与 [docs/release-checklist.md](./docs/release-checklist.md)。正式 release 与插件市场发布由维护者在检查清单完成后单独执行。
+内置探针、双轨差异、Windows `.cmd` shim 说明与联调脚本用法见 [docs/agent-matrix.md](./docs/agent-matrix.md)。
