@@ -800,7 +800,7 @@ test("unsupported stopReason credentials are redacted in the top-level result er
   const rawStopReason = "token=" + credential;
   writeConfig(dataDir, [makeFakeProfile(workspace, {
     profileId: "fake-invalid-stop",
-    scenario: "no-updates",
+    scenario: "streaming-slow",
     stopReason: rawStopReason,
     allowedCwdRoots: [workspace]
   })]);
@@ -822,9 +822,26 @@ test("unsupported stopReason credentials are redacted in the top-level result er
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.status, "failed");
   assert.equal(result.error.code, "protocol_error");
+  assert.equal(result.error.message.includes(credential), false);
   assert.equal(result.error.details.stop_reason.includes(credential), false);
+  assert.equal(result.error.details.stop_reason.includes(rawStopReason), false);
   assert.match(result.error.details.stop_reason, /\[REDACTED\]/);
+  assert.equal(result.output_text, "workingdone");
+  const events = await collectEvents(runtime, created.task_id);
+  assert.deepEqual(events.filter((event) => event.type === "agent_message_chunk").map((event) => event.payload.content.text), ["working", "done"]);
+  const transcript = await collectTranscript(runtime, { task_id: created.task_id, limit: 10 });
+  assert.equal(transcript.filter((item) => item.type === "agent_message_chunk").map((item) => item.text).join(""), "workingdone");
   const persistedResult = fs.readFileSync(runtime.store.paths.resultFile(created.turn_id), "utf8");
   assert.equal(persistedResult.includes(credential), false);
+  assert.equal(persistedResult.includes(rawStopReason), false);
   assert.match(persistedResult, /\[REDACTED\]/);
+  const stateFile = path.join(dataDir, "store", "state.json");
+  const stateText = fs.readFileSync(stateFile, "utf8");
+  assert.equal(stateText.includes(credential), false);
+  assert.equal(stateText.includes(rawStopReason), false);
+  assert.match(stateText, /\[REDACTED\]/);
+  const storedTree = readTreeText(path.join(dataDir, "store"));
+  assert.equal(storedTree.includes(credential), false);
+  assert.equal(storedTree.includes(rawStopReason), false);
+  assert.equal(storedTree.includes("workingdone"), true);
 });
