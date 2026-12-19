@@ -29,6 +29,7 @@ export function getDataPaths(dataDir) {
   return Object.freeze({
     root,
     config: path.join(root, "config.json"),
+    discoveryCache: path.join(root, "discovery-cache.json"),
     storeDir,
     state: path.join(storeDir, "state.json"),
     eventsDir,

@@ -5,7 +5,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   AcpError,
   AcpV1Adapter,
@@ -15,10 +15,12 @@ import {
   launchAcpConnection
 } from "../src/acp/index.mjs";
 import { ALLOWED_LOG_FIELDS, createLogger } from "../src/log.mjs";
+import { discoverAgents } from "../src/discovery.mjs";
 import {
   createLogCapture,
   createTempDir,
   exitCleanupHelperPath,
+  fakeAgentPath,
   isProcessAlive,
   makeFakeProfile,
   readTrace,
@@ -1396,5 +1398,147 @@ test("connection layer sources do not reference Bunny matter files or MiniMax Co
     for (const token of forbidden) {
       assert.equal(content.includes(token), false, `${file} references forbidden state path token ${token}`);
     }
+  }
+});
+
+test("AcpConnection forwards plan spawnOptions to spawnImpl for Windows cmd wrappers", () => {
+  const tempDir = createTempDir();
+  try {
+    const spacedDir = path.join(tempDir, "space dir");
+    fs.mkdirSync(spacedDir, { recursive: true });
+    const cmdPath = path.join(spacedDir, "wrapper.cmd");
+    fs.writeFileSync(cmdPath, "@echo off\r\necho wrapper\r\n", "utf8");
+    const profile = makeFakeProfile(tempDir, { command: cmdPath, args: ["hello world"] });
+    const env = {
+      ComSpec: "C:" + String.fromCharCode(92) + "Windows" + String.fromCharCode(92) + "System32" + String.fromCharCode(92) + "cmd.exe",
+      PATH: spacedDir,
+      PATHEXT: ".COM;.EXE;.BAT;.CMD"
+    };
+    let captured = null;
+    assert.throws(
+      () => launchAcpConnection({
+        profile,
+        cwd: tempDir,
+        env,
+        platform: "win32",
+        spawnImpl: (command, args, options) => {
+          captured = { command, args, options };
+          const failure = new Error("stop after capture");
+          failure.code = "EACCES";
+          throw failure;
+        }
+      }),
+      (error) => error instanceof AcpError && error.code === "spawn_failed"
+    );
+    assert.ok(captured);
+    assert.equal(captured.command, env.ComSpec);
+    assert.deepEqual(captured.args.slice(0, 3), ["/d", "/s", "/c"]);
+    assert.equal(captured.options.shell, false);
+    assert.equal(captured.options.windowsVerbatimArguments, true);
+    const expectedCwd = typeof fs.realpathSync.native === "function" ? fs.realpathSync.native(tempDir) : fs.realpathSync(tempDir);
+    assert.equal(
+      process.platform === "win32" ? captured.options.cwd.toLowerCase() : captured.options.cwd,
+      process.platform === "win32" ? expectedCwd.toLowerCase() : expectedCwd
+    );
+  } finally {
+    removeTempDir(tempDir);
+  }
+});
+
+test("AcpConnection starts a discovered generic .cmd agent from a spaced path through production spawn options", { skip: process.platform !== "win32" }, async () => {
+  const tempDir = createTempDir();
+  const trace = path.join(tempDir, "trace.jsonl");
+  let adapter = null;
+  try {
+    const spacedBin = path.join(tempDir, "bin dir");
+    fs.mkdirSync(spacedBin, { recursive: true });
+    const cmdPath = path.join(spacedBin, "opencode.cmd");
+    const batchLine = "@echo off" + String.fromCharCode(13, 10)
+      + '"' + process.execPath + '" "' + fakeAgentPath + '" --trace "' + trace + '" %*'
+      + String.fromCharCode(13, 10);
+    fs.writeFileSync(cmdPath, batchLine, "utf8");
+    const env = {
+      SystemRoot: process.env.SystemRoot,
+      SystemDrive: process.env.SystemDrive,
+      ComSpec: process.env.ComSpec || "cmd.exe",
+      PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD",
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
+      PATH: spacedBin
+    };
+    const discovery = await discoverAgents({ dataDir: path.join(tempDir, "data"), env, probeTimeoutMs: 5000 });
+    const snapshot = discovery.agents.find((agent) => agent.id === "opencode");
+    assert.ok(snapshot);
+    assert.equal(snapshot.available, true, JSON.stringify(snapshot));
+    assert.equal(snapshot.shim_type, "cmd-wrapper");
+    assert.equal(snapshot.resolved_path, cmdPath);
+    assert.ok(snapshot.resolved_path.includes(" "));
+    const profile = makeFakeProfile(tempDir, {
+      command: snapshot.resolved_path,
+      args: snapshot.args,
+      envPassthrough: [],
+      env: {}
+    });
+    adapter = await connectAcpAgent({
+      profile,
+      cwd: tempDir,
+      env,
+      logger: createLogger({ stream: createLogCapture().stream }),
+      requestTimeoutMs: 5000
+    });
+    assert.equal(adapter.protocolVersion, 1);
+    assert.equal(adapter.agentInfo.name, "fake-acp-agent");
+    const messages = readTrace(trace);
+    assert.ok(messages.filter((message) => message.method === "initialize").length >= 2);
+    await adapter.shutdown();
+    await waitFor(() => !isProcessAlive(adapter.connection.pid), {
+      timeoutMs: 3000,
+      description: "generic cmd agent exit"
+    });
+  } finally {
+    await closeSafely(adapter);
+    removeTempDir(tempDir);
+  }
+});
+
+test("AcpConnection keeps npm .cmd shims launching node directly", { skip: process.platform !== "win32" }, async () => {
+  const tempDir = createTempDir();
+  const trace = path.join(tempDir, "trace.jsonl");
+  let adapter = null;
+  try {
+    const binDir = path.join(tempDir, "bin dir");
+    const pkgDir = path.join(binDir, "node_modules", "fake-acp", "bin");
+    fs.mkdirSync(pkgDir, { recursive: true });
+    const entry = path.join(pkgDir, "cli.mjs");
+    fs.writeFileSync(entry, "import " + JSON.stringify(pathToFileURL(fakeAgentPath).href) + ";" + String.fromCharCode(10), "utf8");
+    const cmdPath = path.join(binDir, "fake-acp.cmd");
+    const BS = String.fromCharCode(92);
+    const cmdLine = "@ECHO off" + String.fromCharCode(13, 10)
+      + '"%~dp0' + BS + 'node.exe" "%~dp0' + BS + 'node_modules' + BS + 'fake-acp' + BS + 'bin' + BS + 'cli.mjs" %*'
+      + String.fromCharCode(13, 10);
+    fs.writeFileSync(cmdPath, cmdLine, "utf8");
+    const profile = makeFakeProfile(tempDir, {
+      command: cmdPath,
+      args: ["--trace", trace],
+      envPassthrough: [],
+      env: {}
+    });
+    adapter = await connectAcpAgent({
+      profile,
+      cwd: tempDir,
+      logger: createLogger({ stream: createLogCapture().stream }),
+      requestTimeoutMs: 5000
+    });
+    assert.equal(adapter.protocolVersion, 1);
+    assert.equal(adapter.agentInfo.name, "fake-acp-agent");
+    assert.ok(readTrace(trace).some((message) => message.method === "initialize"));
+    await adapter.shutdown();
+    await waitFor(() => !isProcessAlive(adapter.connection.pid), {
+      timeoutMs: 3000,
+      description: "npm shim agent exit"
+    });
+  } finally {
+    await closeSafely(adapter);
+    removeTempDir(tempDir);
   }
 });
