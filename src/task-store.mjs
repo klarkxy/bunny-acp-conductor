@@ -1,0 +1,1082 @@
+import fs from "node:fs";
+import path from "node:path";
+import { ERROR_CODES, isPlainObject } from "./errors.mjs";
+import { STORE_ERROR_CODES, StoreError, validationError } from "./store/errors.mjs";
+import { getDataPaths, TASK_ID_PATTERN } from "./paths.mjs";
+import { createDefaultProcessProbe, getProcessStartTimeAsync } from "./store/process-info.mjs";
+import {
+  FORCE_TERMINATE_CONFIRM_MS,
+  PROCESS_START_TIME_TOLERANCE_MS,
+  terminateProcessTree
+} from "./acp/process-tree.mjs";
+
+export const TASK_SCHEMA_VERSION = 2;
+export const TERMINAL_LIFECYCLE_STATES = new Set([
+  "completed",
+  "cancelled",
+  "failed",
+  "interrupted",
+  "unknown"
+]);
+export const ACTIVE_LIFECYCLE_STATES = new Set([
+  "starting",
+  "running",
+  "waiting_permission",
+  "cancelling"
+]);
+export const TERMINAL_TURN_STATES = TERMINAL_LIFECYCLE_STATES;
+export const MAX_TERMINAL_EVENT_BUFFER = 500;
+export const DEFAULT_MAX_EVENTS_PER_TASK = 20000;
+export const DEFAULT_MAX_EVENT_BYTES = 65536;
+export const DEFAULT_RETENTION_POLICY = Object.freeze({
+  max_events_per_task: DEFAULT_MAX_EVENTS_PER_TASK,
+  max_event_bytes: DEFAULT_MAX_EVENT_BYTES,
+  superseded_task_retention_ms: null,
+  result_retention_ms: null
+});
+
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const EVENT_TYPES_WITH_TEXT = new Set(["agent_message_chunk"]);
+
+function clone(value) {
+  return value === undefined ? undefined : structuredClone(value);
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+export function stateFromPhase(phase) {
+  if (phase === "prepared") return "starting";
+  if (phase === "dispatching" || phase === "dispatched") return "running";
+  return phase;
+}
+
+export function phaseFromState(state) {
+  if (state === "starting") return "prepared";
+  if (state === "running" || state === "waiting_permission" || state === "cancelling") return "dispatched";
+  return state;
+}
+
+function normalizeLaunch(launch) {
+  if (!isPlainObject(launch)) return { command: "", args: [] };
+  return {
+    command: typeof launch.command === "string" ? launch.command : "",
+    args: Array.isArray(launch.args) ? launch.args.map((arg) => String(arg)) : []
+  };
+}
+
+export function normalizeActiveChild(raw) {
+  if (!isPlainObject(raw)) return null;
+  if (!Number.isInteger(raw.pid) || raw.pid <= 0) return null;
+  if (typeof raw.started_at !== "string" || !Number.isFinite(Date.parse(raw.started_at))) return null;
+  if (typeof raw.command !== "string" || raw.command.length === 0) return null;
+  return {
+    pid: raw.pid,
+    started_at: raw.started_at,
+    command: raw.command
+  };
+}
+
+function normalizeOptionalText(value) {
+  if (value === undefined || value === null) return null;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function normalizeError(value) {
+  if (isPlainObject(value)) return clone(value);
+  return value === undefined ? null : clone(value);
+}
+
+function deriveHydratedPromptDelivered(state, forcedCancel, diagnostics) {
+  if (diagnostics && [false, true, "unknown"].includes(diagnostics.prompt_delivered)) {
+    return diagnostics.prompt_delivered;
+  }
+  if (state === "completed") return true;
+  if (state === "cancelled") return forcedCancel === true ? "unknown" : true;
+  if (state === "failed") return true;
+  if (state === "interrupted" || state === "unknown") return "unknown";
+  return false;
+}
+
+function deriveHydratedReason(state, diagnostics) {
+  if (diagnostics && typeof diagnostics.reason === "string" && diagnostics.reason.length > 0) {
+    return diagnostics.reason;
+  }
+  if (state === "interrupted" && diagnostics?.interrupted_reason === "host_restarted") {
+    return "conductor_restarted_while_running";
+  }
+  if (diagnostics && typeof diagnostics.interrupted_reason === "string") {
+    return diagnostics.interrupted_reason;
+  }
+  return null;
+}
+
+function hydrateTurn(raw, index, taskId, externalSessionId) {
+  const state = typeof raw.state === "string" ? raw.state : "starting";
+  const phase = phaseFromState(state);
+  const diagnostics = isPlainObject(raw.diagnostics) ? clone(raw.diagnostics) : null;
+  const forcedCancelFlag = raw.forced_cancel === true;
+  const promptDelivered = deriveHydratedPromptDelivered(state, forcedCancelFlag, diagnostics);
+  const turnIndex = Number.isInteger(raw.turn_index) ? raw.turn_index : index + 1;
+  return {
+    turn_id: raw.turn_id,
+    task_id: taskId,
+    turn_index: turnIndex,
+    seq: turnIndex,
+    prompt: raw.prompt === undefined ? null : clone(raw.prompt),
+    state,
+    phase,
+    outcome: state,
+    stop_reason: raw.stop_reason ?? null,
+    prompt_delivered: promptDelivered,
+    error: normalizeError(raw.error),
+    completed_at: raw.completed_at ?? null,
+    finished_at: raw.completed_at ?? null,
+    forced_cancel: phase === "cancelled" ? forcedCancelFlag : null,
+    reason: deriveHydratedReason(state, diagnostics),
+    external_session_id: externalSessionId,
+    idempotency_key: null,
+    jsonrpc_request_id: null,
+    prompt_sha256: null,
+    prompt_bytes: null,
+    prompt_summary: null,
+    started_at: raw.started_at ?? null,
+    dispatching_at: null,
+    dispatched_at: null,
+    output_text: typeof raw.output_text === "string" ? raw.output_text : "",
+    tool_calls_summary: Array.isArray(raw.tool_calls_summary) ? clone(raw.tool_calls_summary) : [],
+    usage: raw.usage ?? null,
+    diagnostics
+  };
+}
+
+function deriveTaskForcedCancel(record) {
+  if (record.reopened_for_force_resume === true) return false;
+  const turns = Array.isArray(record.turns) ? record.turns : [];
+  const latest = turns.length > 0 ? turns[turns.length - 1] : null;
+  if (!latest) return record.forced_cancel === true;
+  if (latest.forced_cancel === true) return true;
+  if (isPlainObject(latest.diagnostics) && latest.diagnostics.forced_cancel === true) return true;
+  return false;
+}
+
+function lifecycleForRecord(record) {
+  if (typeof record.lifecycle_state === "string" && TERMINAL_LIFECYCLE_STATES.has(record.lifecycle_state)) {
+    return record.lifecycle_state;
+  }
+  if (typeof record.lifecycle_state === "string" && ACTIVE_LIFECYCLE_STATES.has(record.lifecycle_state)) {
+    return record.lifecycle_state;
+  }
+  const status = record.status ?? record.lifecycle_state ?? "starting";
+  if (status === "created") return "starting";
+  if (TERMINAL_LIFECYCLE_STATES.has(status) || ACTIVE_LIFECYCLE_STATES.has(status)) return status;
+  return "starting";
+}
+
+function activeTurnIdForRecord(record) {
+  const turns = Array.isArray(record.turns) ? record.turns : [];
+  const currentId = record.current_turn_id ?? record.active_turn_id ?? null;
+  const current = currentId ? turns.find((turn) => turn.turn_id === currentId) : null;
+  if (current) {
+    const state = current.state ?? stateFromPhase(current.phase);
+    if (!TERMINAL_LIFECYCLE_STATES.has(state)) return current.turn_id;
+    return null;
+  }
+  const latest = turns.length > 0 ? turns[turns.length - 1] : null;
+  if (latest) {
+    const state = latest.state ?? stateFromPhase(latest.phase);
+    if (!TERMINAL_LIFECYCLE_STATES.has(state)) return latest.turn_id;
+  }
+  return null;
+}
+
+function toTaskTurnDocument(turn) {
+  const state = turn.state ?? stateFromPhase(turn.phase);
+  return {
+    turn_id: turn.turn_id,
+    turn_index: Number.isInteger(turn.turn_index) ? turn.turn_index : turn.seq,
+    prompt: turn.prompt === undefined ? null : clone(turn.prompt),
+    state,
+    stop_reason: turn.stop_reason ?? null,
+    output_text: typeof turn.output_text === "string" ? turn.output_text : "",
+    tool_calls_summary: Array.isArray(turn.tool_calls_summary) ? clone(turn.tool_calls_summary) : [],
+    usage: turn.usage ?? null,
+    error: normalizeError(turn.error),
+    diagnostics: turn.diagnostics === undefined || turn.diagnostics === null ? null : clone(turn.diagnostics),
+    forced_cancel: turn.forced_cancel === true,
+    started_at: turn.started_at ?? null,
+    completed_at: turn.completed_at ?? turn.finished_at ?? null
+  };
+}
+
+export function toTaskDocument(record) {
+  const turns = Array.isArray(record.turns) ? record.turns : [];
+  const latest = turns.length > 0 ? turns[turns.length - 1] : null;
+  return {
+    schema_version: TASK_SCHEMA_VERSION,
+    task_id: record.task_id,
+    agent_id: record.agent_id ?? record.agent_profile_id ?? record.profile_id ?? null,
+    profile_id: record.profile_id ?? record.agent_id ?? record.agent_profile_id ?? null,
+    driver: record.driver ?? "acp",
+    launch: normalizeLaunch(record.launch),
+    cwd: record.cwd ?? null,
+    external_session_id: normalizeOptionalText(record.external_session_id),
+    lifecycle_state: lifecycleForRecord(record),
+    permission_mode: record.permission_mode ?? "workspace-write",
+    model: record.model ?? null,
+    mode: record.mode ?? null,
+    forced_cancel: deriveTaskForcedCancel(record),
+    metadata: {
+      bunny_item_id: record.metadata?.bunny_item_id ?? null,
+      bunny_task_id: record.metadata?.bunny_task_id ?? null
+    },
+    active_child: record.active_child ? {
+      pid: record.active_child.pid,
+      started_at: record.active_child.started_at,
+      command: record.active_child.command
+    } : null,
+    active_turn_id: activeTurnIdForRecord(record),
+    latest_turn_id: latest?.turn_id ?? null,
+    last_error: record.last_error ? clone(record.last_error) : null,
+    created_at: record.created_at ?? null,
+    updated_at: record.updated_at ?? null,
+    turns: turns.map(toTaskTurnDocument)
+  };
+}
+
+export function toTaskSummary(record) {
+  const doc = toTaskDocument(record);
+  return {
+    task_id: doc.task_id,
+    agent_id: doc.agent_id,
+    profile_id: doc.profile_id,
+    driver: doc.driver,
+    launch: doc.launch,
+    cwd: doc.cwd,
+    external_session_id: doc.external_session_id,
+    state: doc.lifecycle_state,
+    permission_mode: doc.permission_mode,
+    model: doc.model,
+    mode: doc.mode,
+    metadata: doc.metadata,
+    active_child: doc.active_child,
+    active_turn_id: doc.active_turn_id,
+    latest_turn_id: doc.latest_turn_id,
+    forced_cancel: doc.forced_cancel,
+    last_error: doc.last_error,
+    created_at: doc.created_at,
+    updated_at: doc.updated_at,
+    turns: doc.turns.map((turn) => ({
+      turn_id: turn.turn_id,
+      turn_index: turn.turn_index,
+      state: turn.state,
+      stop_reason: turn.stop_reason,
+      error: turn.error,
+      diagnostics: turn.diagnostics,
+      forced_cancel: turn.forced_cancel,
+      started_at: turn.started_at,
+      completed_at: turn.completed_at
+    }))
+  };
+}
+
+export function writeJsonAtomic(filePath, data) {
+  const directory = path.dirname(filePath);
+  fs.mkdirSync(directory, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  const serialized = `${JSON.stringify(data, null, 2)}\n`;
+  try {
+    fs.writeFileSync(tmpPath, serialized, { encoding: "utf8" });
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Temporary cleanup is best effort.
+    }
+    throw new StoreError(
+      STORE_ERROR_CODES.IO,
+      `Failed to persist ${path.basename(filePath)}: ${error.message}`,
+      { retryable: false, details: { file: path.basename(filePath), cause: error?.code ?? null } }
+    );
+  }
+}
+
+function extractEventText(payload) {
+  if (!isPlainObject(payload)) return null;
+  if (isPlainObject(payload.content) && payload.content.type === "text" && typeof payload.content.text === "string") {
+    return payload.content.text;
+  }
+  if (Array.isArray(payload.content)) {
+    const parts = [];
+    for (const block of payload.content) {
+      if (isPlainObject(block) && block.type === "text" && typeof block.text === "string") parts.push(block.text);
+    }
+    if (parts.length > 0) return parts.join("");
+  }
+  if (typeof payload.text === "string") return payload.text;
+  return null;
+}
+
+function toV1Event(entry) {
+  return {
+    seq: entry.seq,
+    ts: entry.created_at,
+    turn_id: entry.turn_id,
+    type: entry.kind,
+    payload: clone(entry.payload),
+    replay: entry.replay === true,
+    late: entry.late === true,
+    truncated: entry.truncated === true,
+    unknown: entry.unknown === true
+  };
+}
+
+export class TaskStore {
+  #paths;
+  #now;
+  #logger;
+  #probe;
+  #stderr;
+  #recoverOnOpen;
+  #tasks = new Map();
+  #turnIndex = new Map();
+  #activeEventsByTask = new Map();
+  #activeRuntimeByTask = new Map();
+  #createIdempotency = new Map();
+  #turnIdempotency = new Map();
+  #opened = false;
+
+  constructor({
+    dataDir = null,
+    paths = null,
+    now = nowIso,
+    logger = null,
+    processProbe = null,
+    stderr = process.stderr,
+    recoverOnOpen = true
+  } = {}) {
+    this.#paths = paths ?? getDataPaths(dataDir);
+    this.#now = typeof now === "function" ? now : nowIso;
+    this.#logger = logger;
+    this.#probe = processProbe ?? createDefaultProcessProbe();
+    this.#stderr = stderr && typeof stderr.write === "function" ? stderr : process.stderr;
+    this.#recoverOnOpen = recoverOnOpen !== false;
+  }
+
+  get paths() {
+    return this.#paths;
+  }
+
+  get isOpen() {
+    return this.#opened;
+  }
+
+  get activeEventsByTask() {
+    return this.#activeEventsByTask;
+  }
+
+  get activeRuntimeByTask() {
+    return this.#activeRuntimeByTask;
+  }
+
+  async open({ recover = this.#recoverOnOpen } = {}) {
+    fs.mkdirSync(this.#paths.tasksDir, { recursive: true });
+    this.#opened = true;
+    if (recover !== false) {
+      return this.recoverInterruptedTasks();
+    }
+    return { changed: false, recovered: [] };
+  }
+
+  async close() {
+    this.#opened = false;
+    this.#tasks.clear();
+    this.#turnIndex.clear();
+    this.#activeEventsByTask.clear();
+    this.#activeRuntimeByTask.clear();
+    this.#createIdempotency.clear();
+    this.#turnIdempotency.clear();
+  }
+
+  #warnCorrupt(fileName, error) {
+    const message = error && typeof error.message === "string" ? error.message : "invalid task record";
+    const line = `[bunny-acp-conductor] skipping corrupt task file ${fileName}: ${message}\n`;
+    try {
+      this.#stderr.write(line);
+    } catch {
+      // stderr warnings are best effort.
+    }
+    if (this.#logger && typeof this.#logger.warn === "function") {
+      try {
+        this.#logger.warn("task_file_corrupt", { file: fileName, count: 1 });
+      } catch {
+        // Logger failures must not stop startup.
+      }
+    }
+  }
+
+  #readTaskDocument(taskId) {
+    let file;
+    try {
+      file = this.#paths.taskFile(taskId);
+    } catch {
+      return null;
+    }
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch (error) {
+      if (error && error.code === "ENOENT") return null;
+      throw new StoreError(
+        STORE_ERROR_CODES.IO,
+        `Unable to read task file for ${taskId}: ${error.message}`,
+        { retryable: false, details: { task_id: taskId } }
+      );
+    }
+    let raw;
+    try {
+      raw = JSON.parse(text);
+    } catch (error) {
+      this.#warnCorrupt(path.basename(file), error);
+      return null;
+    }
+    if (
+      !isPlainObject(raw) ||
+      raw.schema_version !== TASK_SCHEMA_VERSION ||
+      raw.task_id !== taskId ||
+      !Array.isArray(raw.turns)
+    ) {
+      this.#warnCorrupt(path.basename(file), new Error("task file does not match the v2 task record structure"));
+      return null;
+    }
+    return raw;
+  }
+
+  #hydrateRecord(raw) {
+    const externalSessionId = normalizeOptionalText(raw.external_session_id);
+    const turns = raw.turns
+      .filter((turn) => isPlainObject(turn) && typeof turn.turn_id === "string")
+      .map((turn, index) => hydrateTurn(turn, index, raw.task_id, externalSessionId));
+    const latest = turns.length > 0 ? turns[turns.length - 1] : null;
+    const lifecycle = typeof raw.lifecycle_state === "string" && (
+      TERMINAL_LIFECYCLE_STATES.has(raw.lifecycle_state) || ACTIVE_LIFECYCLE_STATES.has(raw.lifecycle_state)
+    ) ? raw.lifecycle_state : "starting";
+    const metadata = {
+      bunny_item_id: raw.metadata?.bunny_item_id ?? null,
+      bunny_task_id: raw.metadata?.bunny_task_id ?? null
+    };
+    const activeChild = normalizeActiveChild(raw.active_child);
+    const record = {
+      schema_version: TASK_SCHEMA_VERSION,
+      task_id: raw.task_id,
+      agent_id: raw.agent_id ?? raw.profile_id ?? null,
+      profile_id: raw.profile_id ?? raw.agent_id ?? null,
+      driver: raw.driver ?? "acp",
+      launch: normalizeLaunch(raw.launch),
+      cwd: raw.cwd ?? null,
+      external_session_id: externalSessionId,
+      lifecycle_state: lifecycle,
+      permission_mode: typeof raw.permission_mode === "string" ? raw.permission_mode : "workspace-write",
+      model: raw.model ?? null,
+      mode: raw.mode ?? null,
+      forced_cancel: raw.forced_cancel === true,
+      metadata,
+      active_child: activeChild,
+      active_turn_id: raw.active_turn_id ?? null,
+      latest_turn_id: raw.latest_turn_id ?? latest?.turn_id ?? null,
+      last_error: isPlainObject(raw.last_error) ? clone(raw.last_error) : null,
+      created_at: raw.created_at ?? null,
+      updated_at: raw.updated_at ?? null,
+      turns,
+      // v1 runtime-compatible view (not persisted)
+      agent_profile_id: raw.agent_id ?? raw.profile_id ?? null,
+      status: lifecycle,
+      current_turn_id: raw.latest_turn_id ?? raw.active_turn_id ?? latest?.turn_id ?? null,
+      prompt_delivered: latest ? latest.prompt_delivered : false,
+      last_event_seq: 0,
+      earliest_available_seq: 1,
+      last_event_at: null,
+      cancel_requested_at: null,
+      superseded_by_task_id: null,
+      idempotency_key: null,
+      request_fingerprint: null,
+      reopened_for_force_resume: false
+    };
+    return record;
+  }
+
+  #cacheRecord(record) {
+    this.#tasks.set(record.task_id, record);
+    for (const turn of record.turns ?? []) {
+      if (turn && typeof turn.turn_id === "string") this.#turnIndex.set(turn.turn_id, record.task_id);
+    }
+    return record;
+  }
+
+  getRecord(taskId) {
+    if (typeof taskId !== "string" || !TASK_ID_PATTERN.test(taskId)) return null;
+    if (this.#tasks.has(taskId)) return this.#tasks.get(taskId);
+    const raw = this.#readTaskDocument(taskId);
+    if (!raw) return null;
+    return this.#cacheRecord(this.#hydrateRecord(raw));
+  }
+
+  requireRecord(taskId) {
+    const record = this.getRecord(taskId);
+    if (!record) {
+      throw new StoreError(ERROR_CODES.TASK_NOT_FOUND, `Conductor task ${taskId} was not found.`, {
+        retryable: false,
+        details: { task_id: taskId }
+      });
+    }
+    return record;
+  }
+
+  putRecord(record) {
+    return this.#cacheRecord(record);
+  }
+
+  persistRecord(record) {
+    const document = toTaskDocument(record);
+    writeJsonAtomic(this.#paths.taskFile(document.task_id), document);
+    return document;
+  }
+
+  findTurnRecord(turnId) {
+    if (typeof turnId !== "string" || turnId.length === 0) return null;
+    const indexedTaskId = this.#turnIndex.get(turnId);
+    if (indexedTaskId) {
+      const record = this.getRecord(indexedTaskId);
+      const turn = record?.turns?.find((entry) => entry.turn_id === turnId) ?? null;
+      if (record && turn) return { record, turn };
+    }
+    let names = [];
+    try {
+      names = fs.readdirSync(this.#paths.tasksDir).filter((name) => name.endsWith(".json"));
+    } catch {
+      return null;
+    }
+    for (const name of names) {
+      const taskId = name.slice(0, -".json".length);
+      if (!TASK_ID_PATTERN.test(taskId)) continue;
+      const record = this.getRecord(taskId);
+      if (!record) continue;
+      const turn = record.turns.find((entry) => entry.turn_id === turnId);
+      if (turn) return { record, turn };
+    }
+    return null;
+  }
+
+  #readDiskRecords() {
+    let names = [];
+    try {
+      names = fs.readdirSync(this.#paths.tasksDir).filter((name) => name.endsWith(".json"));
+    } catch (error) {
+      if (error && error.code === "ENOENT") return [];
+      throw new StoreError(STORE_ERROR_CODES.IO, `Unable to scan task directory: ${error.message}`, {
+        retryable: false,
+        details: { directory: "tasks" }
+      });
+    }
+    const records = [];
+    for (const name of names) {
+      const taskId = name.slice(0, -".json".length);
+      if (!TASK_ID_PATTERN.test(taskId)) continue;
+      if (this.#tasks.has(taskId)) {
+        records.push(this.#tasks.get(taskId));
+        continue;
+      }
+      const raw = this.#readTaskDocument(taskId);
+      if (!raw) continue;
+      records.push(this.#hydrateRecord(raw));
+    }
+    return records;
+  }
+
+  listTasks({ limit = 50, state = null, cwd = null } = {}) {
+    const max = Number.isInteger(limit) && limit >= 0 ? limit : 50;
+    const summaries = [];
+    for (const record of this.#readDiskRecords()) {
+      const lifecycle = lifecycleForRecord(record);
+      if (state !== null && state !== undefined && lifecycle !== state) continue;
+      if (cwd !== null && cwd !== undefined && record.cwd !== cwd) continue;
+      summaries.push(toTaskSummary(record));
+    }
+    summaries.sort((a, b) => {
+      const updated = String(b.updated_at ?? "").localeCompare(String(a.updated_at ?? ""));
+      if (updated !== 0) return updated;
+      return String(b.created_at ?? "").localeCompare(String(a.created_at ?? ""));
+    });
+    return summaries.slice(0, max);
+  }
+
+  findTaskIdBySession(externalSessionId) {
+    if (typeof externalSessionId !== "string" || externalSessionId.length === 0) return null;
+    for (const record of this.#readDiskRecords()) {
+      if (record.external_session_id === externalSessionId) return record.task_id;
+    }
+    return null;
+  }
+
+  findInFlightTurnBySession(externalSessionId, { excludeTaskId = null } = {}) {
+    if (typeof externalSessionId !== "string" || externalSessionId.length === 0) return null;
+    for (const record of this.#readDiskRecords()) {
+      if (excludeTaskId !== null && record.task_id === excludeTaskId) continue;
+      if (record.external_session_id !== externalSessionId) continue;
+      for (const turn of record.turns) {
+        const state = turn.state ?? stateFromPhase(turn.phase);
+        if (!TERMINAL_LIFECYCLE_STATES.has(state)) {
+          return { task_id: record.task_id, turn_id: turn.turn_id, phase: turn.phase };
+        }
+      }
+    }
+    return null;
+  }
+
+  countInFlightTurns(profileId) {
+    let count = 0;
+    for (const record of this.#readDiskRecords()) {
+      if ((record.agent_id ?? record.agent_profile_id) !== profileId && record.profile_id !== profileId) continue;
+      for (const turn of record.turns) {
+        const state = turn.state ?? stateFromPhase(turn.phase);
+        if (!TERMINAL_LIFECYCLE_STATES.has(state)) count += 1;
+      }
+    }
+    return count;
+  }
+
+  registerActiveChild(taskId, child) {
+    const record = this.requireRecord(taskId);
+    if (!isPlainObject(child)) {
+      throw validationError([{ path: "$.child", message: "must be an object" }], "Active child input is invalid.");
+    }
+    const errors = [];
+    if (!Number.isInteger(child.pid) || child.pid <= 0) {
+      errors.push({ path: "$.child.pid", message: "must be a positive integer" });
+    }
+    if (typeof child.started_at !== "string" || !Number.isFinite(Date.parse(child.started_at))) {
+      errors.push({ path: "$.child.started_at", message: "must be an ISO-8601 timestamp" });
+    }
+    if (typeof child.command !== "string" || child.command.length === 0) {
+      errors.push({ path: "$.child.command", message: "must be a non-empty string" });
+    }
+    if (errors.length > 0) throw validationError(errors, "Active child input is invalid.");
+    record.active_child = {
+      pid: child.pid,
+      started_at: child.started_at,
+      command: child.command
+    };
+    record.updated_at = this.#now();
+    this.persistRecord(record);
+    return clone(record.active_child);
+  }
+
+  clearActiveChild(taskId) {
+    const record = this.requireRecord(taskId);
+    record.active_child = null;
+    record.updated_at = this.#now();
+    this.persistRecord(record);
+    return null;
+  }
+
+  appendEvent({
+    task_id,
+    turn_id = null,
+    type,
+    payload = {},
+    replay = false,
+    late = false,
+    unknown = false,
+    maxEventBytes = DEFAULT_MAX_EVENT_BYTES,
+    maxEventsPerTask = DEFAULT_MAX_EVENTS_PER_TASK
+  } = {}) {
+    this.#assertOpen();
+    const errors = [];
+    if (typeof task_id !== "string" || task_id.length < 1 || task_id.length > 256 || CONTROL_CHARS.test(task_id)) {
+      errors.push({ path: "$.task_id", message: "must be a non-empty string of at most 256 characters without control characters" });
+    }
+    if (turn_id !== null && (typeof turn_id !== "string" || turn_id.length < 1 || turn_id.length > 256 || CONTROL_CHARS.test(turn_id))) {
+      errors.push({ path: "$.turn_id", message: "must be a non-empty string of at most 256 characters without control characters or null" });
+    }
+    if (typeof type !== "string" || type.trim() === "" || type.length > 128 || CONTROL_CHARS.test(type)) {
+      errors.push({ path: "$.type", message: "must be a non-empty string of at most 128 characters without control characters" });
+    }
+    if (!isPlainObject(payload)) {
+      errors.push({ path: "$.payload", message: "must be an object" });
+    } else {
+      try {
+        JSON.stringify(payload);
+      } catch {
+        errors.push({ path: "$.payload", message: "must be JSON-serializable" });
+      }
+    }
+    for (const [field, value] of [["replay", replay], ["late", late], ["unknown", unknown]]) {
+      if (typeof value !== "boolean") errors.push({ path: `$.${field}`, message: "must be a boolean" });
+    }
+    if (errors.length > 0) throw validationError(errors, "Event input is invalid.");
+
+    const record = this.requireRecord(task_id);
+    let normalizedTurnId = turn_id;
+    let effectiveLate = late === true;
+    if (normalizedTurnId !== null) {
+      const turn = record.turns.find((entry) => entry.turn_id === normalizedTurnId);
+      if (!turn) {
+        throw validationError(
+          [{ path: "$.turn_id", message: "must reference a turn that belongs to the task" }],
+          "Event input is invalid."
+        );
+      }
+      const turnState = turn.phase ?? turn.state;
+      if (TERMINAL_TURN_STATES.has(turnState) || TERMINAL_LIFECYCLE_STATES.has(record.status ?? record.lifecycle_state)) {
+        effectiveLate = true;
+        normalizedTurnId = null;
+      }
+    }
+    if (effectiveLate) normalizedTurnId = null;
+
+    const seq = (record.last_event_seq ?? 0) + 1;
+    const ts = this.#now();
+    const event = {
+      seq,
+      ts,
+      turn_id: normalizedTurnId,
+      type,
+      payload: clone(payload),
+      replay: replay === true,
+      late: effectiveLate,
+      truncated: false,
+      unknown: unknown === true
+    };
+    let serialized = JSON.stringify(event);
+    if (Buffer.byteLength(serialized, "utf8") > maxEventBytes) {
+      event.payload = { truncated: true };
+      event.truncated = true;
+      serialized = JSON.stringify(event);
+      if (Buffer.byteLength(serialized, "utf8") > maxEventBytes) {
+        throw validationError(
+          [{ path: "$.type", message: `event envelope exceeds max_event_bytes (${maxEventBytes}) even with a truncated payload` }],
+          "Event input is invalid."
+        );
+      }
+    }
+    const entry = {
+      cursor: seq,
+      seq,
+      turn_id: normalizedTurnId,
+      kind: type,
+      type,
+      payload: clone(event.payload),
+      created_at: ts,
+      ts,
+      replay: event.replay,
+      late: event.late,
+      truncated: event.truncated,
+      unknown: event.unknown
+    };
+    const list = this.#activeEventsByTask.get(task_id) ?? [];
+    list.push(entry);
+    this.#activeEventsByTask.set(task_id, list);
+    record.last_event_seq = seq;
+    record.last_event_at = ts;
+    record.updated_at = ts;
+
+    const taskTerminal = TERMINAL_LIFECYCLE_STATES.has(record.status ?? record.lifecycle_state);
+    let maxEvents = Number.isInteger(maxEventsPerTask) && maxEventsPerTask >= 0 ? maxEventsPerTask : DEFAULT_MAX_EVENTS_PER_TASK;
+    if (taskTerminal) maxEvents = Math.min(maxEvents, MAX_TERMINAL_EVENT_BUFFER);
+    this.#trimBuffer(record, task_id, maxEvents);
+
+    const runtime = this.#activeRuntimeByTask.get(task_id) ?? { currentOutputChunks: [], toolCallsMap: new Map() };
+    if (!entry.replay && !entry.late) {
+      if (EVENT_TYPES_WITH_TEXT.has(type)) {
+        const text = extractEventText(entry.payload);
+        if (typeof text === "string" && text.length > 0) runtime.currentOutputChunks.push(text);
+      }
+      if ((type === "tool_call" || type === "tool_call_update") && typeof entry.payload.toolCallId === "string") {
+        runtime.toolCallsMap.set(entry.payload.toolCallId, clone(entry.payload));
+      }
+    }
+    if (!taskTerminal) this.#activeRuntimeByTask.set(task_id, runtime);
+    return toV1Event(entry);
+  }
+
+  #trimBuffer(record, taskId, maxEvents) {
+    const list = this.#activeEventsByTask.get(taskId);
+    if (!list) return;
+    const max = Number.isInteger(maxEvents) && maxEvents >= 0 ? maxEvents : 0;
+    let kept = list;
+    if (max <= 0) kept = [];
+    else if (list.length > max) kept = list.slice(list.length - max);
+    if (kept.length === 0) {
+      this.#activeEventsByTask.set(taskId, []);
+      record.earliest_available_seq = (record.last_event_seq ?? 0) + 1;
+      return;
+    }
+    this.#activeEventsByTask.set(taskId, kept);
+    record.earliest_available_seq = kept[0].seq;
+  }
+
+  trimEventsForTask(taskId, maxEventsPerTask) {
+    this.#assertOpen();
+    const record = this.requireRecord(taskId);
+    const list = this.#activeEventsByTask.get(taskId) ?? [];
+    const max = Number.isInteger(maxEventsPerTask) && maxEventsPerTask >= 0 ? maxEventsPerTask : DEFAULT_MAX_EVENTS_PER_TASK;
+    const before = list.length;
+    this.#trimBuffer(record, taskId, max);
+    const afterList = this.#activeEventsByTask.get(taskId) ?? [];
+    return {
+      task_id: taskId,
+      trimmed: Math.max(0, before - afterList.length),
+      kept: afterList.length,
+      earliest_available_seq: record.earliest_available_seq,
+      last_event_seq: record.last_event_seq ?? 0,
+      discarded_trailing: 0
+    };
+  }
+
+  retainTerminalEvents(taskId) {
+    const record = this.getRecord(taskId);
+    if (!record) return;
+    const list = this.#activeEventsByTask.get(taskId);
+    if (list) this.#trimBuffer(record, taskId, Math.min(MAX_TERMINAL_EVENT_BUFFER, list.length));
+    this.#activeRuntimeByTask.delete(taskId);
+  }
+
+  eventsTaskIds() {
+    return [...this.#activeEventsByTask.keys()];
+  }
+
+  listEvents(taskId, { after_cursor = 0, limit = 100 } = {}) {
+    this.#assertOpen();
+    if (typeof taskId !== "string" || taskId.length < 1 || taskId.length > 256 || CONTROL_CHARS.test(taskId)) {
+      throw validationError([{ path: "$.task_id", message: "must be a non-empty string of at most 256 characters without control characters" }], "Task id is invalid.");
+    }
+    if (!Number.isInteger(after_cursor) || after_cursor < 0) {
+      throw validationError([{ path: "$.after_cursor", message: "must be a non-negative integer" }], "Event cursor is invalid.");
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw validationError([{ path: "$.limit", message: "must be an integer between 1 and 500" }], "Event limit is invalid.");
+    }
+    const record = this.requireRecord(taskId);
+    const events = this.#activeEventsByTask.get(taskId) ?? [];
+    const earliest = record.earliest_available_seq ?? 1;
+    const gap = after_cursor < earliest - 1;
+    const threshold = gap ? earliest - 1 : after_cursor;
+    const matched = events.filter((entry) => entry.seq > threshold);
+    const page = matched.slice(0, limit).map(toV1Event);
+    const hasMore = matched.length > limit;
+    const nextCursor = page.length > 0 ? page[page.length - 1].seq : after_cursor;
+    return {
+      task_id: record.task_id,
+      events: page,
+      next_cursor: nextCursor,
+      has_more: hasMore,
+      earliest_cursor: earliest,
+      trimmed_before: gap,
+      gap
+    };
+  }
+
+  taskHasEvent({ task_id, type, predicate = null } = {}) {
+    this.#assertOpen();
+    const errors = [];
+    if (typeof task_id !== "string" || task_id === "") {
+      errors.push({ path: "$.task_id", message: "must be a non-empty string" });
+    }
+    if (typeof type !== "string" || type.length === 0 || type.length > 128 || CONTROL_CHARS.test(type)) {
+      errors.push({ path: "$.type", message: "must be a non-empty string of at most 128 characters without control characters" });
+    }
+    if (predicate !== null && typeof predicate !== "function") {
+      errors.push({ path: "$.predicate", message: "must be a function or null" });
+    }
+    if (errors.length > 0) throw validationError(errors, "Event query input is invalid.");
+    const events = this.#activeEventsByTask.get(task_id) ?? [];
+    for (const entry of events) {
+      if (entry.kind !== type) continue;
+      const payload = isPlainObject(entry.payload) ? entry.payload : null;
+      if (predicate === null || predicate(payload, toV1Event(entry)) === true) return true;
+    }
+    return false;
+  }
+
+  rememberCreateIdempotency(entry) {
+    const key = JSON.stringify([entry.bunny_item_id ?? null, entry.bunny_task_id ?? null, entry.idempotency_key]);
+    this.#createIdempotency.set(key, clone(entry));
+    return clone(entry);
+  }
+
+  lookupCreateIdempotency({ bunny_item_id = null, bunny_task_id = null, idempotency_key }) {
+    if (typeof idempotency_key !== "string" || idempotency_key.length === 0) return null;
+    const key = JSON.stringify([bunny_item_id ?? null, bunny_task_id ?? null, idempotency_key]);
+    const entry = this.#createIdempotency.get(key);
+    return entry ? clone(entry) : null;
+  }
+
+  createIdempotencySize() {
+    return this.#createIdempotency.size;
+  }
+
+  rememberTurnIdempotency(taskId, idempotencyKey, turnId) {
+    if (typeof idempotencyKey !== "string" || idempotencyKey.length === 0) return;
+    this.#turnIdempotency.set(`${taskId}\u0000${idempotencyKey}`, turnId);
+  }
+
+  lookupTurnIdempotency(taskId, idempotencyKey) {
+    if (typeof idempotencyKey !== "string" || idempotencyKey.length === 0) return null;
+    return this.#turnIdempotency.get(`${taskId}\u0000${idempotencyKey}`) ?? null;
+  }
+
+  reopenTaskForForceResume(taskId) {
+    this.#assertOpen();
+    const record = this.requireRecord(taskId);
+    if (typeof record.external_session_id !== "string" || record.external_session_id.length === 0) {
+      throw new StoreError("external_session_id_missing", `Conductor task ${taskId} has no external_session_id to resume.`, {
+        retryable: false,
+        details: { task_id: taskId }
+      });
+    }
+    const lifecycle = lifecycleForRecord(record);
+    const latest = record.turns.length > 0 ? record.turns[record.turns.length - 1] : null;
+    const forcedCancel = record.forced_cancel === true ||
+      latest?.forced_cancel === true ||
+      (isPlainObject(latest?.diagnostics) && latest.diagnostics.forced_cancel === true);
+    if (!(lifecycle === "interrupted" || lifecycle === "unknown" || forcedCancel)) {
+      throw new StoreError(
+        STORE_ERROR_CODES.INVALID_STATE_TRANSITION,
+        `Task ${taskId} in state ${lifecycle} is not reopenable for force resume.`,
+        { retryable: false, details: { task_id: taskId, lifecycle_state: lifecycle, forced_cancel: forcedCancel } }
+      );
+    }
+    record.last_error = null;
+    record.active_child = null;
+    record.active_turn_id = null;
+    record.forced_cancel = false;
+    record.reopened_for_force_resume = true;
+    record.updated_at = this.#now();
+    this.persistRecord(record);
+    return toTaskSummary(record);
+  }
+
+  async #cleanupOrphanChild(activeChild, taskId) {
+    if (!activeChild || !Number.isInteger(activeChild.pid) || activeChild.pid <= 0) return null;
+    const pid = activeChild.pid;
+    if (pid === process.pid) {
+      return { pid, terminated: false, reason: "self_pid_refused" };
+    }
+    let actualStart = null;
+    try {
+      actualStart = await getProcessStartTimeAsync(pid);
+    } catch {
+      actualStart = null;
+    }
+    const recordedMs = typeof activeChild.started_at === "string" ? Date.parse(activeChild.started_at) : NaN;
+    const actualMs = typeof actualStart === "string" ? Date.parse(actualStart) : NaN;
+    if (
+      !Number.isFinite(recordedMs) ||
+      !Number.isFinite(actualMs) ||
+      Math.abs(actualMs - recordedMs) > PROCESS_START_TIME_TOLERANCE_MS
+    ) {
+      if (this.#logger && typeof this.#logger.warn === "function") {
+        try {
+          this.#logger.warn("orphan_process_identity_mismatch", { task_id: taskId, count: 1 });
+        } catch {
+          // Best effort.
+        }
+      }
+      return { pid, terminated: false, reason: "identity_mismatch_or_unavailable" };
+    }
+    const termination = await terminateProcessTree(pid, {
+      platform: process.platform,
+      probe: this.#probe,
+      processGroup: process.platform !== "win32",
+      confirmTimeoutMs: FORCE_TERMINATE_CONFIRM_MS,
+      logger: this.#logger
+    });
+    return {
+      pid,
+      terminated: termination.confirmed !== false,
+      confirmed: termination.confirmed !== false,
+      method: termination.method ?? null
+    };
+  }
+
+  async recoverInterruptedTasks({ now } = {}) {
+    const timestamp = now ?? this.#now();
+    fs.mkdirSync(this.#paths.tasksDir, { recursive: true });
+    const taskIds = new Set();
+    let names = [];
+    try {
+      names = fs.readdirSync(this.#paths.tasksDir).filter((name) => name.endsWith(".json"));
+    } catch (error) {
+      if (error && error.code !== "ENOENT") throw error;
+    }
+    for (const name of names) {
+      const taskId = name.slice(0, -".json".length);
+      if (TASK_ID_PATTERN.test(taskId)) taskIds.add(taskId);
+    }
+    for (const taskId of this.#tasks.keys()) taskIds.add(taskId);
+
+    const recovered = [];
+    for (const taskId of taskIds) {
+      const record = this.getRecord(taskId);
+      if (!record) continue;
+      const lifecycle = lifecycleForRecord(record);
+      const latest = record.turns.length > 0 ? record.turns[record.turns.length - 1] : null;
+      const latestState = latest ? (latest.state ?? stateFromPhase(latest.phase)) : null;
+      const taskInProgress = !TERMINAL_LIFECYCLE_STATES.has(lifecycle);
+      const latestInProgress = latest !== null && !TERMINAL_TURN_STATES.has(latestState);
+      if (!taskInProgress && !latestInProgress) continue;
+
+      const orphanProcess = await this.#cleanupOrphanChild(record.active_child, taskId);
+      const interruptedTurnIds = [];
+      let lastTurnReason = "conductor_restarted_while_running";
+      for (const turn of record.turns) {
+        const phase = turn.phase ?? phaseFromState(turn.state);
+        const state = turn.state ?? stateFromPhase(phase);
+        if (TERMINAL_TURN_STATES.has(phase) || TERMINAL_TURN_STATES.has(state)) continue;
+        const legacyReason = "conductor_restarted_while_running";
+        turn.phase = "interrupted";
+        turn.state = "interrupted";
+        turn.outcome = "interrupted";
+        turn.prompt_delivered = "unknown";
+        turn.forced_cancel = null;
+        turn.reason = legacyReason;
+        turn.finished_at = timestamp;
+        turn.completed_at = timestamp;
+        turn.diagnostics = {
+          ...(isPlainObject(turn.diagnostics) ? turn.diagnostics : {}),
+          interrupted_reason: "host_restarted"
+        };
+        interruptedTurnIds.push(turn.turn_id);
+        lastTurnReason = legacyReason;
+      }
+      record.status = "interrupted";
+      record.lifecycle_state = "interrupted";
+      record.prompt_delivered = "unknown";
+      record.active_child = null;
+      record.active_turn_id = null;
+      record.reopened_for_force_resume = false;
+      record.updated_at = timestamp;
+      this.putRecord(record);
+      this.persistRecord(record);
+      this.retainTerminalEvents(taskId);
+      recovered.push({
+        task_id: taskId,
+        turn_id: interruptedTurnIds[interruptedTurnIds.length - 1] ?? null,
+        action: "recovered_interrupted",
+        status: "interrupted",
+        reason: lastTurnReason,
+        diagnostics: { interrupted_reason: "host_restarted" },
+        orphan_process: orphanProcess
+      });
+    }
+    return { changed: recovered.length > 0, recovered };
+  }
+
+  #assertOpen() {
+    if (!this.#opened) {
+      throw new StoreError(STORE_ERROR_CODES.IO, "Task store is not open.", { details: { reason: "not_open" } });
+    }
+  }
+}

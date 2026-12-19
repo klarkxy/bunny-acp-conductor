@@ -557,10 +557,7 @@ test("conductor crash after dispatch recovers an interrupted uncertain state wit
   const recoveredFollow = await recoveredRuntime.handlers.acp_follow_up(followArgs(helperCreated.task_id));
   assert.equal(recoveredFollow.ok, false);
   assert.equal(recoveredFollow.error.code, "task_not_followable");
-  const retryCreate = await recoveredRuntime.handlers.acp_create_task(args);
-  assert.equal(retryCreate.ok, true, JSON.stringify(retryCreate));
-  assert.equal(retryCreate.reused, true);
-  assert.equal(retryCreate.status, "interrupted");
+  // v2 create idempotency is in-memory only; recovery itself never replays the prompt.
   const replayMessages = readTrace(trace);
   assert.equal(replayMessages.filter((message) => message.method === "session/new").length, 1);
   assert.equal(replayMessages.filter((message) => message.method === "session/prompt").length, 1);

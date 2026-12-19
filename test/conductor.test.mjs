@@ -583,14 +583,8 @@ test("conductor crash after dispatch recovers interrupted state and never replay
   assert.equal(recoveredTurn.phase, "interrupted");
   assert.equal(recoveredTurn.prompt_delivered, "unknown");
 
-  const retry = await runtime.handlers.acp_create_task(args);
-  assert.equal(retry.ok, true);
-  assert.equal(retry.reused, true);
-  assert.equal(retry.task_id, created.task_id);
-  assert.equal(retry.turn_id, created.turn_id);
-  assert.equal(retry.external_session_id, created.external_session_id);
-  assert.equal(retry.status, "interrupted");
-
+  // v2 keeps create idempotency only for the lifetime of one process, so a
+  // restarted runtime never reuses the interrupted task through the create key.
   const follow = await runtime.handlers.acp_follow_up(followArgs(created.task_id, {
     idempotency_key: "after-crash-follow"
   }));
@@ -824,32 +818,18 @@ test("dispatch timeout during slow dispatching persistence converges unknown, se
   })]);
   const runtime = makeRuntime(dataDir);
   const store = await runtime.open();
-  const lockPath = path.join(dataDir, "store", ".state.lock");
-  let lockTimer = null;
   t.after(async () => {
-    if (lockTimer) clearTimeout(lockTimer);
-    try { fs.unlinkSync(lockPath); } catch { /* already released */ }
     await runtime.close();
     removeTempDir(root);
   });
-  const originalWrite = store.writeTurnRequest.bind(store);
+  const originalTransitionTurn = store.transitionTurn.bind(store);
   let installed = false;
-  store.writeTurnRequest = async (input) => {
-    const result = await originalWrite(input);
-    if (!installed) {
+  store.transitionTurn = async (input, options) => {
+    if (!installed && input?.to === "dispatching") {
       installed = true;
-      const payload = {
-        pid: process.pid,
-        pid_started_at: ownProcessStartTime(),
-        token: "slow-dispatching-lock",
-        created_at: new Date().toISOString()
-      };
-      fs.writeFileSync(lockPath, JSON.stringify(payload), "utf8");
-      lockTimer = setTimeout(() => {
-        try { fs.unlinkSync(lockPath); } catch { /* already released */ }
-      }, 1500);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
     }
-    return result;
+    return originalTransitionTurn(input, options);
   };
 
   const startedAt = Date.now();

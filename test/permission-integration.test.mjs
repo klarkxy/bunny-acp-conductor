@@ -50,13 +50,16 @@ function createArgs(workspace, overrides = {}) {
   };
 }
 
-function readTaskEvents(dataDir, taskId) {
-  const file = path.join(dataDir, "store", "events", `${taskId}.jsonl`);
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, "utf8")
-    .split(/\r?\n/)
-    .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line));
+function readTaskEvents(store, taskId) {
+  const events = [];
+  let after = 0;
+  for (let pages = 0; pages < 100; pages += 1) {
+    const page = store.listEvents(taskId, { after_cursor: after, limit: 500 });
+    events.push(...page.events);
+    if (!page.has_more || page.events.length === 0 || page.next_cursor === after) break;
+    after = page.next_cursor;
+  }
+  return events;
 }
 
 function responseFor(trace, id) {
@@ -112,10 +115,10 @@ test("runtime enforces the profile allowlist, default deny, and persists redacte
   assert.ok(secondResponse, "permission response 802 must be written");
   assert.deepEqual(secondResponse.result, { outcome: { outcome: "cancelled" } });
 
-  await waitFor(() => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 2, {
+  await waitFor(() => readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision").length === 2, {
     description: "two permission audit events"
   });
-  const allEvents = readTaskEvents(dataDir, created.task_id);
+  const allEvents = readTaskEvents(runtime.store, created.task_id);
   assert.deepEqual(allEvents.map((event) => event.seq), allEvents.map((_, index) => index + 1));
   assert.ok(allEvents.some((event) => event.type === "tool_call"), "normalized session updates share the same event stream");
   const events = allEvents.filter((event) => event.type === "permission_decision");
@@ -151,7 +154,7 @@ test("runtime enforces the profile allowlist, default deny, and persists redacte
   assert.equal(denied.tool_call.kind, "execute");
   assert.ok(denied.tool_call.title.includes("[REDACTED]"));
   assert.ok(!JSON.stringify(denied).includes("supersecret123"));
-  const rawEventFile = fs.readFileSync(path.join(dataDir, "store", "events", `${created.task_id}.jsonl`), "utf8");
+  const rawEventFile = JSON.stringify(readTaskEvents(runtime.store, created.task_id));
   assert.ok(!rawEventFile.includes("supersecret123"));
 });
 
@@ -183,10 +186,10 @@ test("runtime default deny selects reject_once then reject_always and treats unc
   const secondResponse = responseFor(trace, 812);
   assert.deepEqual(secondResponse.result, { outcome: { outcome: "selected", optionId: "reject-always-d2" } });
 
-  await waitFor(() => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 2, {
+  await waitFor(() => readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision").length === 2, {
     description: "two default-deny audit events"
   });
-  const events = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision");
+  const events = readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision");
   assert.equal(events[0].payload.request_id, 811);
   assert.equal(events[0].payload.policy, "default_deny");
   assert.equal(events[0].payload.reason, "default_deny");
@@ -233,10 +236,10 @@ test("pending permission requests receive cancelled on $/cancel_request while ot
   assert.ok(allowedResponse, "request 822 must be answered");
   assert.deepEqual(allowedResponse.result, { outcome: { outcome: "selected", optionId: "allow-once-c2" } });
 
-  await waitFor(() => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 2, {
+  await waitFor(() => readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision").length === 2, {
     description: "two cancel-pending audit events"
   });
-  const events = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision");
+  const events = readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision");
   const byRequest = new Map(events.map((event) => [event.payload.request_id, event.payload]));
   assert.equal(byRequest.get(821).decision, "cancelled");
   assert.equal(byRequest.get(821).policy, "cancelled");
@@ -294,10 +297,10 @@ test("undeclared client methods return -32601 with one-time events and the turn 
   }
 
   await waitFor(
-    () => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request").length === 5,
+    () => readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "unsupported_client_request").length === 5,
     { description: "five one-time unsupported request events" }
   );
-  const events = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request");
+  const events = readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "unsupported_client_request");
   assert.deepEqual(events.map((event) => event.payload.method).sort(), [
     "elicitation/create",
     "fs/read_text_file",
@@ -459,7 +462,7 @@ test("store.appendEvent allocates monotonic seq, updates task event state, valid
   assert.equal(task.last_event_seq, 2);
   assert.equal(task.last_event_at, store.getTask(taskId).last_event_at);
   assert.ok(typeof task.last_event_at === "string");
-  const events = readTaskEvents(dataDir, taskId);
+  const events = readTaskEvents(store, taskId);
   assert.deepEqual(events.map((event) => event.seq), [1, 2]);
   assert.deepEqual(events[0].payload, { decision: "denied" });
 
@@ -527,16 +530,15 @@ test("runtime redacts agent-controlled optionId, string request_id and unsupport
   assert.equal(unsupportedResponse.error.code, -32601);
 
   await waitFor(
-    () => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 1 &&
-      readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request").length === 1,
+    () => readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision").length === 1 &&
+      readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "unsupported_client_request").length === 1,
     { description: "permission and unsupported audit events" }
   );
-  const eventFile = path.join(dataDir, "store", "events", `${created.task_id}.jsonl`);
-  const rawEventFile = fs.readFileSync(eventFile, "utf8");
+  const rawEventFile = JSON.stringify(readTaskEvents(runtime.store, created.task_id));
   for (const forbidden of ["promptTokenValue123", "exact-secret-value", rawSecretOptionId, rawSecretRequestId]) {
-    assert.ok(!rawEventFile.includes(forbidden), `event log must not contain ${forbidden.slice(0, 24)}`);
+    assert.ok(!rawEventFile.includes(forbidden), `event buffer must not contain ${forbidden.slice(0, 24)}`);
   }
-  const events = readTaskEvents(dataDir, created.task_id);
+  const events = readTaskEvents(runtime.store, created.task_id);
   const permissionEvent = events.find((event) => event.type === "permission_decision");
   assert.equal(permissionEvent.payload.outcome.outcome, "selected");
   assert.equal(permissionEvent.payload.outcome.optionId, permissionEvent.payload.option.option_id);
@@ -587,148 +589,13 @@ test("runtime rejects permission requests for unregistered sessions and keeps th
   assert.ok(registeredResponse, "registered-session permission request must be answered");
   assert.deepEqual(registeredResponse.result, { outcome: { outcome: "selected", optionId: "allow-once-u2" } });
 
-  await waitFor(() => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 1, {
+  await waitFor(() => readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision").length === 1, {
     description: "one permission audit event for the registered session"
   });
-  const events = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision");
+  const events = readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision");
   assert.equal(events[0].payload.request_id, 852);
   assert.equal(events[0].payload.decision, "allowed");
   assert.equal(events[0].payload.matched_rule, "read-workspace");
-});
-
-async function createStoredTask(store, workspace, suffix) {
-  const promptSha = (suffix === "1" ? "a" : "b").repeat(64);
-  return store.createTask({
-    bunny_item_id: `item-${suffix}`,
-    bunny_task_id: `task-${suffix}`,
-    agent_profile_id: "fake-acp",
-    cwd: workspace,
-    idempotency_key: `create-${suffix}`,
-    request_fingerprint: computeRequestFingerprint({
-      agent_profile_id: "fake-acp",
-      cwd: workspace,
-      prompt_sha256: promptSha
-    }),
-    prompt_sha256: promptSha,
-    prompt_bytes: 5,
-    prompt_summary: "hello"
-  });
-}
-
-function crashEventLine(seq, ts) {
-  return JSON.stringify({
-    seq,
-    ts,
-    turn_id: null,
-    type: "permission_decision",
-    payload: { decision: "denied" },
-    replay: false,
-    late: false,
-    truncated: false,
-    unknown: false
-  }) + "\n";
-}
-
-test("startup recovery reconciles an appended event tail with a lagging state sequence", async (t) => {
-  const dataDir = createTempDir("bac-perm-crash-startup-");
-  const workspace = path.join(dataDir, "workspace");
-  fs.mkdirSync(workspace, { recursive: true });
-  const storeOptions = {
-    dataDir,
-    logger: silentLogger,
-    env: { MINIMAX_DATA_DIR: "C:\\nonexistent-minimax-dir" },
-    homedir: path.join(dataDir, "home"),
-    recoverOnOpen: false
-  };
-  let store = await openStore(storeOptions);
-  try {
-    const created = await createStoredTask(store, workspace, "1");
-    const taskId = created.task.task_id;
-    await store.appendEvent({
-      task_id: taskId,
-      turn_id: created.turn.turn_id,
-      type: "permission_decision",
-      payload: { decision: "denied" }
-    });
-    await store.close();
-    const eventsFile = path.join(dataDir, "store", "events", `${taskId}.jsonl`);
-    const crashTs = "2026-12-19T01:02:03.000Z";
-    fs.appendFileSync(eventsFile, crashEventLine(2, crashTs), "utf8");
-
-    store = await openStore(storeOptions);
-    assert.equal(store.getTask(taskId).last_event_seq, 1);
-    const report = await store.recoverOnStartup();
-    assert.equal(report.reconciled_event_sequences, 1);
-    assert.equal(store.getTask(taskId).last_event_seq, 2);
-    assert.equal(store.getTask(taskId).last_event_at, crashTs);
-
-    const next = await store.appendEvent({
-      task_id: taskId,
-      turn_id: null,
-      type: "permission_decision",
-      payload: { decision: "denied" }
-    });
-    assert.equal(next.seq, 3);
-    assert.deepEqual(readTaskEvents(dataDir, taskId).map((event) => event.seq), [1, 2, 3]);
-    await store.applyEventRetention(taskId);
-    assert.deepEqual(readTaskEvents(dataDir, taskId).map((event) => event.seq), [1, 2, 3]);
-    assert.equal(store.getTask(taskId).last_event_seq, 3);
-  } finally {
-    try {
-      await store.close();
-    } catch {
-      // Best effort cleanup.
-    }
-    removeTempDir(dataDir);
-  }
-});
-
-test("appendEvent reconciles a lagging state sequence with the event file tail without reusing seq", async (t) => {
-  const dataDir = createTempDir("bac-perm-crash-append-");
-  const workspace = path.join(dataDir, "workspace");
-  fs.mkdirSync(workspace, { recursive: true });
-  const storeOptions = {
-    dataDir,
-    logger: silentLogger,
-    env: { MINIMAX_DATA_DIR: "C:\\nonexistent-minimax-dir" },
-    homedir: path.join(dataDir, "home"),
-    recoverOnOpen: false
-  };
-  let store = await openStore(storeOptions);
-  try {
-    const created = await createStoredTask(store, workspace, "1");
-    const taskId = created.task.task_id;
-    await store.appendEvent({
-      task_id: taskId,
-      turn_id: created.turn.turn_id,
-      type: "permission_decision",
-      payload: { decision: "denied" }
-    });
-    await store.close();
-    const eventsFile = path.join(dataDir, "store", "events", `${taskId}.jsonl`);
-    fs.appendFileSync(eventsFile, crashEventLine(2, "2026-12-19T02:03:04.000Z"), "utf8");
-
-    store = await openStore(storeOptions);
-    assert.equal(store.getTask(taskId).last_event_seq, 1);
-    const next = await store.appendEvent({
-      task_id: taskId,
-      turn_id: null,
-      type: "permission_decision",
-      payload: { decision: "denied" }
-    });
-    assert.equal(next.seq, 3);
-    assert.equal(store.getTask(taskId).last_event_seq, 3);
-    assert.deepEqual(readTaskEvents(dataDir, taskId).map((event) => event.seq), [1, 2, 3]);
-    await store.applyEventRetention(taskId);
-    assert.deepEqual(readTaskEvents(dataDir, taskId).map((event) => event.seq), [1, 2, 3]);
-  } finally {
-    try {
-      await store.close();
-    } catch {
-      // Best effort cleanup.
-    }
-    removeTempDir(dataDir);
-  }
 });
 
 test("runtime applies config settings max_event_bytes and max_events_per_task on open, create and follow-up", async (t) => {
@@ -761,26 +628,23 @@ test("runtime applies config settings max_event_bytes and max_events_per_task on
     timeoutMs: 6000,
     description: "settings create turn completion"
   });
-  const stateOnDisk = JSON.parse(fs.readFileSync(path.join(dataDir, "store", "state.json"), "utf8"));
-  assert.equal(stateOnDisk.retention.max_event_bytes, 512);
-  assert.equal(stateOnDisk.retention.max_events_per_task, 7);
+  assert.equal(fs.existsSync(path.join(dataDir, "store", "state.json")), false);
   const retentionAfterCreate = runtime.store.getRetentionPolicy();
   assert.equal(retentionAfterCreate.max_event_bytes, 512);
   assert.equal(retentionAfterCreate.max_events_per_task, 7);
 
   await waitFor(
-    () => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 2,
+    () => readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision").length === 2,
     { description: "two truncated permission audit events" }
   );
-  const events = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision");
+  const events = readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision");
   for (const event of events) {
     assert.equal(event.truncated, true);
     assert.deepEqual(event.payload, { truncated: true });
   }
-  const rawLines = fs.readFileSync(path.join(dataDir, "store", "events", `${created.task_id}.jsonl`), "utf8")
-    .split(/\r?\n/)
-    .filter((line) => line.trim() !== "");
-  for (const line of rawLines) assert.ok(Buffer.byteLength(line + "\n", "utf8") <= 512);
+  for (const event of readTaskEvents(runtime.store, created.task_id)) {
+    assert.ok(Buffer.byteLength(JSON.stringify(event) + "\n", "utf8") <= 512);
+  }
 
   writeConfig(dataDir, [profile], { max_event_bytes: 512, max_events_per_task: 9 });
   const followed = await runtime.handlers.acp_follow_up({
@@ -796,9 +660,9 @@ test("runtime applies config settings max_event_bytes and max_events_per_task on
   const retentionAfterFollowUp = runtime.store.getRetentionPolicy();
   assert.equal(retentionAfterFollowUp.max_event_bytes, 512);
   assert.equal(retentionAfterFollowUp.max_events_per_task, 9);
-  const stateAfterFollowUp = JSON.parse(fs.readFileSync(path.join(dataDir, "store", "state.json"), "utf8"));
-  assert.equal(stateAfterFollowUp.retention.max_event_bytes, 512);
-  assert.equal(stateAfterFollowUp.retention.max_events_per_task, 9);
+  const taskDocument = JSON.parse(fs.readFileSync(runtime.store.paths.taskFile(created.task_id), "utf8"));
+  assert.equal(taskDocument.schema_version, 2);
+  assert.equal(taskDocument.turns.length, 2);
 });
 
 test("runtime rejects out-of-range config settings on open and before creating tasks or spawning agents", async (t) => {
@@ -839,7 +703,7 @@ test("runtime rejects out-of-range config settings on open and before creating t
   }
 });
 
-test("unsupported request events stay once per task across follow-ups, reconnect and runtime restart", async (t) => {
+test("unsupported request events stay once per task per process across follow-ups and reconnect", async (t) => {
   const { root, workspace, dataDir } = setupRoot();
   const trace = path.join(root, "trace.jsonl");
   writeConfig(dataDir, [makeFakeProfile(workspace, {
@@ -864,11 +728,11 @@ test("unsupported request events stay once per task across follow-ups, reconnect
     description: "first unsupported-request turn completion"
   });
   await waitFor(
-    () => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request").length === 1,
+    () => readTaskEvents(runtime1.store, created.task_id).filter((event) => event.type === "unsupported_client_request").length === 1,
     { description: "first unsupported request event" }
   );
   assert.equal(
-    readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request")[0].payload.method,
+    readTaskEvents(runtime1.store, created.task_id).filter((event) => event.type === "unsupported_client_request")[0].payload.method,
     "fs/read_text_file"
   );
 
@@ -884,7 +748,7 @@ test("unsupported request events stay once per task across follow-ups, reconnect
   });
   await sleep(120);
   assert.equal(
-    readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request").length,
+    readTaskEvents(runtime1.store, created.task_id).filter((event) => event.type === "unsupported_client_request").length,
     1
   );
 
@@ -901,7 +765,9 @@ test("unsupported request events stay once per task across follow-ups, reconnect
     description: "third unsupported-request turn completion"
   });
   await sleep(150);
-  const unsupportedEvents = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "unsupported_client_request");
+  // The event buffer resets with the process, so the third turn records its own
+  // once-per-task unsupported request event in the restarted runtime.
+  const unsupportedEvents = readTaskEvents(runtime2.store, created.task_id).filter((event) => event.type === "unsupported_client_request");
   assert.equal(unsupportedEvents.length, 1);
   assert.equal(unsupportedEvents[0].payload.method, "fs/read_text_file");
   const errorResponses = readTrace(trace).filter((message) =>
@@ -938,10 +804,10 @@ test("agent exit during a pending permission request disposes it as connection_c
   assert.equal(runtime.store.getTask(created.task_id).status, "unknown");
 
   await waitFor(
-    () => readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision").length === 1,
+    () => readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision").length === 1,
     { timeoutMs: 3000, description: "connection_closed permission audit event" }
   );
-  const events = readTaskEvents(dataDir, created.task_id).filter((event) => event.type === "permission_decision");
+  const events = readTaskEvents(runtime.store, created.task_id).filter((event) => event.type === "permission_decision");
   const payload = events[0].payload;
   assert.equal(payload.decision, "cancelled");
   assert.equal(payload.policy, "cancelled");

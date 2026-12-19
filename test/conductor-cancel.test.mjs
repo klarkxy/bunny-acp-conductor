@@ -983,10 +983,6 @@ test("runtime close reaps the owned process tree and restart recovers interrupte
   const recoveredTurn = store.getTurn(created.turn_id);
   assert.equal(recoveredTurn.phase, recoveredTask.status);
   assert.equal(recoveredTurn.prompt_delivered, "unknown");
-  const retry = await runtime.handlers.acp_create_task(args);
-  assert.equal(retry.ok, true);
-  assert.equal(retry.reused, true);
-  assert.equal(retry.status, recoveredTask.status);
   const follow = await runtime.handlers.acp_follow_up(followArgs(created.task_id, { idempotency_key: "close-reap-follow" }));
   assert.equal(follow.ok, false);
   assert.equal(follow.error.code, "task_not_followable");
