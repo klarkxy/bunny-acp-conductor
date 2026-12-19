@@ -419,7 +419,7 @@ test("loadOptionalProfilesConfig returns zero-config state for a missing file an
   );
 });
 
-test("win32 executable validation rejects plain text and script shims while keeping node PATH resolution", (t) => {
+test("win32 executable resolution keeps node PATH resolution and wraps cmd shims safely while rejecting unsupported files", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bac-win32-command-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -434,7 +434,8 @@ test("win32 executable validation rejects plain text and script shims while keep
   };
   const env = {
     PATH: process.env.PATH,
-    PATHEXT: process.env.PATHEXT
+    PATHEXT: process.env.PATHEXT,
+    ComSpec: process.env.ComSpec || "cmd.exe"
   };
 
   const nodeByPath = prepareLaunchPlan({ ...profile, command: "node" }, { cwd: root, env });
@@ -459,7 +460,87 @@ test("win32 executable validation rejects plain text and script shims while keep
   const cmdPath = path.join(root, "agent-shim.cmd");
   fs.writeFileSync(cmdPath, "@echo off\r\n");
   const cmdCommand = prepareLaunchPlan({ ...profile, command: cmdPath }, { cwd: root, env, platform: "win32" });
-  assert.equal(cmdCommand.ok, false);
-  assert.equal(cmdCommand.error.code, "agent_unavailable");
-  assert.equal(cmdCommand.error.details.command, cmdPath);
+  assert.equal(cmdCommand.ok, true, JSON.stringify(cmdCommand));
+  assert.equal(cmdCommand.plan.shell, false);
+  assert.equal(cmdCommand.plan.shimType, "cmd-wrapper");
+  assert.equal(cmdCommand.plan.command, env.ComSpec);
+  assert.deepEqual(cmdCommand.plan.args.slice(0, 3), ["/d", "/s", "/c"]);
+  assert.equal(cmdCommand.plan.args[3], '""' + cmdPath + '" "--version""');
+  assert.equal(cmdCommand.plan.spawnOptions.windowsVerbatimArguments, true);
+  assert.equal(cmdCommand.plan.resolvedPath, cmdPath);
+});
+
+test("win32 cmd shims unwrap npm and pnpm node entry scripts and ps1 files resolve through PowerShell", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "bac-win32-shim-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const binDir = path.join(root, "bin");
+  const cliDir = path.join(binDir, "node_modules", "fake-cli");
+  fs.mkdirSync(cliDir, { recursive: true });
+  const entryPath = path.join(cliDir, "bin.mjs");
+  fs.writeFileSync(entryPath, "export {};\n", "utf8");
+
+  const npmShimPath = path.join(binDir, "fake-cli.cmd");
+  fs.writeFileSync(
+    npmShimPath,
+    '@ECHO off\r\n"%~dp0\\node.exe" "%~dp0\\node_modules\\fake-cli\\bin.mjs" %*\r\n',
+    "utf8"
+  );
+  const pnpmShimPath = path.join(binDir, "pnpm-cli.cmd");
+  fs.writeFileSync(
+    pnpmShimPath,
+    '@ECHO off\r\n"%dp0%\\node_modules\\fake-cli\\bin.mjs" %*\r\n',
+    "utf8"
+  );
+  const env = {
+    PATH: binDir,
+    PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD",
+    ComSpec: process.env.ComSpec || "cmd.exe"
+  };
+  const profile = {
+    profile_id: "win32-shim-test",
+    display_name: "Win32 Shim Test",
+    command: npmShimPath,
+    args: ["acp"],
+    env_passthrough: [],
+    allowed_cwd_roots: [root],
+    permission: { default: "deny", allow: [] }
+  };
+
+  const npmPlan = prepareLaunchPlan(profile, { cwd: root, env, platform: "win32" });
+  assert.equal(npmPlan.ok, true, JSON.stringify(npmPlan));
+  assert.equal(npmPlan.plan.shimType, "npm-node-shim");
+  assert.equal(npmPlan.plan.command, process.execPath);
+  assert.deepEqual(npmPlan.plan.args, [entryPath, "acp"]);
+  assert.equal(npmPlan.plan.resolvedPath, npmShimPath);
+  assert.equal(npmPlan.plan.shell, false);
+
+  const pnpmPlan = prepareLaunchPlan({ ...profile, command: pnpmShimPath }, { cwd: root, env, platform: "win32" });
+  assert.equal(pnpmPlan.ok, true, JSON.stringify(pnpmPlan));
+  assert.equal(pnpmPlan.plan.shimType, "npm-node-shim");
+  assert.equal(pnpmPlan.plan.command, process.execPath);
+  assert.deepEqual(pnpmPlan.plan.args, [entryPath, "acp"]);
+  assert.equal(pnpmPlan.plan.resolvedPath, pnpmShimPath);
+
+  const pwshPath = path.join(binDir, "pwsh.exe");
+  fs.writeFileSync(pwshPath, "", "utf8");
+  const ps1Path = path.join(root, "agent.ps1");
+  fs.writeFileSync(ps1Path, "Write-Output 'ok'\r\n", "utf8");
+  const ps1Plan = prepareLaunchPlan(
+    { ...profile, command: ps1Path, args: ["-Flag", "value"] },
+    { cwd: root, env, platform: "win32" }
+  );
+  assert.equal(ps1Plan.ok, true, JSON.stringify(ps1Plan));
+  assert.equal(ps1Plan.plan.shimType, "ps1-wrapper");
+  assert.equal(ps1Plan.plan.command, pwshPath);
+  assert.deepEqual(ps1Plan.plan.args, [
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    ps1Path,
+    "-Flag",
+    "value"
+  ]);
+  assert.equal(ps1Plan.plan.shell, false);
 });
