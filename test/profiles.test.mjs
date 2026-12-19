@@ -7,8 +7,10 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_SETTINGS,
   PROFILE_DEFAULTS,
+  buildSpawnEnvironment,
   formatConfigErrors,
   loadConfigFile,
+  loadOptionalProfilesConfig,
   prepareLaunchPlan,
   validateConfig
 } from "../src/profiles.mjs";
@@ -179,7 +181,15 @@ test("environment passthrough names and env constants reject malformed inputs an
 });
 
 test("allowed_cwd_roots, permission rules and timeout ranges are validated", () => {
-  expectConfigErrors(validConfig({ allowed_cwd_roots: [] }), "$.profiles[0].allowed_cwd_roots", "non-empty array");
+  const omittedRoots = validProfile();
+  delete omittedRoots.allowed_cwd_roots;
+  const omittedConfig = validateConfig({ schemaVersion: 1, profiles: [omittedRoots] });
+  assert.equal(omittedConfig.ok, true, JSON.stringify(omittedConfig.errors));
+  assert.deepEqual(omittedConfig.config.profiles[0].allowed_cwd_roots, []);
+  const emptyRoots = validateConfig(validConfig({ allowed_cwd_roots: [] }));
+  assert.equal(emptyRoots.ok, true, JSON.stringify(emptyRoots.errors));
+  assert.deepEqual(emptyRoots.config.profiles[0].allowed_cwd_roots, []);
+  expectConfigErrors(validConfig({ allowed_cwd_roots: "root" }), "$.profiles[0].allowed_cwd_roots", "array of absolute directory paths");
   expectConfigErrors(validConfig({ allowed_cwd_roots: ["relative/root"] }), "$.profiles[0].allowed_cwd_roots[0]", "absolute path");
   expectConfigErrors(validConfig({ permission: { default: "allow", allow: [] } }), "$.profiles[0].permission.default", 'must be "deny"');
   expectConfigErrors(validConfig({ permission: { default: "deny", allow: [{}] } }), "$.profiles[0].permission.allow[0]", "at least one of tool_kinds or path_prefixes");
@@ -226,7 +236,7 @@ test("loadConfigFile handles valid files, invalid JSON and unreadable files with
   assert.match(missing.errors[0].message, /Cannot read config file/);
 });
 
-test("prepareLaunchPlan validates cwd, command and builds a whitelisted child environment without starting a process", (t) => {
+test("prepareLaunchPlan validates cwd and command and passes the host development environment with internal variables stripped", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bac-root-"));
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "bac-outside-"));
   t.after(() => {
@@ -252,10 +262,17 @@ test("prepareLaunchPlan validates cwd, command and builds a whitelisted child en
     PATH: process.env.PATH,
     PATHEXT: process.env.PATHEXT,
     HOME: "/home/example",
+    XDG_CONFIG_HOME: "/home/example/.config",
+    SSH_AUTH_SOCK: "/tmp/ssh-agent.sock",
+    CARGO_HOME: "/home/example/.cargo",
+    NODE_OPTIONS: "--max-old-space-size=4096",
     MY_PASSTHROUGH: "allowed-value",
     EXAMPLE_CONSTANT: "overridden-by-profile",
-    UNLISTED_FROM_PARENT: "hidden-value",
-    BUNNY_ACP_DATA_DIR: root
+    UNLISTED_FROM_PARENT: "inherited-value",
+    NON_STRING_VALUE: 42,
+    BUNNY_ACP_DATA_DIR: root,
+    MINIMAX_HOST_TOKEN: "internal-token-value",
+    NODE_TEST_CONTEXT: "child-vm"
   };
   if (process.platform === "win32" && process.env.SystemRoot) parentEnv.SystemRoot = process.env.SystemRoot;
 
@@ -269,9 +286,26 @@ test("prepareLaunchPlan validates cwd, command and builds a whitelisted child en
   assert.equal(success.plan.env.MY_PASSTHROUGH, "allowed-value");
   assert.equal(success.plan.env.EXAMPLE_CONSTANT, "constant-value");
   assert.equal(success.plan.env.HOME, "/home/example");
+  assert.equal(success.plan.env.XDG_CONFIG_HOME, "/home/example/.config");
+  assert.equal(success.plan.env.SSH_AUTH_SOCK, "/tmp/ssh-agent.sock");
+  assert.equal(success.plan.env.CARGO_HOME, "/home/example/.cargo");
+  assert.equal(success.plan.env.NODE_OPTIONS, "--max-old-space-size=4096");
   assert.equal(success.plan.env.PATH, process.env.PATH);
-  assert.equal(Object.prototype.hasOwnProperty.call(success.plan.env, "UNLISTED_FROM_PARENT"), false);
+  assert.equal(success.plan.env.UNLISTED_FROM_PARENT, "inherited-value");
+  assert.equal(Object.prototype.hasOwnProperty.call(success.plan.env, "NON_STRING_VALUE"), false);
   assert.equal(Object.prototype.hasOwnProperty.call(success.plan.env, "BUNNY_ACP_DATA_DIR"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(success.plan.env, "MINIMAX_HOST_TOKEN"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(success.plan.env, "NODE_TEST_CONTEXT"), false);
+
+  const builtEnv = buildSpawnEnvironment(profile, {
+    PATH: "path-value",
+    XDG_CONFIG_HOME: "xdg-value",
+    BUNNY_ACP_DATA_DIR: "data-dir",
+    MINIMAX_HOST_TOKEN: "token-value",
+    NODE_TEST_CONTEXT: "test-context",
+    NON_STRING_VALUE: 7
+  });
+  assert.deepEqual(builtEnv, { PATH: "path-value", XDG_CONFIG_HOME: "xdg-value", EXAMPLE_CONSTANT: "constant-value" });
 
   const bareName = prepareLaunchPlan({ ...profile, command: "node" }, { cwd: inside, env: parentEnv });
   assert.equal(bareName.ok, true, JSON.stringify(bareName));
@@ -309,6 +343,80 @@ test("prepareLaunchPlan validates cwd, command and builds a whitelisted child en
   assert.equal(invalidProfile.error.code, "invalid_params");
   assert.equal(invalidProfile.error.retryable, false);
   assert.ok(invalidProfile.error.details.errors.some((error) => error.path === "$.profile.permission.default"));
+});
+
+test("profiles without allowed_cwd_roots accept any real directory and reject missing or non-directory cwd", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "bac-optional-roots-"));
+  const worktree = fs.mkdtempSync(path.join(os.tmpdir(), "bac-new-worktree-"));
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(worktree, { recursive: true, force: true });
+  });
+  const notDirectory = path.join(root, "file.txt");
+  fs.writeFileSync(notDirectory, "x");
+  const profile = {
+    profile_id: "optional-roots",
+    display_name: "Optional Roots",
+    command: process.execPath,
+    args: ["--version"],
+    env_passthrough: [],
+    permission: { default: "deny", allow: [] }
+  };
+  const env = { PATH: process.env.PATH, PATHEXT: process.env.PATHEXT };
+
+  const omitted = prepareLaunchPlan(profile, { cwd: worktree, env });
+  assert.equal(omitted.ok, true, JSON.stringify(omitted));
+  const expectedCwd = realPath(worktree);
+  assert.equal(process.platform === "win32" ? omitted.plan.cwd.toLowerCase() : omitted.plan.cwd, process.platform === "win32" ? expectedCwd.toLowerCase() : expectedCwd);
+
+  const empty = prepareLaunchPlan({ ...profile, allowed_cwd_roots: [] }, { cwd: worktree, env });
+  assert.equal(empty.ok, true, JSON.stringify(empty));
+
+  const missing = prepareLaunchPlan(profile, { cwd: path.join(worktree, "missing-dir"), env });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, "cwd_not_allowed");
+  assert.equal(missing.error.retryable, false);
+  assert.equal(missing.error.details.reason, "cwd_not_found");
+
+  const fileCwd = prepareLaunchPlan(profile, { cwd: notDirectory, env });
+  assert.equal(fileCwd.ok, false);
+  assert.equal(fileCwd.error.code, "cwd_not_allowed");
+  assert.equal(fileCwd.error.details.reason, "cwd_not_directory");
+});
+
+test("loadOptionalProfilesConfig returns zero-config state for a missing file and rejects invalid config", (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bac-optional-config-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+
+  const missing = loadOptionalProfilesConfig({ dataDir: tempDir });
+  assert.deepEqual(missing, {
+    profiles: {},
+    exists: false,
+    configPath: path.join(path.resolve(tempDir), "config.json")
+  });
+
+  const configPath = path.join(tempDir, "custom-config.json");
+  fs.writeFileSync(configPath, JSON.stringify(validConfig(), null, 2), "utf8");
+  const loaded = loadOptionalProfilesConfig({ configPath });
+  assert.equal(loaded.exists, true);
+  assert.equal(loaded.configPath, configPath);
+  assert.deepEqual(Object.keys(loaded.profiles), ["example-agent"]);
+  assert.equal(loaded.profiles["example-agent"].display_name, "Example Agent");
+  assert.deepEqual(loaded.settings, DEFAULT_SETTINGS);
+
+  const brokenPath = path.join(tempDir, "broken-config.json");
+  fs.writeFileSync(brokenPath, "{ broken", "utf8");
+  assert.throws(
+    () => loadOptionalProfilesConfig({ configPath: brokenPath }),
+    (error) => error && error.code === "config_invalid" && error.details?.reason === "config_invalid" && /Invalid JSON/.test(error.message)
+  );
+
+  const invalidSchemaPath = path.join(tempDir, "invalid-schema.json");
+  fs.writeFileSync(invalidSchemaPath, JSON.stringify({ ...validConfig(), schemaVersion: 2 }), "utf8");
+  assert.throws(
+    () => loadOptionalProfilesConfig({ configPath: invalidSchemaPath }),
+    (error) => error && error.code === "config_invalid" && Array.isArray(error.details?.errors) && error.details.errors.some((entry) => entry.path === "$.schemaVersion")
+  );
 });
 
 test("win32 executable validation rejects plain text and script shims while keeping node PATH resolution", (t) => {

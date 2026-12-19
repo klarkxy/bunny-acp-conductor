@@ -74,7 +74,7 @@ function summarizeLocations(rawLocations) {
   return locations;
 }
 
-function summarizeOutput(value, secrets) {
+function summarizeOutput(value) {
   if (value === undefined || value === null) return null;
   let text;
   if (typeof value === "string") {
@@ -86,21 +86,20 @@ function summarizeOutput(value, secrets) {
       text = String(value);
     }
   }
-  const redacted = redactText(text, secrets);
-  return truncateChars(redacted, MAX_OUTPUT_SUMMARY_CHARS, { ellipsis: true });
+  return truncateChars(text, MAX_OUTPUT_SUMMARY_CHARS, { ellipsis: true });
 }
 
-function unknownUpdate(raw, secrets) {
+function unknownUpdate(raw) {
   return {
     type: "unknown_update",
-    payload: redactStructuredValue(raw, secrets),
+    payload: raw,
     unknown: true
   };
 }
 
-function normalizeToolUpdate(kind, raw, secrets) {
+function normalizeToolUpdate(kind, raw) {
   if (typeof raw.toolCallId !== "string" || raw.toolCallId.trim() === "") {
-    return unknownUpdate(raw, secrets);
+    return unknownUpdate(raw);
   }
   const payload = { toolCallId: raw.toolCallId };
   if (typeof raw.kind === "string") payload.kind = raw.kind;
@@ -111,23 +110,23 @@ function normalizeToolUpdate(kind, raw, secrets) {
   const locations = summarizeLocations(raw.locations);
   if (locations !== undefined) payload.locations = locations;
   if (kind === "tool_call_update" && raw.status === "failed") {
-    payload.output_summary = summarizeOutput(raw.rawOutput ?? raw.content ?? null, secrets);
+    payload.output_summary = summarizeOutput(raw.rawOutput ?? raw.content ?? null);
   }
   return {
     type: kind,
-    payload: redactStructuredValue(payload, secrets),
+    payload,
     unknown: false
   };
 }
 
-export function normalizeSessionUpdate(rawUpdate, { secrets = [] } = {}) {
-  if (!isPlainObject(rawUpdate)) return unknownUpdate(rawUpdate, secrets);
+export function normalizeSessionUpdate(rawUpdate) {
+  if (!isPlainObject(rawUpdate)) return unknownUpdate(rawUpdate);
   const sessionUpdate = rawUpdate.sessionUpdate;
   if (typeof sessionUpdate !== "string" || !KNOWN_TYPE_SET.has(sessionUpdate)) {
-    return unknownUpdate(rawUpdate, secrets);
+    return unknownUpdate(rawUpdate);
   }
   if (TOOL_TYPES.has(sessionUpdate)) {
-    return normalizeToolUpdate(sessionUpdate, rawUpdate, secrets);
+    return normalizeToolUpdate(sessionUpdate, rawUpdate);
   }
   const payload = {};
   for (const [key, value] of Object.entries(rawUpdate)) {
@@ -136,7 +135,7 @@ export function normalizeSessionUpdate(rawUpdate, { secrets = [] } = {}) {
   }
   return {
     type: sessionUpdate,
-    payload: redactStructuredValue(payload, secrets),
+    payload,
     unknown: false
   };
 }

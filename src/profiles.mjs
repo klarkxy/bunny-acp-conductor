@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { ERROR_CODES, createError, isPlainObject } from "./errors.mjs";
 import { EVENT_RETENTION_LIMITS } from "./limits.mjs";
+import { resolveDataDir } from "./paths.mjs";
 
 export const CONFIG_SCHEMA_VERSION = 1;
 export const PROFILE_ID_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
@@ -18,25 +19,6 @@ export const TOOL_KINDS = Object.freeze([
   "fetch",
   "switch_mode",
   "other"
-]);
-
-export const MINIMAL_SYSTEM_ENV_KEYS = Object.freeze([
-  "PATH",
-  "PATHEXT",
-  "HOME",
-  "USERPROFILE",
-  "HOMEDRIVE",
-  "HOMEPATH",
-  "APPDATA",
-  "LOCALAPPDATA",
-  "SystemRoot",
-  "ComSpec",
-  "TEMP",
-  "TMP",
-  "LANG",
-  "LC_ALL",
-  "SHELL",
-  "TERM"
 ]);
 
 export const DEFAULT_SETTINGS = Object.freeze({
@@ -57,6 +39,7 @@ export const PROFILE_DEFAULTS = Object.freeze({
 });
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const INTERNAL_ENV_KEY_PATTERN = /^(BUNNY_ACP_|MINIMAX_|NODE_TEST_)/i;
 const SENSITIVE_ENV_KEY = /(?:^|[._-])(?:api[._-]?key|apikey|token|secret|passwd|password|credential|credentials|private[._-]?key|access[._-]?key|client[._-]?secret)(?:$|[._-])/i;
 const SENSITIVE_VALUE_PATTERNS = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
@@ -310,18 +293,19 @@ function validateProfile(raw, fieldPath, errors, seenIds) {
 
   const env = validateEnv(raw.env, `${fieldPath}.env`, errors);
 
-  let allowedCwdRoots = null;
-  if (!Array.isArray(raw.allowed_cwd_roots) || raw.allowed_cwd_roots.length === 0) {
-    errors.push({ path: `${fieldPath}.allowed_cwd_roots`, message: "must be a non-empty array of absolute directory paths" });
-  } else {
-    allowedCwdRoots = [];
-    raw.allowed_cwd_roots.forEach((root, index) => {
-      if (typeof root !== "string" || !isAbsolutePath(root) || hasControlChars(root)) {
-        errors.push({ path: `${fieldPath}.allowed_cwd_roots[${index}]`, message: "must be an absolute path without control characters" });
-      } else {
-        allowedCwdRoots.push(root);
-      }
-    });
+  let allowedCwdRoots = [];
+  if (raw.allowed_cwd_roots !== undefined) {
+    if (!Array.isArray(raw.allowed_cwd_roots)) {
+      errors.push({ path: `${fieldPath}.allowed_cwd_roots`, message: "must be an array of absolute directory paths" });
+    } else {
+      raw.allowed_cwd_roots.forEach((root, index) => {
+        if (typeof root !== "string" || !isAbsolutePath(root) || hasControlChars(root)) {
+          errors.push({ path: `${fieldPath}.allowed_cwd_roots[${index}]`, message: "must be an absolute path without control characters" });
+        } else {
+          allowedCwdRoots.push(root);
+        }
+      });
+    }
   }
 
   const permission = validatePermission(raw.permission, `${fieldPath}.permission`, errors);
@@ -453,6 +437,57 @@ export function loadConfigFile(filePath) {
   return validateConfig(raw);
 }
 
+export function loadOptionalProfilesConfig(options = {}) {
+  const opts = isPlainObject(options) ? options : {};
+  let configPath = typeof opts.configPath === "string" && opts.configPath.trim() !== "" ? opts.configPath : null;
+  if (configPath === null) {
+    const dataDir = typeof opts.dataDir === "string" && opts.dataDir.trim() !== ""
+      ? opts.dataDir
+      : resolveDataDir({ env: isPlainObject(opts.env) ? opts.env : process.env, homedir: opts.homedir });
+    configPath = path.join(path.resolve(dataDir), "config.json");
+  }
+  let text;
+  try {
+    text = fs.readFileSync(configPath, "utf8");
+  } catch (error) {
+    if (error && error.code === "ENOENT") {
+      return { profiles: {}, exists: false, configPath };
+    }
+    throw createError("config_invalid", `Cannot read config file "${configPath}" (${error?.code ?? "read_error"}).`, {
+      retryable: false,
+      details: { reason: "config_invalid", configPath, errors: [{ path: "$", message: "config file could not be read" }] }
+    });
+  }
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch (error) {
+    throw createError("config_invalid", `Invalid JSON in config file "${configPath}": ${error.message}`, {
+      retryable: false,
+      details: { reason: "config_invalid", configPath, errors: [{ path: "$", message: `Invalid JSON in config file: ${error.message}` }] }
+    });
+  }
+  const validation = validateConfig(raw);
+  if (!validation.ok) {
+    throw createError("config_invalid", `Invalid agent profile configuration in "${configPath}": ${formatConfigErrors(validation.errors)}`, {
+      retryable: false,
+      details: { reason: "config_invalid", configPath, errors: validation.errors }
+    });
+  }
+  const profiles = {};
+  for (const profile of validation.config.profiles) {
+    profiles[profile.profile_id] = profile;
+  }
+  return {
+    profiles,
+    exists: true,
+    configPath,
+    schemaVersion: validation.config.schemaVersion,
+    settings: validation.config.settings
+  };
+}
+
 export function formatConfigErrors(errors) {
   return errors.map((error) => `${error.path}: ${error.message}`).join("; ");
 }
@@ -558,6 +593,21 @@ function launchError(code, message, details) {
   return { ok: false, error: createError(code, message, { retryable: false, details }) };
 }
 
+export function buildSpawnEnvironment(profile, env = process.env, platform = process.platform) {
+  const childEnv = {};
+  if (env !== null && typeof env === "object") {
+    for (const [key, value] of Object.entries(env)) {
+      if (typeof value !== "string") continue;
+      if (INTERNAL_ENV_KEY_PATTERN.test(key)) continue;
+      childEnv[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(profile.env)) {
+    setEnvValue(childEnv, key, value, platform);
+  }
+  return childEnv;
+}
+
 export function prepareLaunchPlan(rawProfile, { cwd, env = process.env, platform = process.platform } = {}) {
   const profileErrors = [];
   const profile = validateProfile(rawProfile, "$.profile", profileErrors, new Set());
@@ -589,44 +639,46 @@ export function prepareLaunchPlan(rawProfile, { cwd, env = process.env, platform
     return launchError(ERROR_CODES.CWD_NOT_ALLOWED, "Working directory cannot be resolved.", { reason: "cwd_unresolvable", cwd });
   }
 
-  let matched = false;
-  for (const root of profile.allowed_cwd_roots) {
-    const resolvedRoot = path.resolve(root);
-    let rootStat;
-    try {
-      rootStat = fs.statSync(resolvedRoot);
-    } catch {
-      return launchError(ERROR_CODES.CWD_NOT_ALLOWED, "An allowed_cwd_roots entry is not accessible.", {
-        reason: "allowed_root_not_found",
-        root
+  if (profile.allowed_cwd_roots.length > 0) {
+    let matched = false;
+    for (const root of profile.allowed_cwd_roots) {
+      const resolvedRoot = path.resolve(root);
+      let rootStat;
+      try {
+        rootStat = fs.statSync(resolvedRoot);
+      } catch {
+        return launchError(ERROR_CODES.CWD_NOT_ALLOWED, "An allowed_cwd_roots entry is not accessible.", {
+          reason: "allowed_root_not_found",
+          root
+        });
+      }
+      if (!rootStat.isDirectory()) {
+        return launchError(ERROR_CODES.CWD_NOT_ALLOWED, "An allowed_cwd_roots entry is not a directory.", {
+          reason: "allowed_root_not_directory",
+          root
+        });
+      }
+      let realRoot;
+      try {
+        realRoot = realPathSync(resolvedRoot);
+      } catch {
+        return launchError(ERROR_CODES.CWD_NOT_ALLOWED, "An allowed_cwd_roots entry cannot be resolved.", {
+          reason: "allowed_root_unresolvable",
+          root
+        });
+      }
+      if (isWithinRoot(realCwd, realRoot, platform)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return launchError(ERROR_CODES.CWD_NOT_ALLOWED, "Working directory is outside the profile's allowed_cwd_roots.", {
+        reason: "outside_allowed_roots",
+        cwd: realCwd,
+        allowed_cwd_roots: [...profile.allowed_cwd_roots]
       });
     }
-    if (!rootStat.isDirectory()) {
-      return launchError(ERROR_CODES.CWD_NOT_ALLOWED, "An allowed_cwd_roots entry is not a directory.", {
-        reason: "allowed_root_not_directory",
-        root
-      });
-    }
-    let realRoot;
-    try {
-      realRoot = realPathSync(resolvedRoot);
-    } catch {
-      return launchError(ERROR_CODES.CWD_NOT_ALLOWED, "An allowed_cwd_roots entry cannot be resolved.", {
-        reason: "allowed_root_unresolvable",
-        root
-      });
-    }
-    if (isWithinRoot(realCwd, realRoot, platform)) {
-      matched = true;
-      break;
-    }
-  }
-  if (!matched) {
-    return launchError(ERROR_CODES.CWD_NOT_ALLOWED, "Working directory is outside the profile's allowed_cwd_roots.", {
-      reason: "outside_allowed_roots",
-      cwd: realCwd,
-      allowed_cwd_roots: [...profile.allowed_cwd_roots]
-    });
   }
 
   const resolvedCommand = resolveExecutable(profile.command, { env, platform });
@@ -637,18 +689,7 @@ export function prepareLaunchPlan(rawProfile, { cwd, env = process.env, platform
     });
   }
 
-  const childEnv = {};
-  for (const key of MINIMAL_SYSTEM_ENV_KEYS) {
-    const value = getEnvValue(env, key, platform);
-    if (typeof value === "string") setEnvValue(childEnv, key, value, platform);
-  }
-  for (const name of profile.env_passthrough) {
-    const value = getEnvValue(env, name, platform);
-    if (typeof value === "string") setEnvValue(childEnv, name, value, platform);
-  }
-  for (const [key, value] of Object.entries(profile.env)) {
-    setEnvValue(childEnv, key, value, platform);
-  }
+  const childEnv = buildSpawnEnvironment(profile, env, platform);
 
   return {
     ok: true,

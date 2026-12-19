@@ -9,9 +9,11 @@ import {
   assembleTurnResult,
   buildResultDiagnostics,
   buildTranscriptItem,
+  buildTranscriptPrompt,
   summarizeToolCalls,
   TRANSCRIPT_ITEM_MAX_CHARS
 } from "../src/conductor/results.mjs";
+import { buildTurnRequestRecord } from "../src/conductor/prompt.mjs";
 import { createLogger } from "../src/log.mjs";
 import { AcpConnection } from "../src/acp/connection.mjs";
 import {
@@ -134,10 +136,7 @@ test("assembleTurnResult aggregates current-turn output, tool summaries, usage a
   assert.equal(result.stop_reason, "max_tokens");
   assert.equal(result.prompt_delivered, true);
   assert.equal(result.duration_ms, 1500);
-  assert.equal(result.output_text.includes("top-secret-value"), false);
-  assert.equal(result.output_text.includes("abc123"), false);
-  assert.equal(result.output_text.includes("xyz"), false);
-  assert.match(result.output_text, /^hello \[REDACTED\] world token=\[REDACTED\] Bearer \[REDACTED\]$/);
+  assert.equal(result.output_text, "hello top-secret-value world token=abc123 Bearer xyz");
   assert.equal(result.output_text.includes("private thought"), false);
   assert.equal(result.output_text.includes("user echo"), false);
   assert.equal(result.output_text.includes("replayed chunk"), false);
@@ -148,8 +147,8 @@ test("assembleTurnResult aggregates current-turn output, tool summaries, usage a
   assert.equal(result.tool_calls[0].name, "Read a.txt");
   assert.equal(result.tool_calls[0].kind, "read");
   assert.equal(result.tool_calls[0].status, "failed");
-  assert.deepEqual(result.tool_calls[0].locations, [{ path: "/w/a.txt", line: 2 }, { path: "/w/[REDACTED].txt" }]);
-  assert.equal(result.tool_calls[0].output_summary.includes("xyz"), false);
+  assert.deepEqual(result.tool_calls[0].locations, [{ path: "/w/a.txt", line: 2 }, { path: "/w/top-secret-value.txt" }]);
+  assert.equal(result.tool_calls[0].output_summary, "failure token=xyz");
   assert.deepEqual(result.usage, { used: 10, total: 20 });
   assert.equal(result.diagnostics.error_class, null);
   assert.equal(result.diagnostics.phase, null);
@@ -203,7 +202,7 @@ test("assembleTurnResult bounds oversized output and tool call summaries determi
   assert.equal(summary.tool_calls_truncated, true);
 });
 
-test("buildTranscriptItem bounds large payloads and keeps late, replay and redaction markers", () => {
+test("buildTranscriptItem bounds large payloads and keeps late and replay markers without redaction", () => {
   const large = buildTranscriptItem({
     seq: 5,
     ts: "2026-12-19T00:00:00.000Z",
@@ -221,8 +220,8 @@ test("buildTranscriptItem bounds large payloads and keeps late, replay and redac
   assert.equal(large.truncated, true);
   assert.equal(large.payload.truncated, true);
   assert.equal(typeof large.payload.preview, "string");
-  assert.equal(large.payload.preview.includes("secret-value"), false);
-  assert.equal(large.payload.preview.includes("raw-secret"), false);
+  assert.equal(large.payload.preview.includes("token=secret-value"), true);
+  assert.equal(large.payload.preview.includes("[REDACTED]"), false);
   assert.ok(large.payload.preview.length <= 80);
 
   const message = buildTranscriptItem({
@@ -241,6 +240,73 @@ test("buildTranscriptItem bounds large payloads and keeps late, replay and redac
   assert.equal(message.text, "1234");
   assert.equal(message.truncated, true);
   assert.equal(TRANSCRIPT_ITEM_MAX_CHARS > 100, true);
+});
+
+test("business code output and profile.env values stay lossless while result diagnostics stay redacted", () => {
+  const marker = "model-name-from-profile-env";
+  const codeText = "const token = lexer.next();\nconst password = input.password;\nconst api_key = cfg.apiKey;\nconst model = \"model-name-from-profile-env\";\nconst secret = \"keep-this-identifier\";";
+  const events = [
+    { seq: 1, ts: "2026-12-19T00:00:00.000Z", turn_id: "trn_1", type: "agent_message_chunk", payload: { content: { type: "text", text: codeText } }, replay: false, late: false },
+    { seq: 2, ts: "2026-12-19T00:00:00.100Z", turn_id: "trn_1", type: "tool_call", payload: { toolCallId: "call-1", kind: "edit", status: "pending", title: "Write token=api_key helper", locations: [{ path: "/w/secret/password.txt", line: 7 }] }, replay: false, late: false },
+    { seq: 3, ts: "2026-12-19T00:00:00.200Z", turn_id: "trn_1", type: "tool_call_update", payload: { toolCallId: "call-1", status: "failed", output_summary: "const api_key = cfg.apiKey;" }, replay: false, late: false },
+    { seq: 4, ts: "2026-12-19T00:00:00.300Z", turn_id: "trn_1", type: "usage_update", payload: { input_tokens: 10, output_tokens: 20 }, replay: false, late: false }
+  ];
+  const turn = {
+    turn_id: "trn_1",
+    phase: "failed",
+    stop_reason: null,
+    prompt_delivered: true,
+    forced_cancel: null,
+    reason: "prompt_error",
+    error: { code: "agent_error", message: "Agent failed with api_key=sk-secret-value", retryable: false, details: { agent_message: "token=promptSecretValue" } },
+    started_at: "2026-12-19T00:00:00.000Z",
+    finished_at: "2026-12-19T00:00:01.000Z"
+  };
+  const result = assembleTurnResult({
+    task: { task_id: "ct_1" },
+    turn,
+    events,
+    snapshot: { exit_code: 1, signal: null, stderr_summary: { text: "Error: api_key=sk-secret-value", bytes: 27, max_bytes: 16384, truncated: false } },
+    secrets: [marker],
+    finalizedAt: "2026-12-19T00:00:01.500Z"
+  });
+  assert.equal(result.output_text, codeText);
+  assert.equal(result.output_text.includes(marker), true);
+  assert.equal(result.tool_calls[0].title, "Write token=api_key helper");
+  assert.deepEqual(result.tool_calls[0].locations, [{ path: "/w/secret/password.txt", line: 7 }]);
+  assert.equal(result.tool_calls[0].output_summary, "const api_key = cfg.apiKey;");
+  assert.deepEqual(result.usage, { input_tokens: 10, output_tokens: 20 });
+  assert.equal(result.error.code, "agent_error");
+  assert.equal(result.error.message.includes("sk-secret-value"), false);
+  assert.match(result.error.message, /\[REDACTED\]/);
+  assert.equal(result.error.details.agent_message.includes("promptSecretValue"), false);
+  assert.match(result.error.details.agent_message, /\[REDACTED\]/);
+  assert.equal(result.diagnostics.stderr_summary.text.includes("sk-secret-value"), false);
+  assert.match(result.diagnostics.stderr_summary.text, /\[REDACTED\]/);
+  assert.equal(result.diagnostics.error_message.includes("sk-secret-value"), false);
+  assert.match(result.diagnostics.error_message, /\[REDACTED\]/);
+  assert.equal(result.diagnostics.acp_error.agent_message.includes("promptSecretValue"), false);
+  assert.match(result.diagnostics.acp_error.agent_message, /\[REDACTED\]/);
+
+  const item = buildTranscriptItem(events[0], { secrets: [marker] });
+  assert.equal(item.text, codeText);
+  assert.equal(item.payload.content.text, codeText);
+
+  const request = buildTurnRequestRecord({
+    task: { task_id: "ct_1", agent_profile_id: "fake-acp", cwd: "/w" },
+    turn: { turn_id: "trn_1", seq: 1, external_session_id: "sess_1", idempotency_key: "idem-1" },
+    prompt: [{ type: "text", text: codeText }],
+    digest: { prompt_sha256: "sha", prompt_bytes: codeText.length },
+    secrets: [marker],
+    created_at: "2026-12-19T00:00:00.000Z"
+  });
+  assert.deepEqual(request.prompt, [{ type: "text", text: codeText }]);
+  assert.equal(request.prompt_summary.includes("const token = lexer.next();"), true);
+  assert.equal(request.prompt_summary.includes("password"), true);
+
+  const transcriptPrompt = buildTranscriptPrompt(request, { secrets: [marker] });
+  assert.deepEqual(transcriptPrompt.prompt, [{ type: "text", text: codeText }]);
+  assert.equal(transcriptPrompt.prompt_summary, request.prompt_summary);
 });
 
 test("buildResultDiagnostics maps failure phases, machine-readable classes, retry flags and bounded stderr", () => {
@@ -361,7 +427,7 @@ test("acp_get_result returns an immutable completed result and acp_get_transcrip
   assert.equal(first.tool_calls[0].kind, "read");
   assert.equal(first.tool_calls[0].status, "failed");
   assert.equal(first.tool_calls[0].locations[0].path, "/tmp/workspace/a.txt");
-  assert.equal(first.tool_calls[0].output_summary.includes("fakeTokenValue"), false);
+  assert.equal(first.tool_calls[0].output_summary, "tool output token=fakeTokenValue");
   assert.equal(first.diagnostics.phase, null);
   assert.equal(first.diagnostics.error_class, null);
   assert.equal(first.diagnostics.retry_safe, false);
@@ -389,7 +455,7 @@ test("acp_get_result returns an immutable completed result and acp_get_transcrip
   assert.equal(types.includes("unknown_update"), true);
   const unknown = transcript.items.find((item) => item.type === "unknown_update");
   assert.equal(unknown.unknown, true);
-  assert.equal(JSON.stringify(unknown.payload).includes("unknownSecretValue"), false);
+  assert.equal(JSON.stringify(unknown.payload).includes("unknownSecretValue"), true);
   const agentChunks = transcript.items.filter((item) => item.type === "agent_message_chunk");
   assert.equal(agentChunks.map((item) => item.text).join(""), "alpha beta");
   assert.equal(agentChunks.every((item) => item.role === "agent" && item.late === false), true);

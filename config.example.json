@@ -1,15 +1,5 @@
 {
   "schemaVersion": 1,
-  "settings": {
-    "stderr_tail_bytes": 16384,
-    "max_event_bytes": 65536,
-    "max_events_per_task": 20000,
-    "result_page_default_chars": 30000,
-    "result_page_max_chars": 60000,
-    "transcript_page_default": 100,
-    "transcript_page_max": 500,
-    "log_max_bytes": 5242880
-  },
   "profiles": [
     {
       "profile_id": "example-acp-agent",
@@ -18,34 +8,14 @@
       "args": [
         "acp"
       ],
-      "env_passthrough": [
-        "HTTPS_PROXY",
-        "NO_PROXY"
-      ],
+      "env_passthrough": [],
       "env": {
         "EXAMPLE_AGENT_MODE": "acp"
       },
-      "allowed_cwd_roots": [
-        "/absolute/path/to/workspace"
-      ],
       "permission": {
         "default": "deny",
-        "allow": [
-          {
-            "id": "read-workspace",
-            "tool_kinds": [
-              "read",
-              "search"
-            ],
-            "path_prefixes": [
-              "/absolute/path/to/workspace"
-            ]
-          }
-        ]
-      },
-      "cancel_grace_ms": 10000,
-      "setup_timeout_ms": 30000,
-      "max_concurrent_turns": 4
+        "allow": []
+      }
     }
   ]
 }

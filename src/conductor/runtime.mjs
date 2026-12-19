@@ -30,7 +30,7 @@ import {
   normalizePrompt,
   validatePromptForCapabilities
 } from "./prompt.mjs";
-import { normalizeSessionUpdate } from "./events.mjs";
+import { normalizeSessionUpdate, redactStructuredValue } from "./events.mjs";
 import { assembleTurnResult, buildTranscriptItem, buildTranscriptPrompt } from "./results.mjs";
 
 const STORE_FIELDS = ["dataDir", "env", "homedir", "now", "ownerLock", "recoverOnOpen", "lockTimeoutMs", "lockPollMs", "retention", "processProbe"];
@@ -53,9 +53,6 @@ function collectProfileSecrets(profile, env, platform) {
   const add = (value) => {
     if (typeof value === "string" && value.length > 0) secrets.push(value);
   };
-  if (isPlainObject(profile?.env)) {
-    for (const value of Object.values(profile.env)) add(value);
-  }
   if (Array.isArray(profile?.env_passthrough)) {
     for (const name of profile.env_passthrough) add(readEnvValue(env, name, platform));
   }
@@ -1139,12 +1136,15 @@ export class ConductorRuntime {
       }
       return this.#ensureResultForTurn(store, task, turn, { entry, snapshot, secrets });
     }
+    const effectiveSecrets = secrets ?? entry?.secrets ?? this.#secretsForTask(store, task);
+    const effectivePatch = isPlainObject(patch?.error)
+      ? { ...patch, error: redactStructuredValue(patch.error, effectiveSecrets) }
+      : patch;
     const finalizedAt = this.#nowIso();
-    const provisionalTurn = this.#provisionalTerminalTurn(turn, to, patch, finalizedAt);
+    const provisionalTurn = this.#provisionalTerminalTurn(turn, to, effectivePatch, finalizedAt);
     await this.#waitPendingEventAppends(entry);
     const events = await this.#readAllEvents(store, taskId);
     const effectiveSnapshot = snapshot ?? (entry ? this.#connectionSnapshot(entry.connection) : null);
-    const effectiveSecrets = secrets ?? entry?.secrets ?? this.#secretsForTask(store, task);
     const result = assembleTurnResult({
       task,
       turn: provisionalTurn,
@@ -1153,7 +1153,7 @@ export class ConductorRuntime {
       secrets: effectiveSecrets,
       finalizedAt
     });
-    return store.transitionTurn({ task_id: taskId, turn_id: turnId, to, patch }, { result });
+    return store.transitionTurn({ task_id: taskId, turn_id: turnId, to, patch: effectivePatch }, { result });
   }
 
   #isResultCompatible(task, turn, result) {
