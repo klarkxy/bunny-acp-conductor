@@ -53,7 +53,7 @@ async function expectCode(promiseOrFn, code) {
   return error;
 }
 
-test("appendEvent assigns monotonic cursors and listEvents pages without gaps or duplicates across restarts", async (t) => {
+test("appendEvent accepts the object signature, returns the event, and listEvents pages across restarts", async (t) => {
   const dir = tempDir(t);
   const store = await openStore({ dataDir: dir, now: makeClock() });
   const created = await store.createTask(makeInput());
@@ -61,16 +61,18 @@ test("appendEvent assigns monotonic cursors and listEvents pages without gaps or
   const turnId = created.turn.turn_id;
 
   for (let index = 1; index <= 5; index += 1) {
-    const appended = await store.appendEvent(taskId, {
+    const appended = await store.appendEvent({
+      task_id: taskId,
+      turn_id: turnId,
       type: "agent_message_chunk",
       payload: { content: { type: "text", text: `chunk-${index}` } }
     });
-    assert.equal(appended.event.seq, index);
-    assert.equal(appended.event.turn_id, turnId);
-    assert.equal(appended.event.replay, false);
-    assert.equal(appended.event.late, false);
-    assert.equal(appended.event.truncated, false);
-    assert.equal(appended.event.unknown, false);
+    assert.equal(appended.seq, index);
+    assert.equal(appended.turn_id, turnId);
+    assert.equal(appended.replay, false);
+    assert.equal(appended.late, false);
+    assert.equal(appended.truncated, false);
+    assert.equal(appended.unknown, false);
   }
 
   const task = store.getTask(taskId);
@@ -111,45 +113,121 @@ test("appendEvent assigns monotonic cursors and listEvents pages without gaps or
   assert.equal(reopened.getTask(taskId).last_event_seq, 5);
 });
 
-test("appendEvent truncates oversized payloads, marks unknown updates and preserves replay flags", async (t) => {
+test("appendEvent caps the final JSONL line by max_event_bytes and keeps unknown/replay markers", async (t) => {
   const dir = tempDir(t);
   const store = await openStore({ dataDir: dir, now: makeClock() });
   t.after(() => store.close());
   const created = await store.createTask(makeInput());
   const taskId = created.task.task_id;
-  await store.setRetentionPolicy({ max_event_bytes: 64 });
+  const turnId = created.turn.turn_id;
+  await store.setRetentionPolicy({ max_event_bytes: 512 });
 
-  const large = await store.appendEvent(taskId, {
+  const large = await store.appendEvent({
+    task_id: taskId,
+    turn_id: turnId,
     type: "agent_message_chunk",
-    payload: { content: { type: "text", text: "abcdefghijklmnopqrstuvwxyz".repeat(10) } }
+    payload: { content: { type: "text", text: "\"\\\n".repeat(200) } }
   });
-  assert.equal(large.event.seq, 1);
-  assert.equal(large.event.truncated, true);
-  assert.equal(typeof large.event.payload, "string");
-  assert.ok(Buffer.byteLength(large.event.payload, "utf8") <= 64);
+  assert.equal(large.seq, 1);
+  assert.equal(large.truncated, true);
+  assert.deepEqual(large.payload, { truncated: true });
+  const rawLines = fs.readFileSync(store.paths.eventsFile(taskId), "utf8").split(/\r?\n/).filter((line) => line !== "");
+  assert.equal(rawLines.length, 1);
+  assert.ok(Buffer.byteLength(rawLines[0] + "\n", "utf8") <= 512);
+  assert.deepEqual(JSON.parse(rawLines[0]).payload, { truncated: true });
 
-  const unknown = await store.appendEvent(taskId, {
+  const unknown = await store.appendEvent({
+    task_id: taskId,
+    turn_id: turnId,
     type: "unknown_update",
     payload: { sessionUpdate: "future_update", value: 1 },
     unknown: true
   });
-  assert.equal(unknown.event.unknown, true);
-  assert.equal(unknown.event.type, "unknown_update");
-  assert.deepEqual(unknown.event.payload, { sessionUpdate: "future_update", value: 1 });
+  assert.equal(unknown.unknown, true);
+  assert.equal(unknown.type, "unknown_update");
+  assert.deepEqual(unknown.payload, { sessionUpdate: "future_update", value: 1 });
 
-  const replay = await store.appendEvent(taskId, {
+  const replay = await store.appendEvent({
+    task_id: taskId,
+    turn_id: turnId,
     type: "agent_message_chunk",
     payload: { content: { type: "text", text: "replayed" } },
     replay: true
   });
-  assert.equal(replay.event.replay, true);
-  assert.equal(replay.event.seq, 3);
+  assert.equal(replay.replay, true);
+  assert.equal(replay.seq, 3);
 
   const page = await store.listEvents(taskId, { after_cursor: 0, limit: 10 });
   assert.deepEqual(page.events.map((event) => event.seq), [1, 2, 3]);
   assert.equal(page.events[0].truncated, true);
   assert.equal(page.events[1].unknown, true);
   assert.equal(page.events[2].replay, true);
+  const allLines = fs.readFileSync(store.paths.eventsFile(taskId), "utf8").split(/\r?\n/).filter((line) => line !== "");
+  for (const line of allLines) {
+    assert.ok(Buffer.byteLength(line + "\n", "utf8") <= 512);
+  }
+});
+
+test("explicit turn_id null stays null, late:true forces turn_id null, and foreign turns are rejected", async (t) => {
+  const dir = tempDir(t);
+  const store = await openStore({ dataDir: dir, now: makeClock() });
+  t.after(() => store.close());
+  const created = await store.createTask(makeInput());
+  const taskId = created.task.task_id;
+  const turnId = created.turn.turn_id;
+
+  const nullTurnEvent = await store.appendEvent({
+    task_id: taskId,
+    turn_id: null,
+    type: "permission_decision",
+    payload: { decision: "denied" }
+  });
+  assert.equal(nullTurnEvent.turn_id, null);
+  assert.equal(nullTurnEvent.late, false);
+
+  const lateWithTurn = await store.appendEvent({
+    task_id: taskId,
+    turn_id: turnId,
+    late: true,
+    type: "permission_decision",
+    payload: { decision: "denied" }
+  });
+  assert.equal(lateWithTurn.late, true);
+  assert.equal(lateWithTurn.turn_id, null);
+
+  const normal = await store.appendEvent({
+    task_id: taskId,
+    turn_id: turnId,
+    type: "agent_message_chunk",
+    payload: { content: { type: "text", text: "live" } }
+  });
+  assert.equal(normal.turn_id, turnId);
+  assert.equal(normal.late, false);
+
+  const other = await store.createTask(makeInput({ bunny_task_id: "task-other", idempotency_key: "idem-other" }));
+  await expectCode(
+    store.appendEvent({ task_id: taskId, turn_id: other.turn.turn_id, type: "notice", payload: {} }),
+    STORE_ERROR_CODES.VALIDATION_FAILED
+  );
+  await expectCode(
+    store.appendEvent({ task_id: taskId, turn_id: "trn_missing", type: "notice", payload: {} }),
+    STORE_ERROR_CODES.VALIDATION_FAILED
+  );
+
+  await store.transitionTask({ task_id: taskId, to: "starting" });
+  await store.bindSession({ task_id: taskId, external_session_id: "sess-late" });
+  await store.transitionTurn({ turn_id: turnId, to: "dispatching" });
+  await store.transitionTurn({ turn_id: turnId, to: "dispatched" });
+  await store.transitionTurn({ turn_id: turnId, to: "completed", patch: { stop_reason: "end_turn" } });
+  const late = await store.appendEvent({
+    task_id: taskId,
+    turn_id: turnId,
+    type: "agent_message_chunk",
+    payload: { content: { type: "text", text: "too late" } }
+  });
+  assert.equal(late.late, true);
+  assert.equal(late.turn_id, null);
+  assert.equal(late.seq, 4);
 });
 
 test("event retention trims the oldest contiguous prefix and reports cursor gaps deterministically", async (t) => {
@@ -158,13 +236,11 @@ test("event retention trims the oldest contiguous prefix and reports cursor gaps
   t.after(() => store.close());
   const created = await store.createTask(makeInput());
   const taskId = created.task.task_id;
+  const turnId = created.turn.turn_id;
   await store.setRetentionPolicy({ max_events_per_task: 3 });
 
   for (let index = 1; index <= 5; index += 1) {
-    await store.appendEvent(taskId, {
-      type: "notice",
-      payload: { index }
-    });
+    await store.appendEvent({ task_id: taskId, turn_id: turnId, type: "notice", payload: { index } });
   }
 
   const task = store.getTask(taskId);
@@ -202,39 +278,51 @@ test("event retention trims the oldest contiguous prefix and reports cursor gaps
   assert.equal(atTail.gap, false);
 });
 
-test("events recorded after a terminal turn become task-level late events without a turn id", async (t) => {
+test("lowering max_events_per_task immediately trims existing event logs and reports gaps", async (t) => {
   const dir = tempDir(t);
   const store = await openStore({ dataDir: dir, now: makeClock() });
   t.after(() => store.close());
   const created = await store.createTask(makeInput());
   const taskId = created.task.task_id;
   const turnId = created.turn.turn_id;
+  for (let index = 1; index <= 6; index += 1) {
+    await store.appendEvent({ task_id: taskId, turn_id: turnId, type: "notice", payload: { index } });
+  }
+  const before = await store.listEvents(taskId, { after_cursor: 0, limit: 10 });
+  assert.equal(before.events.length, 6);
+  assert.equal(before.gap, false);
 
-  const active = await store.appendEvent(taskId, { type: "agent_message_chunk", payload: { content: { type: "text", text: "live" } } });
-  assert.equal(active.event.turn_id, turnId);
-  assert.equal(active.event.late, false);
+  await store.setRetentionPolicy({ max_events_per_task: 2 });
+  const task = store.getTask(taskId);
+  assert.equal(task.last_event_seq, 6);
+  assert.equal(task.earliest_available_seq, 5);
+  const lines = fs.readFileSync(store.paths.eventsFile(taskId), "utf8").trim().split(/\r?\n/);
+  assert.deepEqual(lines.map((line) => JSON.parse(line).seq), [5, 6]);
 
-  await store.transitionTask({ task_id: taskId, to: "starting" });
-  await store.bindSession({ task_id: taskId, external_session_id: "sess-late" });
-  await store.transitionTurn({ turn_id: turnId, to: "dispatching" });
-  await store.transitionTurn({ turn_id: turnId, to: "dispatched" });
-  await store.transitionTurn({ turn_id: turnId, to: "completed", patch: { stop_reason: "end_turn" } });
+  const gap = await store.listEvents(taskId, { after_cursor: 0, limit: 10 });
+  assert.equal(gap.gap, true);
+  assert.equal(gap.trimmed_before, true);
+  assert.equal(gap.earliest_cursor, 5);
+  assert.deepEqual(gap.events.map((event) => event.seq), [5, 6]);
+  assert.equal(gap.next_cursor, 6);
+  assert.equal(gap.has_more, false);
 
-  const late = await store.appendEvent(taskId, {
-    type: "agent_message_chunk",
-    payload: { content: { type: "text", text: "too late" } }
-  });
-  assert.equal(late.event.late, true);
-  assert.equal(late.event.turn_id, null);
-  assert.equal(late.event.seq, 2);
+  const edge = await store.listEvents(taskId, { after_cursor: 4, limit: 10 });
+  assert.equal(edge.gap, false);
+  assert.equal(edge.trimmed_before, false);
+  assert.deepEqual(edge.events.map((event) => event.seq), [5, 6]);
 
-  const explicitLate = await store.appendEvent(taskId, {
-    type: "notice",
-    payload: { value: "forced" },
-    late: true
-  });
-  assert.equal(explicitLate.event.late, true);
-  assert.equal(explicitLate.event.turn_id, null);
+  await store.setRetentionPolicy({ max_events_per_task: 0 });
+  const emptied = store.getTask(taskId);
+  assert.equal(emptied.last_event_seq, 6);
+  assert.equal(emptied.earliest_available_seq, 7);
+  assert.equal(fs.readFileSync(store.paths.eventsFile(taskId), "utf8"), "");
+  const zeroPage = await store.listEvents(taskId, { after_cursor: 0, limit: 10 });
+  assert.equal(zeroPage.gap, true);
+  assert.equal(zeroPage.trimmed_before, true);
+  assert.equal(zeroPage.earliest_cursor, 7);
+  assert.deepEqual(zeroPage.events, []);
+  assert.equal(zeroPage.next_cursor, 0);
 });
 
 test("appendEvent validates inputs and listEvents rejects unknown tasks or invalid cursors", async (t) => {
@@ -244,43 +332,97 @@ test("appendEvent validates inputs and listEvents rejects unknown tasks or inval
   const created = await store.createTask(makeInput());
   const taskId = created.task.task_id;
 
-  await expectCode(() => store.appendEvent("ct_missing", { type: "notice", payload: {} }), ERROR_CODES.TASK_NOT_FOUND);
-  await expectCode(() => store.appendEvent(taskId, { type: "", payload: {} }), STORE_ERROR_CODES.VALIDATION_FAILED);
-  await expectCode(() => store.appendEvent(taskId, { type: "notice", payload: {}, replay: "yes" }), STORE_ERROR_CODES.VALIDATION_FAILED);
+  await expectCode(() => store.appendEvent({ task_id: "ct_missing", type: "notice", payload: {} }), ERROR_CODES.TASK_NOT_FOUND);
+  await expectCode(() => store.appendEvent({ task_id: taskId, type: "", payload: {} }), STORE_ERROR_CODES.VALIDATION_FAILED);
+  await expectCode(() => store.appendEvent({ task_id: taskId, type: "notice", payload: "not-object" }), STORE_ERROR_CODES.VALIDATION_FAILED);
+  await expectCode(() => store.appendEvent({ task_id: taskId, type: "notice", payload: {}, replay: "yes" }), STORE_ERROR_CODES.VALIDATION_FAILED);
+  await expectCode(() => store.appendEvent("task-id", { type: "notice", payload: {} }), STORE_ERROR_CODES.VALIDATION_FAILED);
   await expectCode(() => store.listEvents("ct_missing"), ERROR_CODES.TASK_NOT_FOUND);
   await expectCode(() => store.listEvents(taskId, { after_cursor: -1 }), STORE_ERROR_CODES.VALIDATION_FAILED);
   await expectCode(() => store.listEvents(taskId, { limit: 0 }), STORE_ERROR_CODES.VALIDATION_FAILED);
   await expectCode(() => store.listEvents(taskId, { limit: 501 }), STORE_ERROR_CODES.VALIDATION_FAILED);
+  await expectCode(() => store.setRetentionPolicy({ max_event_bytes: 511 }), STORE_ERROR_CODES.VALIDATION_FAILED);
+  await expectCode(() => store.setRetentionPolicy({ max_events_per_task: 1000001 }), STORE_ERROR_CODES.VALIDATION_FAILED);
   assert.equal(store.getTask(taskId).last_event_seq, 0);
 });
 
-test("startup recovery repairs an incomplete trailing event line and reconciles a valid line written before a crash", async (t) => {
+test("startup recovery reconciles lagging sequence and re-applies max_events_per_task", async (t) => {
   const dir = tempDir(t);
   const store = await openStore({ dataDir: dir, now: makeClock() });
   const created = await store.createTask(makeInput({ bunny_task_id: "task-crash-events", idempotency_key: "idem-crash-events" }));
   const taskId = created.task.task_id;
-  await store.appendEvent(taskId, { type: "notice", payload: { index: 1 } });
-  await store.appendEvent(taskId, { type: "notice", payload: { index: 2 } });
+  await store.setRetentionPolicy({ max_events_per_task: 2 });
+  await store.appendEvent({ task_id: taskId, turn_id: null, type: "notice", payload: { index: 1 } });
+  await store.appendEvent({ task_id: taskId, turn_id: null, type: "notice", payload: { index: 2 } });
   await store.close();
 
+  const file = path.join(dir, "store", "events", taskId + ".jsonl");
+  fs.appendFileSync(
+    file,
+    JSON.stringify({ seq: 3, ts: "2026-12-19T03:01:00.000Z", turn_id: null, type: "notice", payload: { index: 3 }, replay: false, late: false, truncated: false, unknown: false }) + "\n"
+  );
+  const reopened = await openStore({ dataDir: dir, now: makeClock(20) });
+  t.after(() => reopened.close());
+  const task = reopened.getTask(taskId);
+  assert.equal(task.last_event_seq, 3);
+  assert.equal(task.earliest_available_seq, 2);
+  const lines = fs.readFileSync(file, "utf8").trim().split(/\r?\n/);
+  assert.deepEqual(lines.map((line) => JSON.parse(line).seq), [2, 3]);
+  const page = await reopened.listEvents(taskId, { after_cursor: 0, limit: 10 });
+  assert.equal(page.gap, true);
+  assert.equal(page.trimmed_before, true);
+  assert.equal(page.earliest_cursor, 2);
+  assert.deepEqual(page.events.map((event) => event.seq), [2, 3]);
+  const next = await reopened.appendEvent({ task_id: taskId, turn_id: null, type: "notice", payload: { index: 4 } });
+  assert.equal(next.seq, 4);
+  const after = await reopened.listEvents(taskId, { after_cursor: 0, limit: 10 });
+  assert.equal(after.earliest_cursor, 3);
+  assert.deepEqual(after.events.map((event) => event.seq), [3, 4]);
+});
+
+test("appendEvent reconciles a lagging state sequence with the event file tail without recovery", async (t) => {
+  const dir = tempDir(t);
+  const first = await openStore({ dataDir: dir, now: makeClock() });
+  const created = await first.createTask(makeInput({ bunny_task_id: "task-lag-append", idempotency_key: "idem-lag-append" }));
+  const taskId = created.task.task_id;
+  await first.setRetentionPolicy({ max_events_per_task: 2 });
+  await first.appendEvent({ task_id: taskId, turn_id: null, type: "notice", payload: { index: 1 } });
+  await first.appendEvent({ task_id: taskId, turn_id: null, type: "notice", payload: { index: 2 } });
+  await first.close();
+
+  const file = path.join(dir, "store", "events", taskId + ".jsonl");
+  fs.appendFileSync(
+    file,
+    JSON.stringify({ seq: 3, ts: "2026-12-19T03:05:00.000Z", turn_id: null, type: "notice", payload: { index: 3 }, replay: false, late: false, truncated: false, unknown: false }) + "\n"
+  );
+  const reopened = await openStore({ dataDir: dir, now: makeClock(30), recoverOnOpen: false });
+  t.after(() => reopened.close());
+  assert.equal(reopened.getTask(taskId).last_event_seq, 2);
+  const next = await reopened.appendEvent({ task_id: taskId, turn_id: null, type: "notice", payload: { index: 4 } });
+  assert.equal(next.seq, 4);
+  assert.equal(reopened.getTask(taskId).last_event_seq, 4);
+  assert.equal(reopened.getTask(taskId).earliest_available_seq, 3);
+  const lines = fs.readFileSync(file, "utf8").trim().split(/\r?\n/);
+  assert.deepEqual(lines.map((line) => JSON.parse(line).seq), [3, 4]);
+  const page = await reopened.listEvents(taskId, { after_cursor: 0, limit: 10 });
+  assert.equal(page.gap, true);
+  assert.equal(page.earliest_cursor, 3);
+  assert.deepEqual(page.events.map((event) => event.seq), [3, 4]);
+});
+
+test("startup recovery discards an incomplete trailing event line before reconciling", async (t) => {
+  const dir = tempDir(t);
+  const store = await openStore({ dataDir: dir, now: makeClock() });
+  const created = await store.createTask(makeInput({ bunny_task_id: "task-partial-events", idempotency_key: "idem-partial-events" }));
+  const taskId = created.task.task_id;
+  await store.appendEvent({ task_id: taskId, turn_id: null, type: "notice", payload: { index: 1 } });
+  await store.appendEvent({ task_id: taskId, turn_id: null, type: "notice", payload: { index: 2 } });
+  await store.close();
   const file = path.join(dir, "store", "events", taskId + ".jsonl");
   fs.appendFileSync(file, '{"seq":3,"type":"partial');
   const reopened = await openStore({ dataDir: dir, now: makeClock(20) });
   t.after(() => reopened.close());
-  const report = await reopened.recoverOnStartup();
-  assert.ok(report.discarded_incomplete_event_lines >= 0);
   assert.deepEqual((await reopened.listEvents(taskId, { after_cursor: 0, limit: 10 })).events.map((event) => event.seq), [1, 2]);
-  const appended = await reopened.appendEvent(taskId, { type: "notice", payload: { index: 3 } });
-  assert.equal(appended.event.seq, 3);
-  await reopened.close();
-
-  // Simulate a crash after a complete event line was appended but before state.json was updated.
-  const staleState = JSON.parse(fs.readFileSync(path.join(dir, "store", "state.json"), "utf8"));
-  staleState.tasks[taskId].last_event_seq = 2;
-  fs.writeFileSync(path.join(dir, "store", "state.json"), JSON.stringify(staleState, null, 2));
-  const finalStore = await openStore({ dataDir: dir, now: makeClock(40) });
-  t.after(() => finalStore.close());
-  assert.equal(finalStore.getTask(taskId).last_event_seq, 3);
-  const next = await finalStore.appendEvent(taskId, { type: "notice", payload: { index: 4 } });
-  assert.equal(next.event.seq, 4);
+  const appended = await reopened.appendEvent({ task_id: taskId, turn_id: null, type: "notice", payload: { index: 3 } });
+  assert.equal(appended.seq, 3);
 });

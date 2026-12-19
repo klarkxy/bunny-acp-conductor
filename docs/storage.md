@@ -32,7 +32,7 @@
 - **ExternalBinding**（`bindings[task_id]`，与任务 1:1）：`task_id`、`external_session_id`、`agent_profile_id`、`cwd`、`protocol_version`（恒为 1）、`agent_info`、`capabilities_snapshot`（`load_session`、`session_resume`、`prompt_capabilities`）、`last_turn_seq`、`created_at`。
 - **Turn**（`turns[turn_id]`）：`turn_id`、`task_id`、`seq`（同任务从 1 递增）、`external_session_id`、`idempotency_key`（同任务唯一）、`jsonrpc_request_id`、`prompt_sha256`、`prompt_bytes`、`prompt_summary`、`phase`、`outcome`、`stop_reason`、`prompt_delivered`、`error`、`started_at`、`dispatching_at`、`dispatched_at`、`finished_at`、`forced_cancel`、`reason`。
 - **CreateIdempotencyIndex**（`createIdempotency[key]`）：键为规范化 JSON 数组 `[bunny_item_id, bunny_task_id, idempotency_key]`，值为 `{ bunny_item_id, bunny_task_id, idempotency_key, task_id, request_fingerprint, updated_at }`。创建幂等的唯一性只由该索引承担，任务行本身不带该唯一约束。
-- **retention**：`max_events_per_task`（默认 20000）、`max_event_bytes`（默认 65536）、`superseded_task_retention_ms`（默认 `null` 表示保留）、`result_retention_ms`（默认 `null` 表示保留）。
+- **retention**：`max_events_per_task`（0–1000000，默认 20000；`0` 表示不保留事件，窗口为空）、`max_event_bytes`（512–16777216，默认 65536；限制最终事件 JSONL 行字节数，超限时载荷替换为 `{truncated:true}`）、`superseded_task_retention_ms`（默认 `null` 表示保留）、`result_retention_ms`（默认 `null` 表示保留）。合法范围与 `config.json` 的 `settings` 校验共享 `src/limits.mjs`。
 
 任务级 `prompt_delivered` 是 `current_turn_id` 对应 Turn 的同步投影：`prepared` 为 `false`，`dispatching`/`dispatched` 为 `"unknown"`，终态随 Turn 结果更新；无 turn 的防御性残留允许为 `null`，恢复检出后写为 `false`。
 

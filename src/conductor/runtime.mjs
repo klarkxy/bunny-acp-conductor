@@ -664,7 +664,6 @@ export class ConductorRuntime {
     if (!entry.connection.alive || !entry.adapter || !entry.adapter.getSession(sessionId)) {
       this.#connections.delete(taskId);
       void this.#closeConnectionQuietly(entry.connection);
-      this.#detachSessionUpdateListener(entry);
       if (typeof entry.exitUnsubscribe === "function") {
         try {
           entry.exitUnsubscribe();
@@ -701,7 +700,6 @@ export class ConductorRuntime {
       adapter: null,
       sessionId: null,
       exitUnsubscribe: null,
-      sessionUnsubscribe: null,
       secrets: Array.isArray(secrets) ? [...secrets] : [],
       toolCalls: new Map(),
       lateUpdates: false,
@@ -714,7 +712,14 @@ export class ConductorRuntime {
     try {
       entry.adapter = createProtocolAdapter(ACP_PROTOCOL_VERSION, connection, {
         initializeTimeoutMs: setupTimeoutMs,
-        sessionSetupTimeoutMs: setupTimeoutMs
+        sessionSetupTimeoutMs: setupTimeoutMs,
+        onSessionUpdate: (sessionId, update, meta) => {
+          this.#recordSessionUpdate(taskId, entry, {
+            sessionId,
+            update,
+            replay: meta?.replay === true
+          });
+        }
       });
       await this.#withinDeadline(() => entry.adapter.initialize(), deadline, "initialize", setupTimeoutMs);
     } catch (error) {
@@ -791,7 +796,7 @@ export class ConductorRuntime {
     return acp;
   }
 
-  async #restoreSession(entry, sessionId, cwd, deadline, setupTimeoutMs, onUpdate = null) {
+  async #restoreSession(entry, sessionId, cwd, deadline, setupTimeoutMs) {
     const capabilities = entry.adapter.capabilities ?? {};
     const probed = {
       load_session: capabilities.loadSession === true,
@@ -799,7 +804,7 @@ export class ConductorRuntime {
     };
     try {
       return await this.#withinDeadline(
-        () => entry.adapter.resumeSession(sessionId, cwd, { onUpdate }),
+        () => entry.adapter.resumeSession(sessionId, cwd),
         deadline,
         "session_resume",
         setupTimeoutMs
@@ -835,14 +840,13 @@ export class ConductorRuntime {
         entry = this.#liveEntry(task.task_id, sessionId);
         if (entry) {
           entry.responseSettled = false;
+          entry.toolCalls.clear();
         } else {
           phase = "initialize";
           entry = await this.#launchEntry(task.task_id, profile, plan, setupTimeoutMs, deadline, secrets);
           phase = "session_resume";
           entry.sessionId = sessionId;
-          await this.#restoreSession(entry, sessionId, plan.cwd, deadline, setupTimeoutMs, (event) => {
-            this.#recordSessionUpdate(task.task_id, entry, event);
-          });
+          await this.#restoreSession(entry, sessionId, plan.cwd, deadline, setupTimeoutMs);
         }
         phase = "prompt_validate";
         validatePromptForCapabilities(prompt, entry.adapter.capabilities?.promptCapabilities);
@@ -860,7 +864,6 @@ export class ConductorRuntime {
         );
         sessionId = session.sessionId;
         entry.sessionId = sessionId;
-        this.#attachSessionUpdateListener(task.task_id, entry);
         const capabilities = entry.adapter.capabilities ?? {};
         await store.bindSession({
           task_id: task.task_id,
@@ -1206,41 +1209,31 @@ export class ConductorRuntime {
     }));
   }
 
-  #detachSessionUpdateListener(entry) {
-    if (!entry) return;
-    if (typeof entry.sessionUnsubscribe === "function") {
-      try {
-        entry.sessionUnsubscribe();
-      } catch {
-        // Listener cleanup is best effort.
-      }
-      entry.sessionUnsubscribe = null;
-    }
-  }
-
-  #attachSessionUpdateListener(taskId, entry) {
-    if (!entry || !entry.adapter || !entry.sessionId) return;
-    const session = entry.adapter.getSession(entry.sessionId);
-    if (!session) return;
-    this.#detachSessionUpdateListener(entry);
-    entry.sessionUnsubscribe = session.onUpdate((event) => {
-      this.#recordSessionUpdate(taskId, entry, event);
-    });
-  }
-
   #recordSessionUpdate(taskId, entry, sessionEvent) {
     if (!entry || !sessionEvent || typeof sessionEvent !== "object" || !sessionEvent.update) return;
-    try {
-      applyToolCallCache(entry.toolCalls, sessionEvent.update);
-    } catch {
-      // Cache maintenance is best effort; the raw event is still persisted.
+    const replay = sessionEvent.replay === true;
+    if (!replay) {
+      try {
+        applyToolCallCache(entry.toolCalls, sessionEvent.update);
+      } catch {
+        // Cache maintenance is best effort; the raw event is still persisted.
+      }
     }
     const normalized = normalizeSessionUpdate(sessionEvent.update, { secrets: entry.secrets ?? [] });
     const store = this.#store;
     if (!store) return;
-    const replay = sessionEvent.replay === true;
     const late = entry.lateUpdates === true || entry.responseSettled === true;
-    const task = Promise.resolve().then(() => store.appendEvent(taskId, {
+    let turnId = null;
+    if (!late) {
+      try {
+        turnId = store.getTask(taskId)?.current_turn_id ?? null;
+      } catch {
+        turnId = null;
+      }
+    }
+    const task = Promise.resolve().then(() => store.appendEvent({
+      task_id: taskId,
+      turn_id: late ? null : turnId,
       type: normalized.type,
       payload: normalized.payload,
       replay,
@@ -1273,7 +1266,6 @@ export class ConductorRuntime {
 
   async #dropConnection(taskId, entry) {
     if (this.#connections.get(taskId) === entry) this.#connections.delete(taskId);
-    this.#detachSessionUpdateListener(entry);
     if (typeof entry.exitUnsubscribe === "function") {
       try {
         entry.exitUnsubscribe();

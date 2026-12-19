@@ -190,6 +190,20 @@ async function handleMessage(message) {
     sessionCounter += 1;
     const sessionId = uniqueSessions ? `fake-session-${process.pid}-${sessionCounter}` : `fake-session-${sessionCounter}`;
     knownSessions.add(sessionId);
+    if (scenario === "combined-session-new-update") {
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId } }) + "\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "help" }] }
+          }
+        }) + "\n"
+      );
+      return;
+    }
     sendResult(id, { sessionId });
     if (scenario === "agent-request-after-new") {
       send({ jsonrpc: "2.0", id: 900, method: "fs/read_text_file", params: { sessionId, path: "/tmp/example" } });
@@ -269,6 +283,48 @@ async function handleMessage(message) {
         update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } }
       });
       sendResult(id, { stopReason });
+      return;
+    }
+    if (scenario === "combined-update-then-response") {
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: activeSessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "before response same write" } }
+          }
+        }) + "\n" +
+        JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason } }) + "\n"
+      );
+      return;
+    }
+    if (scenario === "combined-response-then-update") {
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason } }) + "\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: activeSessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after response same write" } }
+          }
+        }) + "\n"
+      );
+      return;
+    }
+    if (scenario === "combined-error-response-then-update") {
+      process.stdout.write(
+        JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32602, message: "Invalid params" } }) + "\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: activeSessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after error same write" } }
+          }
+        }) + "\n"
+      );
       return;
     }
     if (scenario === "late-update-same-tick") {

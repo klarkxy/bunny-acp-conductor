@@ -43,7 +43,8 @@ export class AcpV1Adapter {
     clientCapabilities = CLIENT_CAPABILITIES,
     initializeTimeoutMs,
     sessionSetupTimeoutMs,
-    onAgentRequest = null
+    onAgentRequest = null,
+    onSessionUpdate = null
   } = {}) {
     if (!(connection instanceof AcpConnection)) {
       throw new TypeError("AcpV1Adapter requires an AcpConnection instance");
@@ -54,6 +55,7 @@ export class AcpV1Adapter {
     this._initializeTimeoutMs = initializeTimeoutMs;
     this._sessionSetupTimeoutMs = sessionSetupTimeoutMs;
     this._onAgentRequest = typeof onAgentRequest === "function" ? onAgentRequest : null;
+    this._onSessionUpdate = typeof onSessionUpdate === "function" ? onSessionUpdate : null;
     this._negotiated = null;
     this._sessions = new Map();
 
@@ -181,30 +183,53 @@ export class AcpV1Adapter {
     return result;
   }
 
+  _registerNewSessionResult(result, sessionCwd) {
+    if (
+      !isPlainObject(result) ||
+      typeof result.sessionId !== "string" ||
+      result.sessionId.length === 0 ||
+      result.sessionId.length > MAX_SESSION_ID_CHARS
+    ) {
+      return {
+        ok: false,
+        error: protocolError("External agent returned an invalid session/new result: sessionId must be a non-empty string.", {
+          phase: "session_new",
+          reason: "invalid_session_id"
+        })
+      };
+    }
+    if (this._sessions.has(result.sessionId)) {
+      return {
+        ok: false,
+        error: protocolError("External agent returned a duplicate sessionId from session/new.", {
+          phase: "session_new",
+          reason: "duplicate_session_id"
+        })
+      };
+    }
+    return { ok: true, session: this._registerSession(result.sessionId, sessionCwd) };
+  }
+
   async newSession(cwd) {
     this._requireInitialized();
     const sessionCwd = this._connection.resolveSessionCwd(cwd);
+    let syncOutcome = null;
     const result = await this._connection.request(
       "session/new",
       { cwd: sessionCwd, mcpServers: [] },
       {
         phase: "session_new",
-        ...(this._sessionSetupTimeoutMs !== undefined ? { timeoutMs: this._sessionSetupTimeoutMs } : {})
+        ...(this._sessionSetupTimeoutMs !== undefined ? { timeoutMs: this._sessionSetupTimeoutMs } : {}),
+        onSyncResult: (outcome) => {
+          if (outcome.ok === true) {
+            syncOutcome = this._registerNewSessionResult(outcome.result, sessionCwd);
+          }
+        }
       }
     );
-    if (!isPlainObject(result) || typeof result.sessionId !== "string" || result.sessionId.length === 0 || result.sessionId.length > MAX_SESSION_ID_CHARS) {
-      throw protocolError("External agent returned an invalid session/new result: sessionId must be a non-empty string.", {
-        phase: "session_new",
-        reason: "invalid_session_id"
-      });
-    }
-    if (this._sessions.has(result.sessionId)) {
-      throw protocolError("External agent returned a duplicate sessionId from session/new.", {
-        phase: "session_new",
-        reason: "duplicate_session_id"
-      });
-    }
-    return this._registerSession(result.sessionId, sessionCwd);
+    const outcome = syncOutcome ?? this._registerNewSessionResult(result, sessionCwd);
+    if (!outcome.ok) throw outcome.error;
+    return outcome.session;
   }
 
   _mapSessionResumeError(error, phase, reason, sessionId) {
@@ -236,13 +261,14 @@ export class AcpV1Adapter {
     ));
   }
 
-  async _callSessionRestore(method, phase, sessionId, cwd) {
+  async _callSessionRestore(method, phase, sessionId, cwd, { onSyncResult = null } = {}) {
     const result = await this._connection.request(
       method,
       { sessionId, cwd, mcpServers: [] },
       {
         phase,
-        ...(this._sessionSetupTimeoutMs !== undefined ? { timeoutMs: this._sessionSetupTimeoutMs } : {})
+        ...(this._sessionSetupTimeoutMs !== undefined ? { timeoutMs: this._sessionSetupTimeoutMs } : {}),
+        onSyncResult
       }
     );
     return this._validateSessionResult(method, phase, result);
@@ -271,7 +297,12 @@ export class AcpV1Adapter {
     const isNew = !this._sessions.has(sessionId);
     const session = this._registerSession(sessionId, sessionCwd, { replaying: true, onUpdate });
     try {
-      await this._callSessionRestore("session/load", "session_load", sessionId, sessionCwd);
+      await this._callSessionRestore("session/load", "session_load", sessionId, sessionCwd, {
+        onSyncResult: (outcome) => {
+          session._replaying = false;
+          if (!outcome.ok && isNew) this._sessions.delete(sessionId);
+        }
+      });
       session._replaying = false;
       return session;
     } catch (error) {
@@ -310,7 +341,11 @@ export class AcpV1Adapter {
     const isNew = !this._sessions.has(sessionId);
     this._registerSession(sessionId, sessionCwd, { replaying: false, onUpdate });
     try {
-      await this._callSessionRestore("session/resume", "session_resume", sessionId, sessionCwd);
+      await this._callSessionRestore("session/resume", "session_resume", sessionId, sessionCwd, {
+        onSyncResult: (outcome) => {
+          if (!outcome.ok && isNew) this._sessions.delete(sessionId);
+        }
+      });
       return this._sessions.get(sessionId);
     } catch (error) {
       if (isNew) this._sessions.delete(sessionId);
@@ -392,11 +427,6 @@ export class AcpV1Adapter {
     this._requireInitialized();
     this._requireSession(sessionId);
     const prompt = this._validatePromptBlocks(blocks);
-    const started = await this._connection.startRequest(
-      "session/prompt",
-      { sessionId, prompt },
-      { phase: "turn_running", timeoutMs: null, beforeWrite, deadlineAt }
-    );
     let settledNotified = false;
     const notifySettled = () => {
       if (settledNotified) return;
@@ -409,6 +439,17 @@ export class AcpV1Adapter {
         }
       }
     };
+    const started = await this._connection.startRequest(
+      "session/prompt",
+      { sessionId, prompt },
+      {
+        phase: "turn_running",
+        timeoutMs: null,
+        beforeWrite,
+        deadlineAt,
+        onSyncResult: () => notifySettled()
+      }
+    );
     const response = started.response.then((result) => {
       notifySettled();
       if (!isPlainObject(result) || typeof result.stopReason !== "string" || result.stopReason.length === 0) {
@@ -485,6 +526,17 @@ export class AcpV1Adapter {
           { onceKey: `unknown_session_update:${params.sessionId}` }
         );
         return;
+      }
+      if (this._onSessionUpdate) {
+        try {
+          this._onSessionUpdate(params.sessionId, params.update, { replay: session.replaying });
+        } catch (error) {
+          this._connection.reportProtocolIssue(
+            "session_update_hook_error",
+            error instanceof Error ? error.message : String(error),
+            { onceKey: "session_update_hook_error" }
+          );
+        }
       }
       session._deliver(params.update);
       return;

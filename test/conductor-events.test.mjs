@@ -2,11 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { createConductorRuntime } from "../src/conductor/runtime.mjs";
 import {
+  TOOL_CALL_CACHE_LIMIT,
   applyToolCallCache,
   normalizeSessionUpdate
 } from "../src/conductor/events.mjs";
+import { JsonRpcTransport } from "../src/acp/jsonrpc.mjs";
 import { createLogger } from "../src/log.mjs";
 import {
   createTempDir,
@@ -531,7 +534,7 @@ test("persisted events are readable after runtime restart and config retention/t
     uniqueSessions: true,
     allowedCwdRoots: [workspace]
   })], {
-    max_event_bytes: 96,
+    max_event_bytes: 512,
     max_events_per_task: 3
   });
   const limited = makeRuntime(dataDir);
@@ -549,8 +552,12 @@ test("persisted events are readable after runtime restart and config retention/t
   assert.equal(largePage.ok, true);
   assert.equal(largePage.events.length, 1);
   assert.equal(largePage.events[0].truncated, true);
-  assert.equal(typeof largePage.events[0].payload, "string");
-  assert.ok(Buffer.byteLength(largePage.events[0].payload, "utf8") <= 96);
+  assert.deepEqual(largePage.events[0].payload, { truncated: true });
+  const largeLines = fs.readFileSync(path.join(dataDir, "store", "events", largeTask.task_id + ".jsonl"), "utf8")
+    .split(/\r?\n/)
+    .filter((line) => line !== "");
+  assert.equal(largeLines.length, 1);
+  assert.ok(Buffer.byteLength(largeLines[0] + "\n", "utf8") <= 512);
   assert.equal(largePage.earliest_cursor, 1);
 
   writeConfig(dataDir, [makeFakeProfile(workspace, {
@@ -683,4 +690,218 @@ test("acp_get_status reports failed and cancelled task summaries with blocking r
   assert.equal(interruptedStatus.current_turn.phase, "interrupted");
   assert.equal(interruptedStatus.current_turn.reason, "conductor_restarted_while_running");
   assert.equal(interruptedStatus.blocking_reason, "conductor_restarted_while_running");
+});
+
+test("transport sync result hooks run in line order before following notifications", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const order = [];
+  const transport = new JsonRpcTransport({
+    input,
+    output,
+    onNotification: (method, params) => {
+      order.push(["notification", method, params?.sessionId ?? null]);
+    }
+  });
+  const line = (message) => JSON.stringify(message) + "\n";
+  const updateLine = (sessionId) => line({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { sessionId, update: { sessionUpdate: "notice" } }
+  });
+
+  const first = transport.request("session/new", {}, {
+    onSyncResult: (outcome) => order.push(["hook", outcome.ok, outcome.result?.sessionId ?? null])
+  });
+  input.write(line({ jsonrpc: "2.0", id: 1, result: { sessionId: "s-1" } }) + updateLine("s-1"));
+  await first;
+  assert.deepEqual(order, [
+    ["hook", true, "s-1"],
+    ["notification", "session/update", "s-1"]
+  ]);
+
+  order.length = 0;
+  const second = transport.request("session/prompt", {}, {
+    onSyncResult: (outcome) => order.push(["hook", outcome.ok, outcome.error?.code ?? null])
+  });
+  const secondError = second.catch((error) => error);
+  input.write(updateLine("s-1") + line({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } }));
+  await second;
+  assert.deepEqual(order, [
+    ["notification", "session/update", "s-1"],
+    ["hook", true, null]
+  ]);
+
+  order.length = 0;
+  const third = transport.request("session/prompt", {}, {
+    onSyncResult: (outcome) => order.push(["hook", outcome.ok, outcome.error?.code ?? null])
+  });
+  input.write(
+    line({ jsonrpc: "2.0", id: 3, error: { code: -32602, message: "Invalid params" } }) +
+    updateLine("s-1")
+  );
+  const thirdResult = await third.catch((error) => error);
+  assert.equal(thirdResult.code, "agent_error");
+  assert.deepEqual(order, [
+    ["hook", false, -32602],
+    ["notification", "session/update", "s-1"]
+  ]);
+  void secondError;
+  transport.close();
+});
+
+test("single-write combined response/update lines follow wire order and session/new same-write updates are captured", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+  let counter = 0;
+  const createFor = async (scenario, extraArgs = {}) => {
+    counter += 1;
+    writeConfig(dataDir, [makeFakeProfile(workspace, {
+      profileId: "fake-acp",
+      scenario,
+      uniqueSessions: true,
+      allowedCwdRoots: [workspace]
+    })]);
+    const args = createArgs(workspace, {
+      bunny_task_id: `task-${scenario}`,
+      idempotency_key: `create-${scenario}-${counter}`,
+      ...extraArgs
+    });
+    return runtime.handlers.acp_create_task(args);
+  };
+
+  const updateThenResponse = await createFor("combined-update-then-response");
+  assert.equal(updateThenResponse.ok, true, JSON.stringify(updateThenResponse));
+  await waitTurnPhase(runtime.store, updateThenResponse.turn_id, "completed");
+  const firstEvents = await runtime.handlers.acp_list_events({ task_id: updateThenResponse.task_id, after_cursor: 0, limit: 50 });
+  assert.equal(firstEvents.events.length, 1);
+  assert.equal(firstEvents.events[0].payload.content.text, "before response same write");
+  assert.equal(firstEvents.events[0].late, false);
+  assert.equal(firstEvents.events[0].turn_id, updateThenResponse.turn_id);
+
+  const responseThenUpdate = await createFor("combined-response-then-update");
+  assert.equal(responseThenUpdate.ok, true, JSON.stringify(responseThenUpdate));
+  await waitTurnPhase(runtime.store, responseThenUpdate.turn_id, "completed");
+  await waitFor(async () => {
+    const page = await runtime.handlers.acp_list_events({ task_id: responseThenUpdate.task_id, after_cursor: 0, limit: 50 });
+    return page.events.some((event) => event.payload?.content?.text === "after response same write");
+  }, { timeoutMs: 3000, description: "same-write late update persisted" });
+  const secondEvents = await runtime.handlers.acp_list_events({ task_id: responseThenUpdate.task_id, after_cursor: 0, limit: 50 });
+  assert.equal(secondEvents.events.length, 1);
+  assert.equal(secondEvents.events[0].payload.content.text, "after response same write");
+  assert.equal(secondEvents.events[0].late, true);
+  assert.equal(secondEvents.events[0].turn_id, null);
+  const secondStatus = await runtime.handlers.acp_get_status({ task_id: responseThenUpdate.task_id });
+  assert.equal(secondStatus.status, "completed");
+  assert.equal(secondStatus.current_turn.stop_reason, "end_turn");
+
+  const errorThenUpdate = await createFor("combined-error-response-then-update");
+  assert.equal(errorThenUpdate.ok, true, JSON.stringify(errorThenUpdate));
+  await waitTurnPhase(runtime.store, errorThenUpdate.turn_id, "failed");
+  await waitFor(async () => {
+    const page = await runtime.handlers.acp_list_events({ task_id: errorThenUpdate.task_id, after_cursor: 0, limit: 50 });
+    return page.events.some((event) => event.payload?.content?.text === "after error same write");
+  }, { timeoutMs: 3000, description: "same-write error-following update persisted" });
+  const thirdEvents = await runtime.handlers.acp_list_events({ task_id: errorThenUpdate.task_id, after_cursor: 0, limit: 50 });
+  assert.equal(thirdEvents.events.length, 1);
+  assert.equal(thirdEvents.events[0].payload.content.text, "after error same write");
+  assert.equal(thirdEvents.events[0].late, true);
+  assert.equal(thirdEvents.events[0].turn_id, null);
+  const thirdStatus = await runtime.handlers.acp_get_status({ task_id: errorThenUpdate.task_id });
+  assert.equal(thirdStatus.status, "failed");
+  assert.equal(thirdStatus.prompt_delivered, true);
+  assert.equal(thirdStatus.current_turn.phase, "failed");
+
+  const sessionNewUpdate = await createFor("combined-session-new-update");
+  assert.equal(sessionNewUpdate.ok, true, JSON.stringify(sessionNewUpdate));
+  await waitTurnPhase(runtime.store, sessionNewUpdate.turn_id, "completed");
+  const fourthEvents = await runtime.handlers.acp_list_events({ task_id: sessionNewUpdate.task_id, after_cursor: 0, limit: 50 });
+  const commands = fourthEvents.events.find((event) => event.type === "available_commands_update");
+  assert.ok(commands, "expected same-write session/new update to be captured");
+  assert.deepEqual(commands.payload.availableCommands, [{ name: "help" }]);
+  assert.equal(commands.turn_id, sessionNewUpdate.turn_id);
+  assert.equal(commands.late, false);
+  assert.equal(fourthEvents.events[0].seq, commands.seq);
+  assert.ok(fourthEvents.events.some((event) => event.payload?.content?.text === "hello from fake agent"));
+});
+
+test("tool call cache is bounded, evicts least-recently-used entries and keeps limit at 512", () => {
+  assert.equal(TOOL_CALL_CACHE_LIMIT, 512);
+  const cache = new Map();
+  for (let index = 1; index <= 5; index += 1) {
+    applyToolCallCache(cache, {
+      sessionUpdate: "tool_call",
+      toolCallId: `call-${index}`,
+      kind: "read",
+      status: "pending"
+    }, { maxEntries: 3 });
+  }
+  assert.deepEqual([...cache.keys()], ["call-3", "call-4", "call-5"]);
+  applyToolCallCache(cache, {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "call-3",
+    status: "completed"
+  }, { maxEntries: 3 });
+  assert.deepEqual([...cache.keys()], ["call-4", "call-5", "call-3"]);
+  assert.equal(cache.get("call-3").status, "completed");
+  const defaultCache = new Map();
+  for (let index = 0; index < 515; index += 1) {
+    applyToolCallCache(defaultCache, {
+      sessionUpdate: "tool_call",
+      toolCallId: `c-${index}`,
+      kind: "read"
+    });
+  }
+  assert.equal(defaultCache.size, 512);
+  assert.equal(defaultCache.has("c-0"), false);
+  assert.equal(defaultCache.has("c-514"), true);
+});
+
+test("config retention bounds are validated before create and zero max_events_per_task empties the window", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "events-rich",
+    uniqueSessions: true,
+    allowedCwdRoots: [workspace]
+  })], { max_event_bytes: 20000000, max_events_per_task: 3 });
+  const invalid = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-invalid-settings",
+    idempotency_key: "invalid-settings"
+  }));
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error.code, "invalid_params");
+  assert.equal(invalid.error.details.reason, "config_invalid");
+  assert.equal(invalid.error.details.errors.some((error) => error.path === "$.settings.max_event_bytes"), true);
+
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "events-rich",
+    uniqueSessions: true,
+    allowedCwdRoots: [workspace]
+  })], { max_event_bytes: 512, max_events_per_task: 0 });
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-zero-window",
+    idempotency_key: "zero-window"
+  }));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  await waitTurnPhase(runtime.store, created.turn_id, "completed");
+  const status = await runtime.handlers.acp_get_status({ task_id: created.task_id });
+  assert.equal(status.last_event_seq, 10);
+  assert.equal(status.earliest_cursor, 11);
+  const page = await runtime.handlers.acp_list_events({ task_id: created.task_id, after_cursor: 0, limit: 10 });
+  assert.equal(page.gap, true);
+  assert.equal(page.trimmed_before, true);
+  assert.equal(page.earliest_cursor, 11);
+  assert.deepEqual(page.events, []);
 });

@@ -25,6 +25,7 @@ export const KNOWN_SESSION_UPDATE_TYPES = Object.freeze([
 
 const KNOWN_TYPE_SET = new Set(KNOWN_SESSION_UPDATE_TYPES);
 const TOOL_TYPES = new Set(["tool_call", "tool_call_update"]);
+export const TOOL_CALL_CACHE_LIMIT = 512;
 const MAX_TITLE_CHARS = 512;
 const MAX_OUTPUT_SUMMARY_CHARS = 2048;
 const MAX_LOCATIONS = 50;
@@ -141,7 +142,7 @@ export function normalizeSessionUpdate(rawUpdate, { secrets = [] } = {}) {
   };
 }
 
-export function applyToolCallCache(cache, rawUpdate) {
+export function applyToolCallCache(cache, rawUpdate, { maxEntries = TOOL_CALL_CACHE_LIMIT } = {}) {
   if (!(cache instanceof Map) || !isPlainObject(rawUpdate)) return;
   const kind = rawUpdate.sessionUpdate;
   if (!TOOL_TYPES.has(kind)) return;
@@ -159,5 +160,12 @@ export function applyToolCallCache(cache, rawUpdate) {
   if (typeof rawUpdate.status === "string") next.status = rawUpdate.status;
   const locations = summarizeLocations(rawUpdate.locations);
   if (locations !== undefined) next.locations = locations;
+  if (cache.has(rawUpdate.toolCallId)) cache.delete(rawUpdate.toolCallId);
   cache.set(rawUpdate.toolCallId, next);
+  const limit = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : TOOL_CALL_CACHE_LIMIT;
+  while (cache.size > limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
 }
