@@ -9,7 +9,7 @@ import { createLogger } from "../src/log.mjs";
 import { AcpConnection, AcpV1Adapter, getTrackedProcessCount } from "../src/acp/index.mjs";
 import { openStore } from "../src/store.mjs";
 import { computeRequestFingerprint } from "../src/store/domain.mjs";
-import { getProcessStartTime } from "../src/store/process-info.mjs";
+import { getProcessStartTimeAsync } from "../src/store/process-info.mjs";
 import {
   createTempDir,
   removeTempDir,
@@ -1084,6 +1084,79 @@ test("preparation failure keeps active_child when termination is unconfirmed so 
   assert.equal(recoveredDocument.active_child, null);
 });
 
+test("dispatch timeout keeps active_child when termination is unconfirmed so restart recovery can reap the child", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "normal",
+    allowedCwdRoots: [workspace],
+    setup_timeout_ms: 1000
+  })]);
+  const originalTerminate = AcpConnection.prototype.terminate;
+  const originalClose = AcpConnection.prototype.close;
+  AcpConnection.prototype.terminate = async function patchedUnconfirmedTerminate() {
+    return {
+      confirmed: false,
+      method: "patched_unconfirmed",
+      pid: this.pid,
+      exit_code: null,
+      signal: null,
+      process_alive: true,
+      taskkill_code: null,
+      signal_sent: null
+    };
+  };
+  AcpConnection.prototype.close = async function patchedClose() {};
+  let runtime = makeRuntime(dataDir);
+  let recoveredRuntime = null;
+  let childPid = null;
+  t.after(async () => {
+    AcpConnection.prototype.terminate = originalTerminate;
+    AcpConnection.prototype.close = originalClose;
+    if (Number.isInteger(childPid) && isProcessAlive(childPid)) {
+      try { process.kill(childPid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    await runtime.close();
+    if (recoveredRuntime) await recoveredRuntime.close();
+    removeTempDir(root);
+  });
+  const store = await runtime.open();
+  const originalTransitionTurn = store.transitionTurn.bind(store);
+  let delayed = false;
+  store.transitionTurn = async (input, options) => {
+    if (!delayed && input?.to === "dispatching") {
+      delayed = true;
+      await sleep(1500);
+    }
+    return originalTransitionTurn(input, options);
+  };
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-dispatch-timeout-unconfirmed",
+    idempotency_key: "dispatch-timeout-unconfirmed-create"
+  }));
+  assert.equal(created.ok, false, JSON.stringify(created));
+  assert.equal(created.error.code, "request_timeout");
+  const taskId = created.error.details.task_id;
+  const document = await waitFor(() => {
+    const candidate = readTaskDocument(dataDir, taskId);
+    return candidate?.lifecycle_state === "unknown" && candidate?.active_child ? candidate : null;
+  }, { timeoutMs: 6000, description: "dispatch timeout task keeps active_child" });
+  childPid = document.active_child.pid;
+  assert.equal(Number.isInteger(childPid) && childPid > 0, true);
+  assert.equal(isProcessAlive(childPid), true);
+  await runtime.close();
+
+  recoveredRuntime = makeRuntime(dataDir);
+  const recoveredStore = await recoveredRuntime.open();
+  await waitPidDead(childPid, 6000, "dispatch timeout orphan killed by recovery");
+  const recoveredTask = recoveredStore.getTask(taskId);
+  assert.equal(recoveredTask.status, "unknown");
+  assert.equal(recoveredTask.active_child, null);
+  const recoveredDocument = readTaskDocument(dataDir, taskId);
+  assert.equal(recoveredDocument.lifecycle_state, "unknown");
+  assert.equal(recoveredDocument.active_child, null);
+});
+
 test("follow-up launch failure keeps active_child when termination of the live child is unconfirmed", async (t) => {
   const { root, workspace, dataDir } = setupRoot();
   const other = path.join(root, "other");
@@ -1319,8 +1392,10 @@ test("runtime registers active_child and startup recovery kills the orphan while
   });
   assert.equal(Number.isInteger(activeChild.pid) && activeChild.pid > 0, true);
   assert.equal(isProcessAlive(activeChild.pid), true);
-  const actualStart = getProcessStartTime(activeChild.pid);
-  assert.equal(typeof actualStart, "string");
+  const actualStart = await waitFor(async () => {
+    const value = await getProcessStartTimeAsync(activeChild.pid);
+    return typeof value === "string" ? value : null;
+  }, { timeoutMs: 6000, description: "real process start time for active_child" });
   assert.ok(
     Math.abs(Date.parse(activeChild.started_at) - Date.parse(actualStart)) <= 5000,
     "active_child.started_at must match the real process identity"
@@ -1396,7 +1471,7 @@ test("runtime persists active_child while running and clears it after success, c
     {
       name: "abnormal exit",
       scenario: "exit-on-prompt-delayed",
-      delayMs: 600,
+      delayMs: 2000,
       observeActive: true,
       expectedStatus: "unknown",
       action: async (runtime, created) => {
@@ -1428,8 +1503,10 @@ test("runtime persists active_child while running and clears it after success, c
         activeChild = await waitActiveChild(dataDir, created.task_id);
         assert.equal(Number.isInteger(activeChild.pid) && activeChild.pid > 0, true);
         assert.equal(isProcessAlive(activeChild.pid), true);
-        const actualStart = getProcessStartTime(activeChild.pid);
-        assert.equal(typeof actualStart, "string");
+        const actualStart = await waitFor(async () => {
+          const value = await getProcessStartTimeAsync(activeChild.pid);
+          return typeof value === "string" ? value : null;
+        }, { timeoutMs: 6000, description: entry.name + ": real process start time" });
         assert.ok(
           Math.abs(Date.parse(activeChild.started_at) - Date.parse(actualStart)) <= 5000,
           entry.name + ": started_at must match real process identity"

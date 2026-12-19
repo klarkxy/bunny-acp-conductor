@@ -286,6 +286,35 @@ test("task-store persists one compact JSON file per task and never rewrites it f
   }
 });
 
+test("updateTask persists last_error updates across reopen", async (t) => {
+  const dataDir = tempDir(t);
+  let store = await openStore({ dataDir });
+  let taskId = null;
+  try {
+    const created = await store.createTask({
+      agent_profile_id: "example-agent",
+      cwd: dataDir,
+      prompt_sha256: sha("a"),
+      prompt_bytes: 5,
+      prompt_summary: "hello"
+    });
+    taskId = created.task.task_id;
+    await store.updateTask(taskId, {
+      last_error: { code: "internal_error", message: "persisted error", retryable: false, details: {} }
+    });
+  } finally {
+    await store.close();
+  }
+  store = await openStore({ dataDir });
+  try {
+    const task = store.getTask(taskId);
+    assert.equal(task.last_error?.code, "internal_error");
+    assert.equal(task.last_error?.message, "persisted error");
+  } finally {
+    await store.close();
+  }
+});
+
 test("transitionTurn preserves active_child only with the explicit preserveActiveChild option", async (t) => {
   const dataDir = tempDir(t);
   const store = await openStore({ dataDir });

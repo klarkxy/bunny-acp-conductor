@@ -647,7 +647,8 @@ export class ConductorRuntime {
         to: "unknown",
         patch,
         entry,
-        snapshot
+        snapshot,
+        preserveActiveChild: entry !== null
       });
       return {
         status: "unknown",
@@ -743,7 +744,7 @@ export class ConductorRuntime {
         },
         entry: effectiveEntry,
         snapshot: effectiveSnapshot,
-        preserveActiveChild: termination?.confirmed === false
+        preserveActiveChild: effectiveEntry !== null
       });
       return {
         status: "unknown",
@@ -914,7 +915,7 @@ export class ConductorRuntime {
         },
         entry,
         snapshot: snapshot ?? (entry ? this.#snapshotFromTermination(termination, entry) : null),
-        preserveActiveChild: termination?.confirmed === false
+        preserveActiveChild: entry !== null
       });
     } catch (error) {
       this.#logFinalizeFailure(taskId, turnId, error);
@@ -2360,7 +2361,7 @@ export class ConductorRuntime {
     } catch (error) {
       const structured = error instanceof AcpError ? error : toAcpError(error);
       const snapshot = this.#connectionSnapshot(entry.connection);
-      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { entry, snapshot });
+      const converged = await this.#failPreparedTurn(store, task.task_id, turn.turn_id, structured, { entry, snapshot, preserveActiveChild: true });
       await this.#dropConnection(task.task_id, entry);
       const latestTask = store.getTask(task.task_id);
       const latestTurn = store.getTurn(turn.turn_id);
@@ -2506,7 +2507,8 @@ export class ConductorRuntime {
           to: "failed",
           patch: { error: errorObject, prompt_delivered: false },
           entry,
-          snapshot
+          snapshot,
+          preserveActiveChild: entry !== null
         });
       } catch (error) {
         this.#logFinalizeFailure(taskId, turnId, error);

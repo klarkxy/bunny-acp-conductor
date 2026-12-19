@@ -1386,6 +1386,7 @@ export class ConductorStore {
     if (hasLastError) draft.last_error = lastError;
     if (patch.cancel_requested_at !== undefined) draft.cancel_requested_at = patch.cancel_requested_at;
     draft.updated_at = now;
+    this.#taskStore.persistRecord(draft);
     this.#taskStore.putRecord(draft);
     this.#notifyChange(taskId);
     const view = taskView(draft);
