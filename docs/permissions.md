@@ -79,7 +79,7 @@
 
 ## 取消协同
 
-- `AcpV1Adapter.cancel(sessionId)` 先调用 `onSessionCancel(sessionId)`，再由连接写出 `session/cancel` 通知。运行时把该钩子接到 `PermissionController.cancelSessionPermissions(sessionId, "session_cancel")`：将该会话标记为 cancelling，并立即对所有仍待处理的 `session/request_permission` 响应 `{ outcome: { outcome: "cancelled" } }`。
+- `AcpV1Adapter.cancel(sessionId)` 先调用 `onSessionCancel(sessionId)`，再由连接写出 `session/cancel` 通知。运行时把该钩子接到 `PermissionController.cancelSessionPermissions(sessionId, "session_cancel")`：将该会话标记为 cancelling，并立即对所有仍待处理的 `session/request_permission` 响应 `{ outcome: { outcome: "cancelled" } }`；随后调用 `markUnfinishedToolCallsCancelled(sessionId)`，对当前会话缓存中状态非终态的 tool call 预标记为 `cancelled` 并写入 `tool_call_update` 事件（`premarked=true`）。`acp_cancel_task` 的完整异步取消与强制终止流程见 [cancellation.md](./cancellation.md)。
 - 权限请求的 `params.sessionId` 必须属于本连接已注册的 ACP 会话（运行时通过适配器 `getSession()` 校验）；未知会话返回 JSON-RPC `-32602` 并记录一次 `unknown_session_permission_request` 诊断，防止用未注册 sessionId 绕过 cancelling 标记或复用其他会话缓存。
 - 处于 cancelling 的会话收到新的权限请求时直接返回 `cancelled`（`reason: "session_cancelling"`），直到下一次 `session/prompt` 派发前调用 `beginTurn(sessionId)` 清除标记。
 - 待处理窗口包含 `beforeRespond` 阶段（默认等待 10ms 定时器，让同批次 `$/cancel_request` 与子进程退出事件先被观测），同批次到达的 `$/cancel_request` 可以先取消请求；`cancelPendingByRequestId(requestId, "cancel_request")` 只取消目标请求，其余请求继续按策略评估。

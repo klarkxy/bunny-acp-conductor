@@ -13,6 +13,7 @@
     .state.lock                 # 状态事务文件锁（短暂持有）
     .state.lock.reclaim         # 陈旧状态锁回收互斥锁（短暂持有）
     events/<task_id>.jsonl      # 归一化事件，每行含 seq
+    processes.json              # 运行时自有子进程登记（task_id、pid、started_at、recorded_at），见 cancellation.md
     turns/<turn_id>.request.json # 派发前固化的请求记录（由 Issue #5 在派发前写入）
     results/<turn_id>.json      # 终态固化结果，写入后不可变
   logs/conductor.log            # 结构化日志
@@ -36,6 +37,8 @@
 
 任务级 `prompt_delivered` 是 `current_turn_id` 对应 Turn 的同步投影：`prepared` 为 `false`，`dispatching`/`dispatched` 为 `"unknown"`，终态随 Turn 结果更新；无 turn 的防御性残留允许为 `null`，恢复检出后写为 `false`。
 
+`store/processes.json` 独立于 `state.json`，由运行时通过 `ProcessRegistry` 维护本插件自有子进程登记：顶层为 `schemaVersion`、`updated_at` 与 `processes`（以 `task_id` 为键，值为 `task_id`、`pid`、`profile_id`、`started_at`（进程创建时间或 `null`）、`recorded_at`）。连接退出、回收、取消与超时清理时按 PID 匹配删除记录；启动清理只终止 `pid` 与 `started_at` 同时匹配本机进程的记录（容差 5,000ms），细节见 [cancellation.md](./cancellation.md)。
+
 ## 状态机
 
 任务状态：`created`、`starting`、`running`、`cancelling`、`completed`、`cancelled`、`failed`、`interrupted`、`unknown`。Turn 阶段：`prepared`、`dispatching`、`dispatched` 与五个终态。
@@ -48,7 +51,7 @@
   - `prepared → cancelled`：仅任务处于 `cancelling`，要求 `forced_cancel=true`、`prompt_delivered=false`、`stop_reason=null`。
   - `dispatched → cancelled`：`forced_cancel=false` 允许任务为 `running` 或 `cancelling`，要求 `prompt_delivered=true` 且 `stop_reason="cancelled"`；`forced_cancel=true` 仅允许任务处于 `cancelling`，要求 `prompt_delivered="unknown"` 且 `stop_reason=null`。
   - `prepared → failed`：任务为 `created` 或 `starting`，`prompt_delivered=false`，必须提供结构化 `error`。`dispatched → failed`：任务为 `running` 或 `cancelling`，`prompt_delivered=true`，必须提供 `error`。
-  - `dispatching/dispatched → unknown`：`prompt_delivered="unknown"`。`prepared` 不提供运行期 `unknown` 转换；派发前失败收敛为 `failed`，预派发取消收敛为 `cancelled`。
+  - `dispatching/dispatched → unknown`：`prompt_delivered="unknown"`。`prepared → unknown` 仅在任务处于 `cancelling` 时允许（预派发取消无法确认进程退出，`reason="cancel_termination_unconfirmed"`）；其他任务的 `prepared` 运行期 `unknown` 转换保持拒绝，派发前失败收敛为 `failed`，确认终止的预派发取消收敛为 `cancelled`。
   - `interrupted` 仅由启动恢复产生；运行期 `transitionTurn` 拒绝该转换。
 - `transitionTurn` 的 `patch.outcome` 接受 ≤256 字符且无控制字符的字符串或 `null`，`patch.reason` 接受 ≤512 字符且无控制字符的字符串或 `null`；超出边界返回 `store_validation_failed`。
 - 非法转换抛出 `StoreError`（`code="invalid_state_transition"`，`details` 含 `from`、`to`、`task_id`、`turn_id`、`reason`），状态文件保持不变；传入 `logger` 时记录 `invalid_state_transition` 警告。终态 Turn 不可再次转换。
