@@ -276,7 +276,11 @@ test("business code output and profile.env values stay lossless while result dia
   assert.deepEqual(result.tool_calls[0].locations, [{ path: "/w/secret/password.txt", line: 7 }]);
   assert.equal(result.tool_calls[0].output_summary, "const api_key = cfg.apiKey;");
   assert.deepEqual(result.usage, { input_tokens: 10, output_tokens: 20 });
-  assert.equal(result.error.message, "Agent failed with api_key=sk-secret-value");
+  assert.equal(result.error.code, "agent_error");
+  assert.equal(result.error.message.includes("sk-secret-value"), false);
+  assert.match(result.error.message, /\[REDACTED\]/);
+  assert.equal(result.error.details.agent_message.includes("promptSecretValue"), false);
+  assert.match(result.error.details.agent_message, /\[REDACTED\]/);
   assert.equal(result.diagnostics.stderr_summary.text.includes("sk-secret-value"), false);
   assert.match(result.diagnostics.stderr_summary.text, /\[REDACTED\]/);
   assert.equal(result.diagnostics.error_message.includes("sk-secret-value"), false);

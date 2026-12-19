@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { isPlainObject } from "../errors.mjs";
 import { redactText } from "../log.mjs";
 import { truncateTextBytes } from "../acp/text.mjs";
+import { redactStructuredValue } from "./events.mjs";
 
 export const RESULT_OUTPUT_MAX_CHARS = 1_000_000;
 export const RESULT_TOOL_CALLS_MAX = 500;
@@ -376,7 +377,9 @@ export function assembleTurnResult({
     }
   }
   const status = turn.phase;
-  const error = isPlainObject(turn.error) ? turn.error : null;
+  const error = isPlainObject(turn.error)
+    ? redactStructuredValue(turn.error, secrets)
+    : null;
   return {
     task_id: task.task_id,
     turn_id: turn.turn_id,

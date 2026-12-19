@@ -1,4 +1,5 @@
 import { isPlainObject } from "../errors.mjs";
+import { redactText } from "../log.mjs";
 
 export const KNOWN_SESSION_UPDATE_TYPES = Object.freeze([
   "user_message_chunk",
@@ -34,6 +35,26 @@ function truncateChars(value, maxChars, { ellipsis = false } = {}) {
   if (chars.length <= maxChars) return value;
   const sliced = chars.slice(0, maxChars).join("");
   return ellipsis ? sliced + "\u2026" : sliced;
+}
+
+const SENSITIVE_KEY_PATTERN = /^(?:authorization|proxy-authorization|cookie|set-cookie|token|access_token|refresh_token|id_token|secret|client_secret|passwd|password|password|api[_-]?key|apikey|credential|credentials|private[_-]?key)$/i;
+
+export function redactStructuredValue(value, secrets = [], seen = new WeakSet()) {
+  if (typeof value === "string") return redactText(value, secrets);
+  if (value === null || value === undefined || typeof value !== "object") return value;
+  if (seen.has(value)) return "[REDACTED]";
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => redactStructuredValue(item, secrets, seen));
+  }
+  if (!isPlainObject(value)) return value;
+  const redacted = {};
+  for (const [key, item] of Object.entries(value)) {
+    redacted[key] = SENSITIVE_KEY_PATTERN.test(key)
+      ? "[REDACTED]"
+      : redactStructuredValue(item, secrets, seen);
+  }
+  return redacted;
 }
 
 function summarizeLocations(rawLocations) {

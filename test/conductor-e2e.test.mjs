@@ -793,3 +793,38 @@ test("business code output and profile.env constants stay lossless end to end wh
   }
   assert.equal(stored.includes(modelName), true);
 });
+
+test("unsupported stopReason credentials are redacted in the top-level result error without touching business output", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  const credential = "stopReasonSecretValue123";
+  const rawStopReason = "token=" + credential;
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-invalid-stop",
+    scenario: "no-updates",
+    stopReason: rawStopReason,
+    allowedCwdRoots: [workspace]
+  })]);
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+
+  const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+    bunny_task_id: "task-invalid-stop",
+    idempotency_key: "invalid-stop-create",
+    agent_profile_id: "fake-invalid-stop"
+  }));
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const terminal = await waitTerminal(runtime, created.task_id);
+  assert.equal(terminal.status, "failed");
+  const result = await runtime.handlers.acp_get_result({ task_id: created.task_id });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.status, "failed");
+  assert.equal(result.error.code, "protocol_error");
+  assert.equal(result.error.details.stop_reason.includes(credential), false);
+  assert.match(result.error.details.stop_reason, /\[REDACTED\]/);
+  const persistedResult = fs.readFileSync(runtime.store.paths.resultFile(created.turn_id), "utf8");
+  assert.equal(persistedResult.includes(credential), false);
+  assert.match(persistedResult, /\[REDACTED\]/);
+});
