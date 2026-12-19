@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import { Buffer } from "node:buffer";
 import { ERROR_CODES, createError, isPlainObject } from "../errors.mjs";
 import { createLogger, redactText } from "../log.mjs";
@@ -228,6 +229,28 @@ export class AcpConnection {
 
   get alive() {
     return this._state === "open" || this._state === "spawning";
+  }
+
+  get processAlive() {
+    if (!this._child) return false;
+    if (this._child.exitCode !== null || this._child.signalCode !== null) return false;
+    if (!Number.isInteger(this.pid) || this.pid <= 0) return false;
+    if (process.platform === "linux") {
+      try {
+        const stat = fs.readFileSync(`/proc/${this.pid}/stat`, "utf8");
+        const closeParen = stat.lastIndexOf(")");
+        const state = closeParen >= 0 ? stat.slice(closeParen + 2, closeParen + 3) : "";
+        if (state === "Z" || state === "X" || state === "x") return false;
+      } catch (error) {
+        if (error && error.code === "ENOENT") return false;
+      }
+    }
+    try {
+      process.kill(this.pid, 0);
+      return true;
+    } catch (error) {
+      return error && error.code === "EPERM";
+    }
   }
 
   get transport() {

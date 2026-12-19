@@ -4,11 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { createConductorRuntime } from "../src/conductor/runtime.mjs";
-import {
-  TOOL_CALL_CACHE_LIMIT,
-  applyToolCallCache,
-  normalizeSessionUpdate
-} from "../src/conductor/events.mjs";
+import { normalizeSessionUpdate } from "../src/conductor/events.mjs";
 import { JsonRpcTransport } from "../src/acp/jsonrpc.mjs";
 import { createLogger } from "../src/log.mjs";
 import {
@@ -92,7 +88,6 @@ test("normalizeSessionUpdate maps known updates, summarizes tool calls, preserve
   assert.equal(thought.type, "agent_thought_chunk");
   assert.equal(thought.payload.content.text, "thinking");
 
-  const cache = new Map();
   const toolCall = normalizeSessionUpdate({
     sessionUpdate: "tool_call",
     toolCallId: "call-1",
@@ -101,14 +96,6 @@ test("normalizeSessionUpdate maps known updates, summarizes tool calls, preserve
     title: "Read workspace file",
     locations: [{ path: "/tmp/workspace/a.txt", line: 3 }, { path: "/tmp/workspace/b.txt" }],
     rawInput: { secret: "ignored" }
-  });
-  applyToolCallCache(cache, {
-    sessionUpdate: "tool_call",
-    toolCallId: "call-1",
-    kind: "read",
-    status: "pending",
-    title: "Read workspace file",
-    locations: [{ path: "/tmp/workspace/a.txt", line: 3 }, { path: "/tmp/workspace/b.txt" }]
   });
   assert.equal(toolCall.type, "tool_call");
   assert.equal(toolCall.unknown, false);
@@ -119,8 +106,6 @@ test("normalizeSessionUpdate maps known updates, summarizes tool calls, preserve
     title: "Read workspace file",
     locations: [{ path: "/tmp/workspace/a.txt", line: 3 }, { path: "/tmp/workspace/b.txt" }]
   });
-  assert.equal(cache.get("call-1").kind, "read");
-  assert.deepEqual(cache.get("call-1").locations.map((location) => location.path), ["/tmp/workspace/a.txt", "/tmp/workspace/b.txt"]);
 
   const toolUpdateRaw = {
     sessionUpdate: "tool_call_update",
@@ -129,14 +114,10 @@ test("normalizeSessionUpdate maps known updates, summarizes tool calls, preserve
     rawOutput: "command output token=" + "fakeTokenValue"
   };
   const toolUpdate = normalizeSessionUpdate(toolUpdateRaw);
-  applyToolCallCache(cache, toolUpdateRaw);
   assert.equal(toolUpdate.type, "tool_call_update");
   assert.equal(toolUpdate.payload.status, "failed");
   assert.match(toolUpdate.payload.output_summary, /\[REDACTED\]/);
   assert.equal(toolUpdate.payload.output_summary.includes("fakeTokenValue"), false);
-  assert.equal(cache.get("call-1").status, "failed");
-  assert.equal(cache.get("call-1").kind, "read");
-  assert.equal(cache.get("call-1").locations.length, 2);
 
   const plan = normalizeSessionUpdate({ sessionUpdate: "plan", entries: [{ content: "step", status: "pending" }] });
   assert.equal(plan.type, "plan");
@@ -829,38 +810,6 @@ test("single-write combined response/update lines follow wire order and session/
   assert.ok(fourthEvents.events.some((event) => event.payload?.content?.text === "hello from fake agent"));
 });
 
-test("tool call cache is bounded, evicts least-recently-used entries and keeps limit at 512", () => {
-  assert.equal(TOOL_CALL_CACHE_LIMIT, 512);
-  const cache = new Map();
-  for (let index = 1; index <= 5; index += 1) {
-    applyToolCallCache(cache, {
-      sessionUpdate: "tool_call",
-      toolCallId: `call-${index}`,
-      kind: "read",
-      status: "pending"
-    }, { maxEntries: 3 });
-  }
-  assert.deepEqual([...cache.keys()], ["call-3", "call-4", "call-5"]);
-  applyToolCallCache(cache, {
-    sessionUpdate: "tool_call_update",
-    toolCallId: "call-3",
-    status: "completed"
-  }, { maxEntries: 3 });
-  assert.deepEqual([...cache.keys()], ["call-4", "call-5", "call-3"]);
-  assert.equal(cache.get("call-3").status, "completed");
-  const defaultCache = new Map();
-  for (let index = 0; index < 515; index += 1) {
-    applyToolCallCache(defaultCache, {
-      sessionUpdate: "tool_call",
-      toolCallId: `c-${index}`,
-      kind: "read"
-    });
-  }
-  assert.equal(defaultCache.size, 512);
-  assert.equal(defaultCache.has("c-0"), false);
-  assert.equal(defaultCache.has("c-514"), true);
-});
-
 test("config retention bounds are validated before create and zero max_events_per_task empties the window", async (t) => {
   const { root, workspace, dataDir } = setupRoot();
   const runtime = makeRuntime(dataDir);
@@ -904,4 +853,63 @@ test("config retention bounds are validated before create and zero max_events_pe
   assert.equal(page.trimmed_before, true);
   assert.equal(page.earliest_cursor, 11);
   assert.deepEqual(page.events, []);
+});
+
+test("permission audits and normalized session updates share one ordered event stream with per-task tool caches", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
+  writeConfig(dataDir, [makeFakeProfile(workspace, {
+    profileId: "fake-acp",
+    scenario: "permission-prompt",
+    uniqueSessions: true,
+    allowedCwdRoots: [workspace],
+    permission: {
+      default: "deny",
+      allow: [{ id: "read-workspace", tool_kinds: ["read", "search"], path_prefixes: [workspace] }]
+    }
+  })]);
+  const runtime = makeRuntime(dataDir);
+  t.after(async () => {
+    await runtime.close();
+    removeTempDir(root);
+  });
+
+  const createdTasks = [];
+  for (const suffix of ["1", "2"]) {
+    const created = await runtime.handlers.acp_create_task(createArgs(workspace, {
+      bunny_item_id: `item-${suffix}`,
+      bunny_task_id: `task-${suffix}`,
+      idempotency_key: `permission-events-${suffix}`
+    }));
+    assert.equal(created.ok, true, JSON.stringify(created));
+    await waitTurnPhase(runtime.store, created.turn_id, "completed");
+    createdTasks.push(created);
+  }
+
+  for (const created of createdTasks) {
+    const status = await runtime.handlers.acp_get_status({ task_id: created.task_id });
+    assert.equal(status.ok, true);
+    assert.equal(status.status, "completed");
+    const { events } = await collectAllEvents(runtime, created.task_id, 2);
+    assert.deepEqual(events.map((event) => event.seq), events.map((_, index) => index + 1));
+    assert.equal(status.last_event_seq, events.length);
+    assert.equal(events.filter((event) => event.type === "tool_call").length, 2);
+    assert.equal(events.filter((event) => event.type === "agent_message_chunk").length, 1);
+    const permissions = events.filter((event) => event.type === "permission_decision");
+    assert.equal(permissions.length, 2);
+    assert.ok(permissions[0].seq > 1 && permissions[1].seq > permissions[0].seq);
+    for (const event of permissions) {
+      assert.equal(event.turn_id, created.turn_id);
+      assert.equal(event.late, false);
+      assert.equal(event.replay, false);
+      assert.equal(event.payload.task_id, created.task_id);
+      assert.equal(event.payload.turn_id, created.turn_id);
+    }
+    assert.equal(permissions[0].payload.decision, "allowed");
+    assert.equal(permissions[0].payload.matched_rule, "read-workspace");
+    assert.equal(permissions[1].payload.decision, "denied");
+    assert.equal(permissions[1].payload.reason, "default_deny");
+    const message = events.find((event) => event.type === "agent_message_chunk");
+    assert.match(message.payload.content.text, /permissions handled/);
+  }
+  assert.notEqual(createdTasks[0].task_id, createdTasks[1].task_id);
 });

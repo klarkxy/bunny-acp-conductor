@@ -1,6 +1,6 @@
 # ACP 连接层（ACP v1）
 
-本文记录 Issue #3 落地的 ACP Client 连接层：JSON-RPC 2.0 over stdio 传输、`initialize` 与能力协商、按 profile 管理外部 Agent 子进程、会话基础方法封装与 `session/update` 路由。协议边界以 [ADR 0001](./adr/0001-v1-architecture.md) 第 7、8、11 节为准；任务映射、业务 MCP 工具、权限策略与结果回传由后续 Issue 实现。
+本文记录 Issue #3 落地的 ACP Client 连接层：JSON-RPC 2.0 over stdio 传输、`initialize` 与能力协商、按 profile 管理外部 Agent 子进程、会话基础方法封装与 `session/update` 路由。协议边界以 [ADR 0001](./adr/0001-v1-architecture.md) 第 7、8、11 节为准；任务映射、业务 MCP 工具与结果回传由后续 Issue 实现；权限策略、取消协同与未支持 Client 能力处理由 Issue #6 实现，见 [permissions.md](./permissions.md)。
 
 ## 模块
 
@@ -11,7 +11,8 @@
 | `src/acp/jsonrpc.mjs` | JSON-RPC 2.0 over stdio：每行一条消息、请求 ID 管理、超时、入站请求上下文（含真实 `requestId`）、通知回调、协议诊断。 |
 | `src/acp/connection.mjs` | 子进程启动与生命周期：复用 `prepareLaunchPlan` 的 profile/cwd/env 白名单校验，stderr 环形尾部采集，退出前等待 stdout/stderr 收敛（含 `exitStreamDrainMs` 有界兜底），正常关闭、异常退出检测与进程退出清理。 |
 | `src/acp/sessions.mjs` | `AcpSession` 对象：持有 `sessionId`、`cwd`、更新监听器与重放标记。 |
-| `src/acp/adapter.mjs` | `AcpV1Adapter`：`initialize`、`newSession`、`loadSession`、`resumeSession`、`prompt`、`cancel`、`respondPermission`、`shutdown`，以及按协商版本注册的 `PROTOCOL_HANDLERS`。 |
+| `src/acp/adapter.mjs` | `AcpV1Adapter`：`initialize`、`newSession`、`loadSession`、`resumeSession`、`prompt`、`cancel`、`respondPermission`、`shutdown`，`onAgentRequest` / `onSessionUpdate` / `onSessionCancel` / `onCancelRequest` 钩子，以及按协商版本注册的 `PROTOCOL_HANDLERS`。 |
+| `src/permissions.mjs` | `PermissionPolicy` 与 `PermissionController`：fail-closed 权限评估、工具调用缓存、待处理权限取消与审计事件（见 [permissions.md](./permissions.md)）。 |
 | `src/acp/index.mjs` | 连接层统一导出。 |
 
 ## 传输与诊断
@@ -21,7 +22,8 @@
 - 控制面与准备阶段请求默认带超时（默认 30s，可用 `requestTimeoutMs` / `initializeTimeoutMs` / `sessionSetupTimeoutMs` 配置），超时返回 `request_timeout`，`details` 包含 `phase`、`method`、`timeout_ms` 与 `request_id`；超时只移除该待处理请求。`timeoutMs: null` 表示不设超时；`session/prompt` 固定使用该模式，按 ADR 不设 turn 墙钟上限，延迟到达的 `stopReason` 继续通过原请求进入既有状态路径。
 - stdout 出现非 JSON、结构非法、超长行（默认 4 MiB）或未知响应 ID 时，记录有界、脱敏的协议诊断事件；超长行同时关闭连接并终止本插件启动的子进程。
 - Agent 发起的请求回调签名为 `handler(method, params, context)`，`context` 为 `{ requestId, respondResult(result), respondError(code, message, data) }`，其中 `requestId` 是入站消息的真实 ID。回调可同步返回 `{ result }` / `{ error }`，可返回 `{ deferred: true }` 后通过保存的 `context` 或 `transport.respondResult(requestId, ...)` 异步应答，也可在回调内直接调用 `context.respondResult()`。同一 `id` 在待响应期间再次出现时，连接层以 `-32600` 明确拒绝重复请求并记录一次 `duplicate_request_id` 诊断，原待响应请求保持完整，随后仍可正常应答。
-- Agent 发起的请求默认返回 JSON-RPC `-32601`，同一方法只记录一次诊断；`AcpV1Adapter` / `connectAcpAgent` 支持传入 `onAgentRequest(method, params, context)` 接管 `session/request_permission` 等入站请求（Issue #6 权限策略接入点），默认仍返回 `-32601`。
+- Agent 发起的请求默认返回 JSON-RPC `-32601`，同一方法只记录一次诊断；`AcpV1Adapter` / `connectAcpAgent` 支持传入 `onAgentRequest(method, params, context)` 接管 `session/request_permission` 等入站请求，默认仍返回 `-32601`。运行时把该钩子接到 `PermissionController.handleAgentRequest()`：`session/request_permission` 按 profile 权限策略即时响应，其他方法返回 `-32601` 并写一次性事件。
+- `onSessionUpdate(sessionId, update, { replay })` 在 `session/update` 投递给会话监听器前触发，运行时用它缓存 `tool_call` / `tool_call_update` 供权限 allowlist 使用；`onSessionCancel(sessionId)` 由 `cancel()` 在写出 `session/cancel` 前触发；`onCancelRequest(params)` 处理入站 `$/cancel_request` 通知，返回 `true` 表示已应答目标权限请求。
 - 日志沿用 `src/log.mjs` 的字段白名单与脱敏器，只记录 `profile_id`、`error_code`、`count` 等诊断字段；prompt 与 Agent 正文不进入日志。
 - stderr 单独采集，只保留固定字节数的 UTF-8 安全尾部（默认 16 KiB，可由 `stderrLimitBytes` 配置），输出前执行脱敏并再次按字节截断。
 
@@ -60,13 +62,13 @@
 | - | - | - | - |
 | `newSession(cwd)` | `session/new` 请求 | 基线必需 | `cwd` 经 profile 白名单校验后发送 `{ cwd, mcpServers: [] }`，要求返回非空 `sessionId`，注册会话对象。 |
 | `prompt(sessionId, blocks)` | `session/prompt` 请求 | 基线必需 | 首版只接受非空 `text` 内容块；不设运行时长超时（`timeoutMs: null`）；返回 `{ stop_reason }`，未知或迟到的 `stopReason` 按字符串保留。 |
-| `cancel(sessionId)` | `session/cancel` 通知 | 基线必需 | 立即写出通知，无响应。 |
+| `cancel(sessionId)` | `session/cancel` 通知 | 基线必需 | 先触发 `onSessionCancel(sessionId)` 钩子（运行时把待处理权限请求响应为 `cancelled` 并标记该会话 cancelling），再立即写出通知，无响应。 |
 | `loadSession(sessionId, cwd, { onUpdate })` | `session/load` 请求 | `loadSession === true` | `cwd` 经 profile 白名单校验；请求期间到达的 `session/update` 以 `replay: true` 路由；Agent 返回 JSON-RPC 错误时归类 `session_unresumable`；`request_timeout`、`process_exited`、`protocol_error` 与 `auth_required` 保持原错误码并附带 `session_id` 诊断。 |
 | `resumeSession(sessionId, cwd, { onUpdate })` | `session/resume` 请求，必要时回退 `session/load` | `sessionCapabilities.resume` 或 `loadSession` | `cwd` 经 profile 白名单校验；声明了 `resume` 时优先调用；Agent 返回 `-32601` 且声明 `loadSession` 时回退到 `session/load`；两者均未声明时直接返回 `session_unresumable` 且不写线协议请求；准备阶段 `request_timeout` / `process_exited` 与 `auth_required` 保持原错误码并附带 `session_id`。 |
-| `respondPermission(requestId, outcome)` | Agent 请求的响应 | — | 校验 `selected` + `optionId` 或 `cancelled` 两种 outcome，并匹配当前待响应的 Agent 请求 ID。权限策略在 Issue #6 接入。 |
+| `respondPermission(requestId, outcome)` | Agent 请求的响应 | — | 校验 `selected` + `optionId` 或 `cancelled` 两种 outcome，并匹配当前待响应的 Agent 请求 ID；权限策略由 `PermissionController` 通过入站请求上下文应答，见 [permissions.md](./permissions.md)。 |
 | `shutdown()` | — | — | 调用 `connection.close()`。 |
 
-`session/update` 通知按 `params.sessionId` 路由到已注册的 `AcpSession`：会话对象通过 `onUpdate(listener)` 订阅，事件结构为 `{ sessionId, update, replay }`。未知会话 ID 与其他未知通知只记录一次性诊断事件。`loadSession` / `resumeSession` 的 `onUpdate` 选项在请求发出前挂载监听器，用于接收重放更新并在响应后继续接收后续更新。
+`session/update` 通知按 `params.sessionId` 路由到已注册的 `AcpSession`：会话对象通过 `onUpdate(listener)` 订阅，事件结构为 `{ sessionId, update, replay }`。未知会话 ID 与其他未知通知只记录一次性诊断事件。`$/cancel_request` 通知交由 `onCancelRequest(params)` 处理；未提供钩子或目标不在待处理权限请求中时忽略并记录一次 `cancel_request_ignored` 诊断。`loadSession` / `resumeSession` 的 `onUpdate` 选项在请求发出前挂载监听器，用于接收重放更新并在响应后继续接收后续更新。
 
 适配器按协商出的 `protocolVersion` 从 `PROTOCOL_HANDLERS` 选择，首版只注册 v1 handler；未来 v2 以新增 handler 的方式接入。
 
@@ -88,7 +90,7 @@
 
 ## 测试与验证
 
-fake ACP Agent 位于 `test/fixtures/fake-acp-agent.mjs`，由 Node 启动并通过 `--scenario` 与 `--trace` 控制行为与记录收到的线协议消息。覆盖场景包括：正常握手与会话、版本 2 拒绝、`-32000` 认证错误、`initialize` 一般错误与版本错误、非法 JSON 行、能力缺失、`session/resume` 回退 `session/load`、会话不存在、`session/prompt` 超过默认超时与迟到 `stopReason`、`session/new` / `session/load` / `session/resume` 的 `cwd` 越界与相对路径拒绝、`session/resume` / `session/load` 无回包超时与进程退出、`session/resume` 认证错误附 `session_id`、`-32602` / `-32603` 错误码、prompt 期间进程退出、异常退出、入站请求真实 `requestId` 上下文与 deferred 应答、重复 in-flight `id` 拒绝与原请求保留、退出事件后尾部 stdout 响应与 stderr 收敛、孙进程占用管道的 `exitStreamDrainMs` 有界兜底、真实进程尾部响应/stderr 压力回归、stderr 洪水脱敏、非法 transport 选项与构造失败不泄漏子进程、进程退出钩子清理。
+fake ACP Agent 位于 `test/fixtures/fake-acp-agent.mjs`，由 Node 启动并通过 `--scenario` 与 `--trace` 控制行为与记录收到的线协议消息。覆盖场景包括：正常握手与会话、版本 2 拒绝、`-32000` 认证错误、`initialize` 一般错误与版本错误、非法 JSON 行、能力缺失、`session/resume` 回退 `session/load`、会话不存在、`session/prompt` 超过默认超时与迟到 `stopReason`、`session/new` / `session/load` / `session/resume` 的 `cwd` 越界与相对路径拒绝、`session/resume` / `session/load` 无回包超时与进程退出、`session/resume` 认证错误附 `session_id`、`-32602` / `-32603` 错误码、prompt 期间进程退出、异常退出、入站请求真实 `requestId` 上下文与 deferred 应答、重复 in-flight `id` 拒绝与原请求保留、退出事件后尾部 stdout 响应与 stderr 收敛、孙进程占用管道的 `exitStreamDrainMs` 有界兜底、真实进程尾部响应/stderr 压力回归、stderr 洪水脱敏、非法 transport 选项与构造失败不泄漏子进程、进程退出钩子清理。`cancel()` 钩子、权限请求、`$/cancel_request`、未支持方法与审计事件的测试见 [permissions.md](./permissions.md)。
 
 ```powershell
 # Issue #3 定向测试

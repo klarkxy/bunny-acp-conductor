@@ -212,6 +212,13 @@ function validatePermission(raw, fieldPath, errors) {
   return { default: "deny", allow: normalizedAllow };
 }
 
+export function validatePermissionPolicy(raw, fieldPath = "$.permission") {
+  const errors = [];
+  const value = validatePermission(raw, fieldPath, errors);
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value };
+}
+
 function validateProfile(raw, fieldPath, errors, seenIds) {
   const before = errors.length;
   if (!isPlainObject(raw)) {

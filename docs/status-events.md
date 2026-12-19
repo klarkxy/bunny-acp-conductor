@@ -6,9 +6,9 @@
 
 | 文件 | 职责 |
 | - | - |
-| `src/conductor/events.mjs` | `session/update` 归一化、未知更新原样存档标记、工具调用摘要与缓存更新、结构化脱敏。 |
+| `src/conductor/events.mjs` | `session/update` 归一化、未知更新原样存档标记、工具调用摘要与结构化脱敏。 |
 | `src/store.mjs` | `appendEvent()`（对象参数、返回事件对象）、`listEvents()` 事件持久化与游标查询；`max_event_bytes` 最终 JSONL 行上限与载荷截断、`max_events_per_task` 前缀裁剪与策略变更即时应用；启动恢复时清理不完整尾行、对账事件日志并重新应用保留上限。 |
-| `src/conductor/runtime.mjs` | 订阅 ACP 会话更新并写入事件流，区分 `replay` 与 `late`；实现 `acp_get_status`、`acp_list_events`、`acp_wait`；维护工具调用缓存；运行时关闭时唤醒等待者。 |
+| `src/conductor/runtime.mjs` | 通过适配器 `onSessionUpdate` 钩子接收会话更新并写入事件流，区分 `replay` 与 `late`；实现 `acp_get_status`、`acp_list_events`、`acp_wait`；运行时关闭时唤醒等待者。 |
 | `src/acp/jsonrpc.mjs` / `src/acp/adapter.mjs` | 传输层在响应行同步位置触发 `onSyncResult` 钩子；适配器据此同步注册 `session/new` 会话、切换 `session/load` 重放边界、标记 prompt 响应已到达（`onResponseSettled`），并在 `session/update` 行通过 `onSessionUpdate` 钩子按线协议顺序交付。 |
 | `server.mjs` / `src/mcp-server.mjs` | 通过既有 stdio MCP 工具面暴露新增的三个工具。 |
 
@@ -41,8 +41,8 @@
 | 输入 `sessionUpdate` | 事件 `type` | `payload` 与处理 |
 | - | - | - |
 | `agent_message_chunk`、`agent_thought_chunk`、`user_message_chunk`、`subagent_update`、`session_message`、`session_message_chunk`、`compaction_summary_chunk` | 同名 | 保留除 `sessionUpdate` 外的更新字段（含 `content` 文本），逐字段脱敏。流式 chunk 各自成为独立事件，保持到达顺序。 |
-| `tool_call` | `tool_call` | 摘要为 `toolCallId`、`kind`、`status`、`title`、`locations`（`path`/`line`，最多 50 条），并更新运行时工具调用缓存。 |
-| `tool_call_update` | `tool_call_update` | 记录 `toolCallId` 及出现的 `kind`、`status`、`title`、`locations` 并更新缓存；`status=failed` 时附脱敏限长的 `output_summary`（最多 2048 字符）。 |
+| `tool_call` | `tool_call` | 摘要为 `toolCallId`、`kind`、`status`、`title`、`locations`（`path`/`line`，最多 50 条）；权限缓存由同一 `onSessionUpdate` 调用链上的 `PermissionController` 更新。 |
+| `tool_call_update` | `tool_call_update` | 记录 `toolCallId` 及出现的 `kind`、`status`、`title`、`locations`；`status=failed` 时附脱敏限长的 `output_summary`（最多 2048 字符）。 |
 | `plan`、`plan_update`、`plan_removed`、`available_commands_update`、`current_mode_update`、`config_option_update`、`session_info_update`、`usage_update`、`notice`、`compaction_update` | 同名 | 保留除 `sessionUpdate` 外的更新字段并脱敏。 |
 | 未知 `sessionUpdate`、非对象更新，或缺少 `toolCallId` 的工具更新 | `unknown_update` | 原样保存脱敏后的更新，`unknown=true`，不丢弃、不崩溃。 |
 
@@ -63,7 +63,7 @@
 - **数量上限**：`max_events_per_task` 合法范围 `0..1000000`（默认 20,000）。超限时裁剪最早连续前缀，事件文件与 `earliest_available_seq` 保持连续后缀，不制造中间空洞；`0` 表示保留窗口为空，`earliest_available_seq = last_event_seq + 1`。降低 `max_events_per_task` 时，`setRetentionPolicy` 立即对所有已有事件文件重新应用裁剪。
 - **配置来源与边界**：`conductor` 在创建与续派前把 `config.json` 的 `settings.max_event_bytes` 与 `settings.max_events_per_task` 同步到存储保留策略；两侧共享 `src/limits.mjs` 的合法范围，配置校验越界时在创建/续派前返回 `invalid_params`（`details.reason=config_invalid`），不会出现配置校验通过后写入存储保留策略失败的情况。
 - **存储接口**：`store.appendEvent({ task_id, turn_id, type, payload, replay, late, unknown })` 返回写入的事件对象；显式 `turn_id:null` 保留 `null`，`late:true` 强制 `turn_id=null`，非空 `turn_id` 必须属于该任务且终态 turn 自动视为迟到事件；每次追加前对账事件文件尾部的最大 `seq`，避免崩溃后复用序号。
-- **崩溃恢复**：启动恢复丢弃事件文件末尾不完整行，对账有效事件行的最大 `seq`、`last_event_at` 与保留起点，并重新应用 `max_events_per_task` 裁剪（必要时重写为连续后缀并推进 `earliest_available_seq`），修复“事件行已落盘但状态未更新”的崩溃窗口；后续追加继续单调递增。
+- **崩溃恢复**：启动恢复丢弃事件文件末尾不完整行，通过单一的 `#reconcileEventStateWithLogs()` 对账有效事件行的最大 `seq`、`last_event_at` 与保留起点，并重新应用 `max_events_per_task` 裁剪（必要时重写为连续后缀并推进 `earliest_available_seq`），修复“事件行已落盘但状态未更新”的崩溃窗口；`recoverOnStartup()` 以 `reconciled_event_sequences` 返回发生校正的任务数，后续追加继续单调递增。
 
 `acp_list_events` 按游标分页：
 
@@ -83,7 +83,7 @@
 
 ## 工具调用缓存
 
-`applyToolCallCache` 维护每次连接的工具调用摘要缓存，容量上限 512 条（`TOOL_CALL_CACHE_LIMIT`），按最近使用顺序淘汰最旧条目；同一 `toolCallId` 更新会刷新其位置并合并 `kind`/`title`/`status`/`locations`。运行时每次准备新 turn 时清空缓存（复用连接时同样清空），重放事件不写入缓存，避免上一 turn 的历史工具调用影响当前 turn 的权限判断。
+工具调用缓存统一由 Issue #6 的 `PermissionController` 维护：每个任务连接持有独立实例（跨任务隔离），容量上限 512 条并按最近使用顺序淘汰最旧条目；`#dispatchPrepared` 在每个 turn 派发前调用 `beginTurn(sessionId)` 清空该会话缓存，`observeSessionUpdate` 忽略 `replay=true` 的重放更新。Issue #7 的 `onSessionUpdate` 调用链同时触发权限观察与状态事件归一化，事件归一化只生成 `tool_call`/`tool_call_update` 摘要，不维护第二份缓存，也不重复挂载会话监听器。
 
 ## 脱敏与日志
 
@@ -92,16 +92,16 @@
 ## 定向测试
 
 ```powershell
-node --test --test-concurrency=1 test/store-events.test.mjs test/conductor-events.test.mjs test/conductor.test.mjs test/conductor-mcp.test.mjs
+node --test --test-concurrency=1 test/store-events.test.mjs test/conductor-events.test.mjs test/permission-integration.test.mjs test/permission-policy.test.mjs test/conductor.test.mjs test/conductor-mcp.test.mjs
 node --test --test-concurrency=1 test/store-core.test.mjs test/store-recovery.test.mjs test/store-migrations.test.mjs test/store-retention-lock.test.mjs test/store-review-regressions.test.mjs test/store-lock-race.test.mjs test/acp-protocol.test.mjs test/acp-transport.test.mjs test/acp-connection.test.mjs test/mcp-server.test.mjs test/tool-schemas.test.mjs test/paths-log.test.mjs test/profiles.test.mjs test/manifest.test.mjs
 node scripts/validate-package.mjs
 ```
 
-`test/store-events.test.mjs` 覆盖对象签名追加与返回事件、分页不重不漏与重启可读、最终 JSONL 行字节上限与 `{truncated:true}` 载荷、未知/重放标记、显式 `turn_id:null` 与 `late:true` 强制清空 turn 归属、越界 turn 拒绝、前缀裁剪与 gap 语义、策略降低即时裁剪、`max_events_per_task=0`、参数校验与崩溃恢复对账/再裁剪。`test/conductor-events.test.mjs` 覆盖归一化与脱敏、工具调用摘要与有界 LRU 缓存、传输层同步结果钩子顺序、单次 `write` 合并的 update+response、response+update、错误响应+update、`session/new` 响应+update 真实子进程反例、运行时事件写入与 `acp_get_status`/`acp_list_events` 一致性、`acp_wait` 的积压/新事件/状态变化/超时/关闭路径、`session/load` 重放、延迟迟到事件、重启可读、配置保留边界与截断、失败/取消/中断状态摘要。`test/conductor-mcp.test.mjs` 通过 `server.mjs` 实际 stdio MCP 调用验证三个新工具的往返。
+`test/store-events.test.mjs` 覆盖对象签名追加与返回事件、分页不重不漏与重启可读、最终 JSONL 行字节上限与 `{truncated:true}` 载荷、未知/重放标记、显式 `turn_id:null` 与 `late:true` 强制清空 turn 归属、越界 turn 拒绝、前缀裁剪与 gap 语义、策略降低即时裁剪、`max_events_per_task=0`、参数校验与崩溃恢复对账/再裁剪。`test/conductor-events.test.mjs` 覆盖归一化与脱敏、传输层同步结果钩子顺序、单次 `write` 合并的 update+response、response+update、错误响应+update、`session/new` 响应+update 真实子进程反例、运行时事件写入与 `acp_get_status`/`acp_list_events` 一致性、`acp_wait` 的积压/新事件/状态变化/超时/关闭路径、`session/load` 重放、延迟迟到事件、重启可读、配置保留边界与截断、失败/取消/中断状态摘要。`test/permission-integration.test.mjs` 与 `test/permission-policy.test.mjs` 一起验证权限审计事件与归一化更新共享同一事件流、512 条 LRU 工具缓存、`beginTurn()` 清理、重放忽略与跨任务隔离。`test/conductor-mcp.test.mjs` 通过 `server.mjs` 实际 stdio MCP 调用验证三个新工具的往返。
 
 ## 边界与已知限制
 
 - 取消、超时与进程收尾（Issue #9）会在开始强制终止时把对应连接条目标记为迟到来源并把强制取消写入存储；本 Issue 提供 `late` 显式标记与 `entry.lateUpdates` 接点。
-- 终态结果固化、分页输出与 transcript 导出属于 Issue #8；本 Issue 的事件流只承担状态回传、工具调用缓存与增量查询，结果聚合保持独立。
+- 终态结果固化、分页输出与 transcript 导出属于 Issue #8；本 Issue 的事件流只承担状态回传、工具调用摘要与增量查询，结果聚合保持独立。
 - 首版以查询与有界等待为主，不主动推送通知到 Bunny。
 - 真实外部 ACP Agent 的联调矩阵由 Issue #10 记录；本 Issue 的自动化与 MCP 往返使用内置 fake ACP Agent 子进程，不改动外部 Agent 登录态或 MiniMax Code 配置。

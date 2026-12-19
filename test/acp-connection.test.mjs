@@ -588,10 +588,12 @@ test("loadSession replays updates with replay=true and resumeSession prefers ses
   let adapter = null;
   try {
     const issues = [];
+    const observedUpdates = [];
     adapter = await connectAcpAgent({
       profile: makeFakeProfile(tempDir, { trace }),
       cwd: tempDir,
       onDiagnostic: (issue) => issues.push(issue),
+      onSessionUpdate: (sessionId, update, meta) => observedUpdates.push({ sessionId, update, meta }),
       requestTimeoutMs: 3000
     });
     const loadEvents = [];
@@ -611,6 +613,13 @@ test("loadSession replays updates with replay=true and resumeSession prefers ses
     });
     const postLoad = loadEvents.find((event) => event.update.content?.text === "post-load");
     assert.equal(postLoad.replay, false);
+    const observedReplay = observedUpdates.find((entry) => entry.update.content?.text === "replayed");
+    assert.ok(observedReplay);
+    assert.equal(observedReplay.sessionId, "sess-load");
+    assert.equal(observedReplay.meta.replay, true);
+    const observedPostLoad = observedUpdates.find((entry) => entry.update.content?.text === "post-load");
+    assert.ok(observedPostLoad);
+    assert.equal(observedPostLoad.meta.replay, false);
     const ghost = issues.find((issue) => issue.type === "unknown_session_update");
     assert.ok(ghost);
     assert.equal(ghost.detail, "ghost-session-load");
