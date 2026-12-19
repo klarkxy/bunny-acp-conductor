@@ -1870,10 +1870,16 @@ export class ConductorStore {
       }
       return clone(existing);
     }
-    this.#turnRequests.set(turn_id, clone(record));
     if (record.prompt !== undefined) {
-      location.turn.prompt = clone(record.prompt);
+      const draft = structuredClone(location.record);
+      const draftTurn = draft.turns.find((entry) => entry.turn_id === turn_id);
+      if (draftTurn) draftTurn.prompt = clone(record.prompt);
+      draft.updated_at = this.#now();
+      // Persist the prompt before exposing the request in memory so crash recovery keeps full turn history.
+      this.#taskStore.persistRecord(draft);
+      this.#taskStore.putRecord(draft);
     }
+    this.#turnRequests.set(turn_id, clone(record));
     return clone(record);
   }
 

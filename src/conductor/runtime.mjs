@@ -2595,7 +2595,8 @@ export class ConductorRuntime {
             to: "failed",
             patch: { error, prompt_delivered: true, reason: "turn_running" },
             entry,
-            snapshot
+            snapshot,
+            preserveActiveChild: entry !== null
           });
           await this.#dropConnection(taskId, entry);
         } catch (error) {
@@ -2635,7 +2636,8 @@ export class ConductorRuntime {
                 reason: typeof details.phase === "string" ? details.phase : "turn_running"
               },
               entry,
-              snapshot
+              snapshot,
+              preserveActiveChild: entry !== null
             });
           } else {
             await this.#transitionToTerminal({
@@ -2649,7 +2651,8 @@ export class ConductorRuntime {
                 reason: "prompt_response_unknown"
               },
               entry,
-              snapshot
+              snapshot,
+              preserveActiveChild: entry !== null
             });
           }
           if (!confirmedCancel) await this.#dropConnection(taskId, entry);

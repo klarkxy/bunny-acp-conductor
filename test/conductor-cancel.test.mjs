@@ -1407,6 +1407,7 @@ test("runtime registers active_child and startup recovery kills the orphan while
   const runningDocument = readTaskDocument(dataDir, created.task_id);
   assert.equal(runningDocument.turns.length, 2);
   assert.ok(!["completed", "cancelled", "failed", "interrupted", "unknown"].includes(runningDocument.turns[1].state), "persisted follow-up turn must be non-terminal while the child runs");
+  assert.deepEqual(runningDocument.turns[1].prompt, [{ type: "text", text: "follow up" }]);
 
   runtime = makeRuntime(dataDir);
   const store = await runtime.open();
@@ -1432,6 +1433,9 @@ test("runtime registers active_child and startup recovery kills the orphan while
   assert.match(recoveredDocument.turns[0].output_text, /hello from fake agent/);
   assert.equal(recoveredDocument.turns[1].state, "interrupted");
   assert.equal(recoveredDocument.turns[1].diagnostics.interrupted_reason, "host_restarted");
+  assert.deepEqual(recoveredDocument.turns[1].prompt, [{ type: "text", text: "follow up" }]);
+  const recoveredRequest = store.readTurnRequest(followResult.turn_id);
+  assert.equal(recoveredRequest?.prompt?.[0]?.text, "follow up");
   assert.equal(fs.existsSync(path.join(dataDir, "store", "processes.json")), false);
 });
 
