@@ -2,21 +2,65 @@ import { Buffer } from "node:buffer";
 import { ERROR_CODES, createError, invalidParams, isPlainObject } from "./errors.mjs";
 import { PROMPT_MAX_BYTES, TOOL_BY_NAME } from "./tool-schemas.mjs";
 import { validateAgainstSchema } from "./validation.mjs";
+import { normalizePromptBlocks } from "./conductor/prompt.mjs";
+
+const DISPATCH_CREATE_ONLY_FIELDS = ["agent_id", "command", "args", "driver", "resume_session_id"];
 
 function validatePromptSemantics(prompt) {
-  if (!Array.isArray(prompt)) return { ok: true };
-  for (let index = 0; index < prompt.length; index += 1) {
-    const block = prompt[index];
-    if (isPlainObject(block) && Object.prototype.hasOwnProperty.call(block, "type") && block.type !== "text") {
+  if (typeof prompt === "string") {
+    if (prompt.trim().length === 0) {
+      return {
+        ok: false,
+        error: invalidParams("Invalid prompt.", [{ path: "$.prompt", message: "must be a non-empty string" }])
+      };
+    }
+    const bytes = Buffer.byteLength(prompt, "utf8");
+    if (bytes > PROMPT_MAX_BYTES) {
       return {
         ok: false,
         error: createError(
-          ERROR_CODES.UNSUPPORTED_CONTENT_BLOCK,
-          `Prompt block at index ${index} uses an unsupported content type; only "text" blocks are supported.`,
-          { retryable: false, details: { index, type: block.type ?? null, supported: ["text"] } }
+          ERROR_CODES.PROMPT_TOO_LARGE,
+          `Prompt exceeds the ${PROMPT_MAX_BYTES}-byte limit.`,
+          { retryable: false, details: { max_bytes: PROMPT_MAX_BYTES, actual_bytes: bytes } }
         )
       };
     }
+    return { ok: true };
+  }
+  if (!Array.isArray(prompt) || prompt.length === 0) {
+    return {
+      ok: false,
+      error: invalidParams("Invalid prompt.", [
+        { path: "$.prompt", message: "must be a non-empty string or a non-empty array of content blocks" }
+      ])
+    };
+  }
+  try {
+    normalizePromptBlocks(prompt, { image: true, embeddedContext: true });
+  } catch (error) {
+    if (isPlainObject(error) && typeof error.code === "string" && typeof error.message === "string") {
+      return { ok: false, error };
+    }
+    return {
+      ok: false,
+      error: invalidParams("Invalid prompt.", [{ path: "$.prompt", message: "contains an invalid content block" }])
+    };
+  }
+  let bytes = 0;
+  for (const block of prompt) {
+    if (isPlainObject(block) && block.type === "text" && typeof block.text === "string") {
+      bytes += Buffer.byteLength(block.text, "utf8");
+    }
+  }
+  if (bytes > PROMPT_MAX_BYTES) {
+    return {
+      ok: false,
+      error: createError(
+        ERROR_CODES.PROMPT_TOO_LARGE,
+        `Prompt exceeds the ${PROMPT_MAX_BYTES}-byte limit.`,
+        { retryable: false, details: { max_bytes: PROMPT_MAX_BYTES, actual_bytes: bytes } }
+      )
+    };
   }
   return { ok: true };
 }
@@ -41,36 +85,30 @@ export function validateToolInput(name, rawArgs) {
     };
   }
 
-  const hasPromptProperty = Object.prototype.hasOwnProperty.call(tool.inputSchema.properties, "prompt");
-  if (hasPromptProperty && args.prompt !== undefined) {
-    const promptCheck = validatePromptSemantics(args.prompt);
-    if (!promptCheck.ok) return promptCheck;
-  }
-
   const errors = validateAgainstSchema(tool.inputSchema, args);
   if (errors.length > 0) {
     return { ok: false, error: invalidParams(`Invalid arguments for ${name}.`, errors) };
   }
 
-  if (hasPromptProperty && args.prompt !== undefined) {
-    const hasNonEmptyBlock = args.prompt.some((block) => block.text.trim().length > 0);
-    if (!hasNonEmptyBlock) {
+  if (name === "acp_dispatch") {
+    const promptCheck = validatePromptSemantics(args.prompt);
+    if (!promptCheck.ok) return promptCheck;
+    if (args.task_id !== undefined) {
+      const conflicts = [];
+      for (const field of DISPATCH_CREATE_ONLY_FIELDS) {
+        if (Object.prototype.hasOwnProperty.call(args, field) && args[field] !== undefined) {
+          conflicts.push({ path: `$.${field}`, message: "must not be combined with task_id" });
+        }
+      }
+      if (conflicts.length > 0) {
+        return { ok: false, error: invalidParams("Invalid arguments for acp_dispatch.", conflicts) };
+      }
+    } else if (args.force_resume === true) {
       return {
         ok: false,
-        error: invalidParams(`Invalid arguments for ${name}.`, [
-          { path: "$.prompt", message: "must contain at least one non-empty text block" }
+        error: invalidParams("Invalid arguments for acp_dispatch.", [
+          { path: "$.force_resume", message: "requires task_id" }
         ])
-      };
-    }
-    const totalBytes = args.prompt.reduce((sum, block) => sum + Buffer.byteLength(block.text, "utf8"), 0);
-    if (totalBytes > PROMPT_MAX_BYTES) {
-      return {
-        ok: false,
-        error: createError(
-          ERROR_CODES.PROMPT_TOO_LARGE,
-          `Prompt exceeds the ${PROMPT_MAX_BYTES}-byte limit.`,
-          { retryable: false, details: { max_bytes: PROMPT_MAX_BYTES, actual_bytes: totalBytes } }
-        )
       };
     }
   }

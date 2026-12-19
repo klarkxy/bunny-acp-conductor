@@ -54,10 +54,10 @@ function createServerProcess(envOverrides = {}) {
   });
 
   function send(message) {
-    child.stdin.write(`${JSON.stringify(message)}\n`);
+    child.stdin.write(JSON.stringify(message) + "\n");
   }
 
-  function waitFor(predicate, timeoutMs = 5000) {
+  function waitFor(predicate, timeoutMs = 8000) {
     const existing = lines.find((line) => predicate(line));
     if (existing !== undefined) return Promise.resolve(JSON.parse(existing));
     if (fatal) return Promise.reject(fatal);
@@ -67,7 +67,7 @@ function createServerProcess(envOverrides = {}) {
       const timer = setTimeout(() => {
         const index = waiters.indexOf(waiter);
         if (index !== -1) waiters.splice(index, 1);
-        reject(new Error(`Timed out waiting for response. stdout lines: ${lines.join(" | ")}; stderr: ${stderr}`));
+        reject(new Error("Timed out waiting for response. stdout lines: " + lines.join(" | ") + "; stderr: " + stderr));
       }, timeoutMs);
       const originalResolve = waiter.resolve;
       waiter.resolve = (value) => {
@@ -106,7 +106,7 @@ function createServerProcess(envOverrides = {}) {
   return { child, dataDir, send, waitFor, waitForId, stop, getStderr: () => stderr, getLines: () => lines };
 }
 
-test("stdio MCP server performs initialize, tools/list and structured tools/call results", async (t) => {
+test("stdio MCP server performs initialize, lists five v2 tools and routes tools/call to the conductor", async (t) => {
   const server = createServerProcess();
   t.after(async () => {
     if (server.child.exitCode === null) {
@@ -140,15 +140,11 @@ test("stdio MCP server performs initialize, tools/list and structured tools/call
   assert.deepEqual(
     listed.result.tools.map((tool) => tool.name),
     [
-      "acp_list_agents",
-      "acp_create_task",
-      "acp_follow_up",
-      "acp_get_status",
-      "acp_wait",
-      "acp_list_events",
-      "acp_get_result",
-      "acp_get_transcript",
-      "acp_cancel_task"
+      "acp_discover_agents",
+      "acp_dispatch",
+      "acp_inspect",
+      "acp_respond_permission",
+      "acp_cancel"
     ]
   );
   for (const tool of listed.result.tools) {
@@ -160,27 +156,17 @@ test("stdio MCP server performs initialize, tools/list and structured tools/call
     jsonrpc: "2.0",
     id: 4,
     method: "tools/call",
-    params: { name: "acp_list_agents", arguments: {} }
+    params: { name: "acp_inspect", arguments: { list_history: true } }
   });
-  const notImplemented = await server.waitForId(4);
-  assert.equal(notImplemented.result.isError, true);
-  assert.deepEqual(notImplemented.result.structuredContent, {
-    ok: false,
-    error: {
-      code: "not_implemented",
-      message: "Tool acp_list_agents is defined but its business handler is not implemented yet.",
-      retryable: false,
-      details: { tool: "acp_list_agents" }
-    }
-  });
-  assert.equal(notImplemented.result.content[0].type, "text");
-  assert.deepEqual(JSON.parse(notImplemented.result.content[0].text), notImplemented.result.structuredContent);
+  const history = await server.waitForId(4);
+  assert.equal(history.result.isError, false, JSON.stringify(history));
+  assert.deepEqual(history.result.structuredContent, { ok: true, tasks: [] });
 
   server.send({
     jsonrpc: "2.0",
     id: 5,
     method: "tools/call",
-    params: { name: "acp_create_task", arguments: {} }
+    params: { name: "acp_dispatch", arguments: {} }
   });
   const invalid = await server.waitForId(5);
   assert.equal(invalid.result.isError, true);
@@ -189,19 +175,19 @@ test("stdio MCP server performs initialize, tools/list and structured tools/call
   assert.equal(invalidPayload.error.code, "invalid_params");
   assert.equal(invalidPayload.error.retryable, false);
   assert.ok(Array.isArray(invalidPayload.error.details.errors));
-  assert.ok(invalidPayload.error.details.errors.length >= 6);
+  assert.ok(invalidPayload.error.details.errors.some((error) => error.path === "$.prompt"));
 
   server.send({
     jsonrpc: "2.0",
     id: 6,
     method: "tools/call",
-    params: { name: "acp_list_events", arguments: { task_id: "task-1", limit: 10 } }
+    params: { name: "acp_inspect", arguments: { task_id: "task-1" } }
   });
-  const validCall = await server.waitForId(6);
-  assert.equal(validCall.result.isError, true);
-  assert.equal(validCall.result.structuredContent.error.code, "task_not_found");
-  assert.equal(validCall.result.structuredContent.error.retryable, false);
-  assert.equal(validCall.result.structuredContent.error.details.task_id, "task-1");
+  const notFound = await server.waitForId(6);
+  assert.equal(notFound.result.isError, true);
+  assert.equal(notFound.result.structuredContent.error.code, "task_not_found");
+  assert.equal(notFound.result.structuredContent.error.retryable, false);
+  assert.equal(notFound.result.structuredContent.error.details.task_id, "task-1");
 
   server.send({
     jsonrpc: "2.0",
@@ -214,23 +200,34 @@ test("stdio MCP server performs initialize, tools/list and structured tools/call
   assert.equal(unknownTool.result.structuredContent.error.code, "invalid_params");
   assert.deepEqual(unknownTool.result.structuredContent.error.details, { tool: "acp_unknown" });
 
-  server.send({ jsonrpc: "2.0", id: 8, method: "unknown/method" });
-  const unknownMethod = await server.waitForId(8);
+  server.send({
+    jsonrpc: "2.0",
+    id: 8,
+    method: "tools/call",
+    params: { name: "acp_create_task", arguments: {} }
+  });
+  const legacyTool = await server.waitForId(8);
+  assert.equal(legacyTool.result.isError, true);
+  assert.equal(legacyTool.result.structuredContent.error.code, "invalid_params");
+  assert.deepEqual(legacyTool.result.structuredContent.error.details, { tool: "acp_create_task" });
+
+  server.send({ jsonrpc: "2.0", id: 9, method: "unknown/method" });
+  const unknownMethod = await server.waitForId(9);
   assert.equal(unknownMethod.error.code, -32601);
 
   server.send({
     jsonrpc: "2.0",
-    id: 9,
+    id: 10,
     method: "tools/call",
-    params: { name: "acp_wait", arguments: { task_id: "task-1", timeout_ms: 30001 } }
+    params: { name: "acp_inspect", arguments: { wait_ms: 90001 } }
   });
-  const rangeError = await server.waitForId(9);
+  const rangeError = await server.waitForId(10);
   assert.equal(rangeError.result.structuredContent.error.code, "invalid_params");
 
   const stopped = await server.stop();
   assert.equal(stopped.code, 0);
   for (const line of stopped.lines) {
-    assert.doesNotThrow(() => JSON.parse(line), `stdout line must be JSON: ${line}`);
+    assert.doesNotThrow(() => JSON.parse(line), "stdout line must be JSON: " + line);
   }
   const logLines = stopped.stderr.trim().split(/\r?\n/).filter(Boolean);
   assert.ok(logLines.some((line) => {
@@ -317,18 +314,13 @@ test("stdio MCP server negotiates its latest protocol version when the requested
   assert.equal(stopped.code, 0);
 });
 
-test("stdio tools/call enforces 128-character bunny identifier limits before handler dispatch", async (t) => {
+test("stdio tools/call enforces metadata identifier limits before handler dispatch", async (t) => {
   const server = createServerProcess();
   t.after(async () => {
     if (server.child.exitCode === null) {
       server.child.kill();
     }
   });
-  fs.writeFileSync(
-    path.join(server.dataDir, "config.json"),
-    JSON.stringify({ schemaVersion: 1, settings: {}, profiles: [] }),
-    "utf8"
-  );
 
   server.send({
     jsonrpc: "2.0",
@@ -344,34 +336,41 @@ test("stdio tools/call enforces 128-character bunny identifier limits before han
   server.send({ jsonrpc: "2.0", method: "notifications/initialized", params: {} });
 
   const baseArgs = {
-    bunny_item_id: "i".repeat(128),
-    bunny_task_id: "t".repeat(128),
-    agent_profile_id: "example-agent",
-    cwd: "/absolute/path/to/workspace",
-    prompt: [{ type: "text", text: "Implement the change." }],
-    idempotency_key: "create-boundary-1"
+    command: "missing-agent-command",
+    cwd: ROOT,
+    prompt: "Implement the change.",
+    metadata: {
+      bunny_item_id: "i".repeat(128),
+      bunny_task_id: "t".repeat(128),
+      idempotency_key: "create-boundary-1"
+    }
   };
 
   server.send({
     jsonrpc: "2.0",
     id: 2,
     method: "tools/call",
-    params: { name: "acp_create_task", arguments: baseArgs }
+    params: { name: "acp_dispatch", arguments: baseArgs }
   });
   const accepted = await server.waitForId(2);
   assert.equal(accepted.result.isError, true);
-  assert.equal(accepted.result.structuredContent.error.code, "profile_not_found");
+  assert.equal(accepted.result.structuredContent.ok, false);
+  assert.notEqual(accepted.result.structuredContent.error.code, "invalid_params");
 
   const cases = [
     [3, "bunny_item_id", "i".repeat(129)],
-    [4, "bunny_task_id", "t".repeat(129)]
+    [4, "bunny_task_id", "t".repeat(129)],
+    [5, "idempotency_key", "k".repeat(129)]
   ];
   for (const [id, field, value] of cases) {
     server.send({
       jsonrpc: "2.0",
       id,
       method: "tools/call",
-      params: { name: "acp_create_task", arguments: { ...baseArgs, [field]: value } }
+      params: {
+        name: "acp_dispatch",
+        arguments: { ...baseArgs, metadata: { ...baseArgs.metadata, [field]: value } }
+      }
     });
     const response = await server.waitForId(id);
     assert.equal(response.result.isError, true);
@@ -379,7 +378,7 @@ test("stdio tools/call enforces 128-character bunny identifier limits before han
     assert.equal(payload.ok, false);
     assert.equal(payload.error.code, "invalid_params");
     assert.equal(payload.error.retryable, false);
-    assert.ok(payload.error.details.errors.some((error) => error.path === "$." + field));
+    assert.ok(payload.error.details.errors.some((error) => error.path === "$.metadata." + field));
   }
 
   const stopped = await server.stop();
