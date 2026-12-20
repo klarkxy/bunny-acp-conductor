@@ -159,7 +159,7 @@ test("example config validates and package self-check passes", () => {
   assert.ok(result.stats.totalBytes <= 64 * 1024 * 1024);
 
   const pkg = readJson("package.json");
-  assert.deepEqual(Object.keys(pkg.scripts).sort(), ["test", "validate:package"]);
+  assert.deepEqual(Object.keys(pkg.scripts).sort(), ["test", "test:regressions", "validate:package"]);
   for (const forbidden of ["preinstall", "install", "postinstall"]) {
     assert.equal(Object.prototype.hasOwnProperty.call(pkg.scripts, forbidden), false);
   }
