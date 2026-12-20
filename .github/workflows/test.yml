@@ -19,3 +19,7 @@ jobs:
       - run: node -p "process.platform + ' ' + process.version"
       - run: npm run validate:package
       - run: npm test -- --test-reporter=tap
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
