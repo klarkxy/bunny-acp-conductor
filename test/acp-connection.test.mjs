@@ -1131,10 +1131,12 @@ test("stream drain fallback finalizes exit without EOF on either pipe", async ()
   });
   try {
     child.emit("spawn");
+    const exitedAt = performance.now();
     child.emit("exit", 0, null);
     assert.equal(connection.state, "exiting");
     assert.equal(connection.exitInfo, null);
     await waitFor(() => connection.exitInfo !== null, { timeoutMs: 1000, description: "drain timeout without EOF" });
+    assert.ok(performance.now() - exitedAt < 400, "drain exceeded 400 ms without EOF");
     assert.equal(connection.exitInfo.kind, "exit");
     assert.equal(connection.exitInfo.code, 0);
   } finally {
@@ -1170,7 +1172,7 @@ test("stream drain fallback converges when a grandchild keeps stdout and stderr 
     assert.equal(adapter.connection.exitInfo.kind, "exit");
     assert.equal(adapter.connection.exitInfo.code, 0);
     assert.ok(Number.isFinite(exitedAt));
-    assert.ok(performance.now() - exitedAt < 1000);
+    assert.ok(performance.now() - exitedAt < 400, "drain exceeded 400 ms with inherited pipes");
     await adapter.shutdown();
   } finally {
     await closeSafely(adapter);
