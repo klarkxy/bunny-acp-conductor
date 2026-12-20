@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { waitFor } from "./fixtures/acp-test-helpers.mjs";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const FAKE_AGENT = path.join(ROOT, "test", "fixtures", "fake-acp-agent.mjs");
@@ -350,13 +351,30 @@ test("stdio MCP server exposes acp_cancel with asynchronous cancellation and ide
   assert.equal(started.ok, true);
   assert.equal(started.state, "running");
 
+  let nextId = 3;
+  await waitFor(async () => {
+    const id = nextId++;
+    server.send({
+      jsonrpc: "2.0", id, method: "tools/call",
+      params: { name: "acp_inspect", arguments: { task_id: started.task_id, include_events: true, after_cursor: 0 } }
+    });
+    const response = await server.waitForId(id);
+    assert.equal(response.result.isError, false, JSON.stringify(response));
+    const snapshot = response.result.structuredContent;
+    assert.ok(!TERMINAL.has(snapshot.task.state), JSON.stringify(snapshot));
+    if (!snapshot.events.events.some(event => event.kind === "tool_call")) return false;
+    assert.equal(snapshot.task.state, "running");
+    return true;
+  }, { timeoutMs: 10000, description: "cancel-responsive prompt tool call" });
+
+  const cancelId = nextId++;
   server.send({
     jsonrpc: "2.0",
-    id: 3,
+    id: cancelId,
     method: "tools/call",
     params: { name: "acp_cancel", arguments: { task_id: started.task_id, reason: "mcp cancel" } }
   });
-  const cancelResponse = await server.waitForId(3);
+  const cancelResponse = await server.waitForId(cancelId);
   assert.equal(cancelResponse.result.isError, false, JSON.stringify(cancelResponse));
   const cancel = cancelResponse.result.structuredContent;
   assert.equal(cancel.ok, true);
@@ -364,7 +382,6 @@ test("stdio MCP server exposes acp_cancel with asynchronous cancellation and ide
   assert.equal(cancel.already_terminal, false);
   assert.equal(cancel.state, "cancelling");
 
-  let nextId = 4;
   let terminal = null;
   const deadline = Date.now() + 9000;
   while (Date.now() < deadline) {
@@ -390,7 +407,7 @@ test("stdio MCP server exposes acp_cancel with asynchronous cancellation and ide
   assert.equal(terminal.task.state, "cancelled");
   assert.equal(terminal.result.final, true);
   assert.equal(terminal.result.stop_reason, "cancelled");
-  assert.equal(terminal.result.diagnostics.forced_cancel, false);
+  assert.equal(terminal.result.diagnostics.forced_cancel, false, JSON.stringify(terminal));
   assert.deepEqual(terminal.pending_permissions, []);
 
   const repeatId = nextId;
