@@ -570,6 +570,9 @@ async function handleMessage(message) {
       if (ready) {
         fs.writeFileSync(ready + ".tmp", String(process.pid));
         fs.renameSync(ready + ".tmp", ready);
+        setInterval(() => {
+          if (fs.existsSync(ready + ".stop") || !fs.existsSync(ready)) process.exit(4);
+        }, 50).unref();
       }
       await new Promise(() => {});
       return;

@@ -153,7 +153,8 @@ export function caseTest(name, fn) {
           if (!existsSync(path)) continue;
           const pid = Number(readFileSync(path, "utf8"));
           assert.ok(Number.isSafeInteger(pid) && pid > 1);
-          const deadline = performance.now() + 3000;
+          const stopAt = performance.now() + 1000;
+          let stopping = false;
           while (true) {
             try {
               process.kill(pid, 0);
@@ -161,7 +162,12 @@ export function caseTest(name, fn) {
               if (error.code === "ESRCH") break;
               throw error;
             }
-            if (performance.now() >= deadline) throw new Error("Fixture still running, PID " + pid);
+            if (!stopping && performance.now() >= stopAt) {
+              failures.push(new Error("Fixture required forced shutdown, PID " + pid));
+              writeFileSync(path + ".stop", "stop");
+              stopping = true;
+            }
+            if (performance.now() >= stopAt + 2000) throw new Error("Fixture still running, PID " + pid);
             await new Promise((resolve) => setTimeout(resolve, 25));
           }
         } catch (error) {

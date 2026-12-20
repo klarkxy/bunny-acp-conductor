@@ -23,6 +23,9 @@ if (mode === "hold") {
       resolve();
     }
     setTimeout(() => process.exit(4), 30000).unref();
+    setInterval(() => {
+      if (existsSync(ready + ".stop") || !existsSync(ready)) process.exit(4);
+    }, 50).unref();
     writeFileSync(ready + ".tmp", String(process.pid));
     renameSync(ready + ".tmp", ready);
     check();

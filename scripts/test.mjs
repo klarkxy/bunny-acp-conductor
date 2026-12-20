@@ -10,11 +10,16 @@ function collect(dir) {
   });
 }
 
-const files = collect("test").sort();
-if (!files.length) throw new Error("No *.test.mjs files found under test/");
-console.log(process.platform, process.version, files.length, "test files");
+const args = process.argv.slice(2);
+const explicit = args.some(arg => !arg.startsWith("-") && /\.[cm]?js$/i.test(arg));
+if (!explicit) {
+  const files = collect("test").sort();
+  if (!files.length) throw new Error("No *.test.mjs files found under test/");
+  console.log(process.platform, process.version, files.length, "test files");
+  args.push(...files);
+}
 const result = spawnSync(process.execPath, [
-  "--test", "--test-concurrency=1", ...process.argv.slice(2), ...files
+  "--test", "--test-concurrency=1", ...args
 ], { stdio: "inherit" });
 if (result.error) throw result.error;
 process.exitCode = result.status ?? 1;
