@@ -1149,14 +1149,24 @@ test("stream drain fallback finalizes exit without EOF on either pipe", async ()
 
 test("stream drain fallback converges when a grandchild keeps stdout and stderr open", { timeout: 5000 }, async () => {
   const tempDir = createTempDir();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  let deadline;
+  let expired = false;
   let adapter = null;
   try {
-    let exitedAt;
+    let exited = false;
     adapter = await connectAcpAgent({
       profile: makeFakeProfile(tempDir, { scenario: "grandchild-holds-pipes" }),
       spawnImpl(...args) {
         const child = spawn(...args);
-        child.once("exit", () => { exitedAt = performance.now(); });
+        // Windows can deliver EOF before the grandchild exits. Hold both forwarding streams open.
+        child.stdout = child.stdout.pipe(stdout, { end: false });
+        child.stderr = child.stderr.pipe(stderr, { end: false });
+        child.once("exit", () => {
+          exited = true;
+          deadline = setTimeout(() => { expired = true; }, 400);
+        });
         return child;
       },
       cwd: tempDir,
@@ -1165,16 +1175,20 @@ test("stream drain fallback converges when a grandchild keeps stdout and stderr 
       exitStreamDrainMs: 80
     });
     assert.equal(adapter.protocolVersion, 1);
+    adapter.connection.onExit(() => clearTimeout(deadline));
     await waitFor(() => adapter.connection.exitInfo !== null, {
       timeoutMs: 1200,
       description: "grandchild pipe fallback convergence"
     });
     assert.equal(adapter.connection.exitInfo.kind, "exit");
     assert.equal(adapter.connection.exitInfo.code, 0);
-    assert.ok(Number.isFinite(exitedAt));
-    assert.ok(performance.now() - exitedAt < 400, "drain exceeded 400 ms with inherited pipes");
+    assert.equal(exited, true);
+    assert.equal(expired, false, "drain exceeded 400 ms with inherited pipes");
     await adapter.shutdown();
   } finally {
+    clearTimeout(deadline);
+    stdout.destroy();
+    stderr.destroy();
     await closeSafely(adapter);
     removeTempDir(tempDir);
   }

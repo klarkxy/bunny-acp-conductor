@@ -1,0 +1,36 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+
+function run(args, cwd) {
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const result = spawnSync(process.execPath, args, { cwd, env, encoding: "utf8", timeout: 15000 });
+  if (result.error) throw result.error;
+  return { status: result.status, output: result.stdout + result.stderr };
+}
+
+test("explicit test file runs alone and preserves its exit status", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "bac-runner-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  mkdirSync(join(cwd, "test"));
+  writeFileSync(join(cwd, "test", "selected.test.mjs"), 'console.log("selected-file")');
+  writeFileSync(join(cwd, "test", "other.test.mjs"), 'throw Error("unexpected-file")');
+  const runner = resolve("scripts/test.mjs");
+  const selected = run([runner, "test/selected.test.mjs"], cwd);
+  assert.equal(selected.status, 0, selected.output);
+  assert.match(selected.output, /selected-file/);
+  const other = run([runner, "test/other.test.mjs"], cwd);
+  assert.equal(other.status, 1, other.output);
+  assert.match(other.output, /unexpected-file/);
+});
+
+test("orphan cleanup stops the live fixture and reports forced shutdown", () => {
+  const result = run(["test/fixtures/orphan-cleanup.mjs"], process.cwd());
+  assert.equal(result.status, 1, result.output);
+  assert.match(result.output, /Fixture required forced shutdown/);
+  assert.match(result.output, /cleanup-confirmed/);
+});
