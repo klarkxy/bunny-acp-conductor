@@ -1122,13 +1122,41 @@ test("process exit convergence waits for trailing stdout responses and stderr af
   }
 });
 
+test("stream drain fallback finalizes exit without EOF on either pipe", async () => {
+  const tempDir = createTempDir();
+  const child = createFakeChild();
+  const connection = launchAcpConnection({
+    profile: makeFakeProfile(tempDir), cwd: tempDir,
+    spawnImpl: () => child, exitStreamDrainMs: 80
+  });
+  try {
+    child.emit("spawn");
+    child.emit("exit", 0, null);
+    assert.equal(connection.state, "exiting");
+    assert.equal(connection.exitInfo, null);
+    await waitFor(() => connection.exitInfo !== null, { timeoutMs: 1000, description: "drain timeout without EOF" });
+    assert.equal(connection.exitInfo.kind, "exit");
+    assert.equal(connection.exitInfo.code, 0);
+  } finally {
+    child.stdout.end();
+    child.stderr.end();
+    await connection.close();
+    removeTempDir(tempDir);
+  }
+});
+
 test("stream drain fallback converges when a grandchild keeps stdout and stderr open", { timeout: 5000 }, async () => {
   const tempDir = createTempDir();
   let adapter = null;
   try {
-    const started = Date.now();
+    let exitedAt;
     adapter = await connectAcpAgent({
       profile: makeFakeProfile(tempDir, { scenario: "grandchild-holds-pipes" }),
+      spawnImpl(...args) {
+        const child = spawn(...args);
+        child.once("exit", () => { exitedAt = performance.now(); });
+        return child;
+      },
       cwd: tempDir,
       requestTimeoutMs: 2000,
       initializeTimeoutMs: 2000,
@@ -1141,7 +1169,8 @@ test("stream drain fallback converges when a grandchild keeps stdout and stderr 
     });
     assert.equal(adapter.connection.exitInfo.kind, "exit");
     assert.equal(adapter.connection.exitInfo.code, 0);
-    assert.ok(Date.now() - started < 1000);
+    assert.ok(Number.isFinite(exitedAt));
+    assert.ok(performance.now() - exitedAt < 1000);
     await adapter.shutdown();
   } finally {
     await closeSafely(adapter);
