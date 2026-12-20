@@ -1445,7 +1445,7 @@ test("AcpConnection forwards plan spawnOptions to spawnImpl for Windows cmd wrap
   }
 });
 
-test("AcpConnection starts a discovered generic .cmd agent from a spaced path through production spawn options", { skip: process.platform !== "win32" }, async () => {
+test("AcpConnection starts a discovered generic .cmd agent from a spaced path through production spawn options", { skip: process.platform !== "win32" && "requires Windows command wrappers" }, async () => {
   const tempDir = createTempDir();
   const trace = path.join(tempDir, "trace.jsonl");
   let adapter = null;
@@ -1501,7 +1501,7 @@ test("AcpConnection starts a discovered generic .cmd agent from a spaced path th
   }
 });
 
-test("AcpConnection keeps npm .cmd shims launching node directly", { skip: process.platform !== "win32" }, async () => {
+test("AcpConnection keeps npm .cmd shims launching node directly", { skip: process.platform !== "win32" && "requires Windows command wrappers" }, async () => {
   const tempDir = createTempDir();
   const trace = path.join(tempDir, "trace.jsonl");
   let adapter = null;

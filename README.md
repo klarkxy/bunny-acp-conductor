@@ -49,6 +49,25 @@ Bunny ACP Conductor 是 Bunny 的本地 MiniMax Code 插件。它以零配置自
 
 本仓库的自动化只做包校验、MCP stdio 握手与测试；插件安装、启用与 MiniMax Code 配置变更由使用者在自己的环境执行。
 
+### 本地测试与 stdio 回归
+
+Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者串行运行 `test/` 下所有 `*.test.mjs`，跳过夹具目录。CI 在 Linux 和 Windows 上分别使用 Node 20、24 执行这两条命令。
+
+黑盒测试通过 stdio 启动 `server.mjs`，完成 MCP 握手后派发本地模拟 Agent。每例独占临时任务库，同一用例中的两个服务共享该库。无需登录或模型账号。
+
+在 main `f2a55f3` 的运行时代码上，Windows Node 26.10.0 实测如下。正常首轮已进入默认套件。另七项用 `npm run test:regressions` 执行，两次均为 7 项失败，退出码 1。每项断言描述修复后的行为。修复对应问题时，将该用例移入默认套件并更新下表。
+
+| 用例 | 单独运行 | 实测 |
+| --- | --- | --- |
+| 首轮 | `node --test test/dispatch.test.mjs` | 通过，返回 completed 和 alpha |
+| ACP 双实例 #43 | `node --test --test-name-pattern=acp-owner test/dispatch.regression.mjs` | 失败，读者返回 interrupted，拥有者返回 failed |
+| Codex 双实例 #43 | `node --test --test-name-pattern=codex-owner test/dispatch.regression.mjs` | 失败，读者返回 interrupted，拥有者返回 failed |
+| 旧快照 #44 | `node --test --test-name-pattern=snapshot test/dispatch.regression.mjs` | 失败，拥有者已完成，读者仍返回 running |
+| 鉴权 #46 | `node --test --test-name-pattern=auth test/dispatch.regression.mjs` | 失败，建会话失败后 prompt_delivered 为 true |
+| 回放 #50 | `node --test --test-name-pattern=history test/dispatch.regression.mjs` | 失败，续派回答包含 replayed 和 ghost |
+| 幂等 #45 | `node --test --test-name-pattern=idempotency test/dispatch.regression.mjs` | 失败，同键并发返回两个任务 ID |
+| Codex 重试 #49 | `node --test --test-name-pattern=retry test/dispatch.regression.mjs` | 失败，成功事件后仍返回 failed 和 agent_error |
+
 ### 直接运行 MCP Server
 
 在未安装插件的情况下，也可以直接以 stdio 方式运行 `server.mjs`，用于本地验证或接入其他 MCP Client：

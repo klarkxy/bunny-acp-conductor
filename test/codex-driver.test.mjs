@@ -767,7 +767,7 @@ test("CodexDriver rejects forbidden flags from caller base args and final spawn 
   }
 });
 
-test("CodexDriver preserves caller base args for generic cmd wrappers and appends dynamic codex args", { skip: process.platform !== "win32" }, async () => {
+test("CodexDriver preserves caller base args for generic cmd wrappers and appends dynamic codex args", { skip: process.platform !== "win32" && "requires Windows command wrappers" }, async () => {
   const dir = createTempDir("bac-codex-cmdshim-");
   let driver = null;
   try {
@@ -850,7 +850,7 @@ test("CodexDriver preserves caller base args for generic cmd wrappers and append
   }
 });
 
-test("CodexDriver preserves caller base args for generic ps1 wrappers and appends dynamic codex args", { skip: process.platform !== "win32" }, async () => {
+test("CodexDriver preserves caller base args for generic ps1 wrappers and appends dynamic codex args", { skip: process.platform !== "win32" && "requires Windows command wrappers" }, async () => {
   const dir = createTempDir("bac-codex-ps1shim-");
   let driver = null;
   try {
