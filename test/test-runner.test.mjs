@@ -22,6 +22,13 @@ test("explicit test file runs alone and preserves its exit status", (t) => {
   const runner = resolve("scripts/test.mjs");
   mkdirSync(join(cwd, "test", "fixtures"));
   writeFileSync(join(cwd, "test", "fixtures", "trap.mjs"), 'throw Error("fixture-executed")');
+  writeFileSync(join(cwd, "test", "fixtures", "trap.test.mjs"), 'throw Error("fixture-executed")');
+  for (const flag of ["--conditions", "--test-name-pattern"]) {
+    const missing = run([runner, flag], cwd);
+    assert.notEqual(missing.status, 0, missing.output);
+    assert.match(missing.output, /Missing value/);
+    assert.doesNotMatch(missing.output, /selected-file|unexpected-file|fixture-executed|test files/);
+  }
   const conditions = run([runner, "--conditions", "development"], cwd);
   assert.doesNotMatch(conditions.output, /fixture-executed/);
   assert.match(conditions.output, /2 test files/);

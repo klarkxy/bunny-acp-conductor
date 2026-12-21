@@ -27,8 +27,13 @@ const switches = new Set([
 ]);
 const { positionals, tokens } = parseArgs({ args, options, strict: false, tokens: true });
 for (const [index, token] of tokens.entries()) {
-  if (token.kind === "option" && token.value === undefined && !switches.has(token.name)
-      && tokens[index + 1]?.kind === "positional") {
+  if (token.kind !== "option") continue;
+  if (Object.hasOwn(options, token.name) &&
+      (!token.value || (!token.inlineValue && token.value.startsWith("-")))) {
+    throw new Error("Missing value for " + token.rawName);
+  }
+  if (token.value === undefined && !switches.has(token.name)
+      && (!tokens[index + 1] || tokens[index + 1].kind === "positional")) {
     throw new Error(`Ambiguous ${token.rawName}: use --option=value or place -- before test paths`);
   }
 }
