@@ -88,10 +88,15 @@ function normalizeError(value) {
   return value === undefined ? null : clone(value);
 }
 
-function deriveHydratedPromptDelivered(diagnostics) {
-  if (diagnostics?.prompt_delivered === false) return false;
-  if (diagnostics?.prompt_delivered === true && ["turn.started", "session/prompt.result"].includes(diagnostics.delivery_evidence)) return true;
-  return "unknown";
+function deriveHydratedPromptDelivered(state, forcedCancel, diagnostics) {
+  if (diagnostics && [false, true, "unknown"].includes(diagnostics.prompt_delivered)) {
+    return diagnostics.prompt_delivered;
+  }
+  if (state === "completed") return true;
+  if (state === "cancelled") return forcedCancel === true ? "unknown" : true;
+  if (state === "failed") return true;
+  if (state === "interrupted" || state === "unknown") return "unknown";
+  return false;
 }
 
 function deriveHydratedReason(state, diagnostics) {
@@ -107,16 +112,19 @@ function deriveHydratedReason(state, diagnostics) {
   return null;
 }
 
-function hydrateTurn(raw, index, taskId, externalSessionId) {
+function hydrateTurn(raw, index, taskId, externalSessionId, requireDeliveryEvidence) {
   const state = typeof raw.state === "string" ? raw.state : "starting";
   const phase = phaseFromState(state);
   const diagnostics = isPlainObject(raw.diagnostics) ? clone(raw.diagnostics) : null;
   const forcedCancelFlag = raw.forced_cancel === true;
-  const promptDelivered = deriveHydratedPromptDelivered(diagnostics);
-  if (diagnostics && diagnostics.prompt_delivered !== promptDelivered) {
-    diagnostics.prompt_delivered = promptDelivered;
-    if (promptDelivered === "unknown") diagnostics.retry_safe = false;
+  // Legacy tools freeze their own results. The five-tool runtime used to infer delivery from state.
+  if (requireDeliveryEvidence && diagnostics && diagnostics.prompt_delivered !== false &&
+      !(diagnostics.prompt_delivered === true && ["turn.started", "session/prompt.result"].includes(diagnostics.delivery_evidence))) {
+    diagnostics.prompt_delivered = "unknown";
+    diagnostics.retry_safe = false;
   }
+  const promptDelivered = requireDeliveryEvidence ? diagnostics?.prompt_delivered ?? "unknown"
+    : deriveHydratedPromptDelivered(state, forcedCancelFlag, diagnostics);
   const turnIndex = Number.isInteger(raw.turn_index) ? raw.turn_index : index + 1;
   return {
     turn_id: raw.turn_id,
@@ -339,6 +347,7 @@ export class TaskStore {
   #probe;
   #stderr;
   #recoverOnOpen;
+  #requireDeliveryEvidence;
   #tasks = new Map();
   #turnIndex = new Map();
   #activeEventsByTask = new Map();
@@ -354,6 +363,7 @@ export class TaskStore {
     logger = null,
     processProbe = null,
     stderr = process.stderr,
+    requireDeliveryEvidence = false,
     recoverOnOpen = true
   } = {}) {
     this.#paths = paths ?? getDataPaths(dataDir);
@@ -361,6 +371,7 @@ export class TaskStore {
     this.#logger = logger;
     this.#probe = processProbe ?? createDefaultProcessProbe();
     this.#stderr = stderr && typeof stderr.write === "function" ? stderr : process.stderr;
+    this.#requireDeliveryEvidence = requireDeliveryEvidence;
     this.#recoverOnOpen = recoverOnOpen !== false;
   }
 
@@ -457,7 +468,7 @@ export class TaskStore {
     const externalSessionId = normalizeOptionalText(raw.external_session_id);
     const turns = raw.turns
       .filter((turn) => isPlainObject(turn) && typeof turn.turn_id === "string")
-      .map((turn, index) => hydrateTurn(turn, index, raw.task_id, externalSessionId));
+      .map((turn, index) => hydrateTurn(turn, index, raw.task_id, externalSessionId, this.#requireDeliveryEvidence));
     const latest = turns.length > 0 ? turns[turns.length - 1] : null;
     const lifecycle = typeof raw.lifecycle_state === "string" && (
       TERMINAL_LIFECYCLE_STATES.has(raw.lifecycle_state) || ACTIVE_LIFECYCLE_STATES.has(raw.lifecycle_state)

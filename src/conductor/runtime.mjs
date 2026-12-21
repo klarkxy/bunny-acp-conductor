@@ -3152,6 +3152,7 @@ class ConductorCoreV2 {
           env: this.#env(),
           homedir: this.#options.homedir,
           logger: this.#logger,
+          requireDeliveryEvidence: true,
           recoverOnOpen: this.#options.recoverOnOpen !== false
         };
         if (typeof this.#options.now === "function") storeOptions.now = () => this.#nowIso();
