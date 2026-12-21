@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -54,6 +55,87 @@ export function isLockOwnerAlive(owner, probe, { toleranceMs = START_TIME_TOLERA
     if (Number.isFinite(createdMs) && nowMs - createdMs > maxAgeMs) return false;
   }
   return true;
+}
+
+function readTaskLock(lockPath) {
+  try {
+    return parseLockPayload(fs.readFileSync(lockPath, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function linkExclusive(source, target) {
+  try {
+    fs.linkSync(source, target);
+    return true;
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+}
+
+function reclaimTaskLock(lockPath, candidate) {
+  const observed = readTaskLock(lockPath);
+  if (typeof observed?.token !== "string" || !/^[a-f0-9-]{36}$/.test(observed.token) ||
+      !Number.isInteger(observed.pid) || observed.pid <= 0 || observed.pid > 0x7fffffff ||
+      typeof observed.instance_id !== "string" || !observed.instance_id) return;
+  try {
+    process.kill(observed.pid, 0);
+    return;
+  } catch (error) {
+    if (error.code !== "ESRCH") return;
+  }
+
+  // Only one reclaimer can act on this token. A late contender must recheck
+  // after taking the marker, even if the previous reclaimer already left.
+  const marker = `${lockPath}.reclaim.${observed.token}`;
+  if (!linkExclusive(candidate, marker)) return;
+  try {
+    if (readTaskLock(lockPath)?.token === observed.token) fs.unlinkSync(lockPath);
+  } finally {
+    fs.unlinkSync(marker);
+  }
+}
+
+export function withTaskLock(filePath, owner, callback) {
+  const lockPath = filePath + ".lock";
+  const token = randomUUID();
+  const candidate = lockPath + "." + token + ".tmp";
+  const payload = { ...owner, token, created_at: new Date().toISOString() };
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    try {
+      fs.writeFileSync(candidate, JSON.stringify(payload) + "\n", { flag: "wx", flush: true });
+      const wait = new Int32Array(new SharedArrayBuffer(4));
+      for (let delay = 2; !linkExclusive(candidate, lockPath); delay *= 2) {
+        if (delay > 64) {
+          throw new StoreError("task_owner_conflict", "Task lock is busy.", {
+            retryable: true, details: { reason: "lock_busy" }
+          });
+        }
+        reclaimTaskLock(lockPath, candidate);
+        Atomics.wait(wait, 0, 0, delay);
+      }
+    } finally {
+      try {
+        fs.unlinkSync(candidate);
+      } catch {
+        // A leftover temporary link must not prevent release of the task lock.
+      }
+    }
+  } catch (error) {
+    if (error instanceof StoreError) throw error;
+    throw new StoreError(STORE_ERROR_CODES.IO, "Failed to acquire task lock.", {
+      details: { cause: error.code ?? null }
+    });
+  }
+  try {
+    return callback();
+  } finally {
+    if (readTaskLock(lockPath)?.token === token) fs.unlinkSync(lockPath);
+  }
 }
 
 async function tryCreateLockFile(lockPath, payload) {

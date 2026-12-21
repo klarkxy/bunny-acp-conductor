@@ -1,3 +1,4 @@
+import { departedOwner, simulateRestart } from "./fixtures/departed-owner.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -208,6 +209,8 @@ test("task-store persists one compact JSON file per task and never rewrites it f
     assert.deepEqual(Object.keys(disk), [
       "schema_version",
       "task_id",
+      "revision",
+      "owner",
       "agent_id",
       "profile_id",
       "driver",
@@ -399,6 +402,7 @@ test("startup recovery validates active_child identity, kills the orphan and mar
   const timestamp = "2026-12-19T01:00:00.000Z";
   const document = {
     schema_version: 2,
+    owner: departedOwner,
     task_id: taskId,
     agent_id: "opencode",
     profile_id: "opencode",
@@ -412,7 +416,7 @@ test("startup recovery validates active_child identity, kills the orphan and mar
     mode: null,
     forced_cancel: false,
     metadata: { bunny_item_id: null, bunny_task_id: null },
-    active_child: { pid, started_at: startedAt, command: process.execPath },
+    active_child: { pid, started_at: startedAt, process_started_at: startedAt, command: process.execPath },
     active_turn_id: turnId,
     latest_turn_id: turnId,
     last_error: null,
@@ -490,6 +494,7 @@ test("startup recovery clears a stale active_child when process identity does no
   const timestamp = "2026-12-19T01:00:00.000Z";
   writeJsonAtomic(path.join(tasksDir, taskId + ".json"), {
     schema_version: 2,
+    owner: departedOwner,
     task_id: taskId,
     agent_id: "opencode",
     profile_id: "opencode",
@@ -505,7 +510,8 @@ test("startup recovery clears a stale active_child when process identity does no
     metadata: { bunny_item_id: null, bunny_task_id: null },
     active_child: {
       pid,
-      started_at: new Date(Date.parse(startedAt) - 60000).toISOString(),
+      started_at: startedAt,
+      process_started_at: new Date(Date.parse(startedAt) - 60000).toISOString(),
       command: process.execPath
     },
     active_turn_id: turnId,
@@ -580,6 +586,7 @@ test("startup recovery cleans active_child left on a terminal task without rewri
   const timestamp = "2026-12-19T01:00:00.000Z";
   writeJsonAtomic(path.join(tasksDir, taskId + ".json"), {
     schema_version: 2,
+    owner: departedOwner,
     task_id: taskId,
     agent_id: "opencode",
     profile_id: "opencode",
@@ -593,7 +600,7 @@ test("startup recovery cleans active_child left on a terminal task without rewri
     mode: null,
     forced_cancel: false,
     metadata: { bunny_item_id: null, bunny_task_id: null },
-    active_child: { pid, started_at: startedAt, command: process.execPath },
+    active_child: { pid, started_at: startedAt, process_started_at: startedAt, command: process.execPath },
     active_turn_id: null,
     latest_turn_id: turnId,
     last_error: null,
@@ -765,6 +772,7 @@ test("optional metadata, in-memory idempotency and reopenTaskForForceResume foll
     await store.bindSession({ task_id: taskId, external_session_id: "sess-force-resume" });
     await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatching" });
     await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatched" });
+    simulateRestart(dataDir, taskId);
     await store.recoverOnStartup();
     assert.equal(store.getTask(taskId).status, "interrupted");
     assert.equal(store.getTask(taskId).external_session_id, "sess-force-resume");
@@ -805,6 +813,7 @@ test("optional metadata, in-memory idempotency and reopenTaskForForceResume foll
     await store.transitionTask({ task_id: missingSession.task.task_id, to: "starting" });
     await store.transitionTurn({ task_id: missingSession.task.task_id, turn_id: missingSession.turn.turn_id, to: "dispatching" });
     await store.transitionTurn({ task_id: missingSession.task.task_id, turn_id: missingSession.turn.turn_id, to: "dispatched" });
+    simulateRestart(dataDir, missingSession.task.task_id);
     await store.recoverOnStartup();
     await assert.rejects(
       () => store.reopenTaskForForceResume(missingSession.task.task_id),
@@ -865,6 +874,7 @@ test("runtime startup backfill preserves interrupted output, tool calls and usag
   const seedUsage = { input_tokens: 7, output_tokens: 9 };
   const seedDocument = {
     schema_version: 2,
+    owner: departedOwner,
     task_id: taskId,
     agent_id: "fake-acp",
     profile_id: "fake-acp",
@@ -931,4 +941,136 @@ test("runtime startup backfill preserves interrupted output, tool calls and usag
   } finally {
     await runtime.close();
   }
+});
+
+// Adapted from Fei-Craft/Agent-Bridge tests/test_registry.py @ 50f154f2.
+// Bunny keeps one file per task and exposes foreign tasks read-only.
+test("sibling instances do not clobber state or accept stale writes", async (t) => {
+  const dataDir = tempDir(t);
+  const a = new TaskStore({ dataDir });
+  const b = new TaskStore({ dataDir });
+  await a.open();
+  const first = makeStoredTaskDocument("first", { state: "running" });
+  a.persistRecord(first);
+  assert.equal(first.revision, 1);
+  assert.equal(first.owner.pid, process.pid);
+  assert.ok(first.owner.process_started_at);
+  const stale = structuredClone(first);
+  await b.open();
+  const foreign = b.requireRecord("first");
+  assert.throws(() => b.persistRecord(foreign), { code: "task_owner_conflict" });
+  const other = makeStoredTaskDocument("second", { state: "running" });
+  b.persistRecord(other);
+  assert.notEqual(first.owner.instance_id, other.owner.instance_id);
+  first.lifecycle_state = "completed";
+  first.turns[0].state = "completed";
+  a.persistRecord(first);
+  assert.throws(() => a.persistRecord(stale), { code: "task_owner_conflict", details: { reason: "stale_revision" } });
+  const reader = new TaskStore({ dataDir });
+  assert.equal(reader.requireRecord("first").revision, 2);
+  assert.equal(reader.requireRecord("first").lifecycle_state, "completed");
+  assert.equal(reader.requireRecord("second").owner.instance_id, other.owner.instance_id);
+});
+
+test("concurrent recovery commits one interruption after owner PID reuse", async (t) => {
+  const dataDir = tempDir(t);
+  const doc = makeStoredTaskDocument("race", { state: "running" });
+  const file = getDataPaths(dataDir).taskFile("race");
+  writeJsonAtomic(file, { ...doc, owner: departedOwner, revision: 7 });
+  const reports = await Promise.all([new TaskStore({ dataDir }).open(), new TaskStore({ dataDir }).open()]);
+  assert.equal(reports.flatMap(r => r.recovered).length, 1);
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(saved.revision, 8);
+  assert.equal(saved.lifecycle_state, "interrupted");
+  assert.equal(saved.owner, null);
+});
+
+test("legacy, EPERM, timeout and incomplete child identity leave tracking intact", async (t) => {
+  for (const reason of ["legacy", "denied", "timeout", "missing child time"]) {
+    const dataDir = tempDir(t);
+    const file = getDataPaths(dataDir).taskFile("unknown");
+    const doc = makeStoredTaskDocument("unknown", { state: "running" });
+    if (reason !== "legacy") doc.owner = departedOwner;
+    doc.active_child = { pid: 123, started_at: doc.created_at, command: "agent" };
+    writeJsonAtomic(file, doc);
+    const processProbe = {
+      timeoutMs: 15,
+      isAlive(pid) { assert.equal(pid, process.pid); return true; },
+      getStartTime() {
+        if (reason === "denied") throw Object.assign(new Error(), { code: "EPERM" });
+        if (reason === "timeout") return new Promise(() => {});
+        return doc.created_at;
+      }
+    };
+    const store = new TaskStore({ dataDir, processProbe });
+    assert.equal((await store.open()).changed, false);
+    assert.throws(() => store.clearActiveChild("unknown"), { code: "task_owner_unknown" });
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), doc);
+  }
+});
+
+test("owner replacement during child probe fences the old signal and commit", async (t) => {
+  const dataDir = tempDir(t);
+  const file = getDataPaths(dataDir).taskFile("swap");
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  t.after(() => child.kill());
+  const doc = makeStoredTaskDocument("swap", { state: "running" });
+  doc.owner = departedOwner;
+  doc.revision = 1;
+  doc.active_child = { pid: child.pid, started_at: doc.created_at, process_started_at: doc.created_at, command: "agent" };
+  writeJsonAtomic(file, doc);
+  const replacement = { ...doc, revision: 3, owner: { ...departedOwner, instance_id: "replacement" } };
+  let checks = 0;
+  const store = new TaskStore({ dataDir, processProbe: {
+    isAlive: pid => pid === child.pid,
+    async getStartTime() {
+      if (++checks === 2) writeJsonAtomic(file, replacement);
+      return doc.created_at;
+    }
+  } });
+  assert.equal((await store.open()).changed, false);
+  assert.equal(checks, 2);
+  assert.equal(isProcessAlive(child.pid), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), replacement);
+});
+
+test("an inconclusive second child probe releases the recovery claim and permits a retry", async (t) => {
+  const dataDir = tempDir(t);
+  const doc = makeStoredTaskDocument("retry", { state: "running" });
+  const file = getDataPaths(dataDir).taskFile("retry");
+  doc.owner = departedOwner;
+  doc.active_child = { pid: 2123456789, started_at: doc.created_at, process_started_at: doc.created_at, command: "agent" };
+  writeJsonAtomic(file, doc);
+  let checks = 0;
+  const store = new TaskStore({ dataDir, processProbe: {
+    isAlive: pid => pid === doc.active_child.pid && checks < 2,
+    getStartTime: () => ++checks === 1 ? doc.created_at : null
+  } });
+  assert.equal((await store.open()).changed, false);
+  const pending = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(pending.recovery_owner, undefined);
+  assert.deepEqual(pending.owner, doc.owner);
+  assert.deepEqual(pending.active_child, doc.active_child);
+  assert.equal((await store.recoverInterruptedTasks()).changed, true);
+  assert.equal(store.requireRecord("retry").active_child, null);
+});
+
+test("an exited local child releases terminal ownership without losing event cursors", async (t) => {
+  const dataDir = tempDir(t);
+  let alive = true;
+  const store = new TaskStore({ dataDir, processProbe: { isAlive: () => alive, getStartTime: () => null } });
+  await store.open();
+  const doc = makeStoredTaskDocument("local");
+  doc.active_child = { pid: 2123456789, started_at: doc.created_at, process_started_at: doc.created_at, command: "agent" };
+  store.persistRecord(doc);
+  store.putRecord(structuredClone(doc));
+  store.appendEvent({ task_id: "local", type: "update", payload: {} });
+  store.putRecord(structuredClone(doc));
+  store.appendEvent({ task_id: "local", type: "update", payload: {} });
+  assert.deepEqual(store.listEvents("local", { after_cursor: 1 }).events.map(e => e.seq), [2]);
+  await assert.rejects(store.releaseExitedChild(doc), { code: "task_owner_unknown" });
+  alive = false;
+  const released = await store.releaseExitedChild(doc);
+  assert.equal(released.active_child, null);
+  assert.equal(released.owner, null);
 });

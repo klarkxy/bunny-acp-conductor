@@ -106,7 +106,7 @@ function rootGone(pid, child, probe) {
   if (child && childExited(child)) return true;
   if (Number.isInteger(pid) && pid > 0) {
     try {
-      return probe.isAlive(pid) !== true;
+      return probe.isAlive(pid) === false;
     } catch {
       return false;
     }
@@ -128,6 +128,7 @@ export async function terminateProcessTree(pid, {
   confirmTimeoutMs = FORCE_TERMINATE_CONFIRM_MS,
   probe = createDefaultProcessProbe(),
   processGroup = platform !== "win32",
+  allowPidFallback = true,
   logger = null
 } = {}) {
   const startedAt = Date.now();
@@ -180,7 +181,7 @@ export async function terminateProcessTree(pid, {
         method = "taskkill_tree_failed";
       }
     }
-    if (!rootGone(validPid ? pid : null, child, probe)) {
+    if (allowPidFallback && !rootGone(validPid ? pid : null, child, probe)) {
       let fallback = false;
       if (validPid) fallback = tryKillPid(pid, "SIGKILL", platform) || fallback;
       try {

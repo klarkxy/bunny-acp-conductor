@@ -1907,7 +1907,8 @@ export class ConductorRuntime {
       }
       entry.childInfo = {
         pid,
-        started_at: startedAt,
+        started_at: this.#nowIso(),
+        process_started_at: startedAt,
         command: entry.launchCommand ?? entry.profileId ?? "unknown"
       };
     }
@@ -2816,15 +2817,8 @@ export class ConductorRuntime {
       await this.#closeConnectionQuietly(entry.connection);
       const store = entry.store ?? this.#store;
       const pid = entry.connection?.pid;
-      let aliveNow = false;
-      if ((termination === null || termination.confirmed === false) && Number.isInteger(pid) && pid > 0) {
-        try {
-          aliveNow = this.#processProbe.isAlive(pid) === true;
-        } catch {
-          aliveNow = false;
-        }
-      }
-      const keepRecord = options.preserveProcessRecord !== false && aliveNow;
+      const keepRecord = options.preserveProcessRecord !== false && termination?.confirmed !== true &&
+        Number.isInteger(pid) && pid > 0 && !childExited(this.#processProbe, pid);
       if (keepRecord) {
         try {
           await this.#ensureEntryActiveChild(store, taskId, entry, { allowDropped: true });
@@ -2877,6 +2871,14 @@ function toAcpError(value) {
   if (value instanceof AcpError) return value;
   if (value instanceof StoreError) return new AcpError(mapToolError(value));
   return asAcpError(value);
+}
+
+function childExited(probe, pid) {
+  try {
+    return probe.isAlive(pid) === false;
+  } catch {
+    return false;
+  }
 }
 
 function v2Error(code, message, { retryable = false, details = {} } = {}) {
@@ -3247,7 +3249,10 @@ class ConductorCoreV2 {
     record.current_turn_id = record.active_turn_id ?? record.latest_turn_id;
     record.agent_profile_id = record.profile_id ?? record.agent_id ?? record.agent_profile_id ?? null;
     this.#store.persistRecord(record);
-    this.#store.putRecord(record);
+    // Keep the mutable run separate from the last successfully committed state.
+    const turns = record.turns.slice();
+    if (latest) turns[turns.length - 1] = { ...latest };
+    this.#store.putRecord({ ...record, turns });
   }
 
   #wakeRun(run) {
@@ -3695,7 +3700,7 @@ class ConductorCoreV2 {
   }
 
   #onDriverUpdate(run, event) {
-    if (!run || !isPlainObject(event) || typeof event.type !== "string") return;
+    if (!run || this.#activeRuns.get(run.taskId) !== run || !isPlainObject(event) || typeof event.type !== "string") return;
     const payload = isPlainObject(event.payload) ? event.payload : {};
     if ((event.type === "tool_call" || event.type === "tool_call_update") && run.permissions) {
       const sessionId = run.sessionId ?? run.record.external_session_id ?? "";
@@ -3743,14 +3748,15 @@ class ConductorCoreV2 {
   }
 
   #onDriverChildSpawned(run, info) {
-    if (!run || run.finalized || !isPlainObject(info)) return;
+    if (!run || run.finalizing || this.#activeRuns.get(run.taskId) !== run || !isPlainObject(info)) return;
     const pid = Number.isInteger(info.pid) && info.pid > 0 ? info.pid : null;
     if (pid === null) return;
     const startedAt = typeof info.startedAt === "string" && Number.isFinite(Date.parse(info.startedAt))
       ? info.startedAt
       : this.#nowIso();
     const command = typeof info.command === "string" && info.command.length > 0 ? info.command : run.driverName;
-    run.record.active_child = { pid, started_at: startedAt, command };
+    const child = { pid, started_at: startedAt, process_started_at: null, command };
+    run.record.active_child = child;
     const wasStarting = run.record.lifecycle_state === "starting";
     if (wasStarting) {
       run.record.lifecycle_state = "running";
@@ -3767,10 +3773,25 @@ class ConductorCoreV2 {
     }
     run.state = run.record.lifecycle_state;
     this.#wakeRun(run);
+    void this.#captureChildIdentity(run, child);
+  }
+
+  async #captureChildIdentity(run, child) {
+    const capture = this.#options.processStartTimeAsync ?? getProcessStartTimeAsync;
+    try {
+      const startedAt = await capture(child.pid, { platform: this.#platform(), timeoutMs: 1500 });
+      if (typeof startedAt !== "string" || !Number.isFinite(Date.parse(startedAt))) return;
+      if (this.#activeRuns.get(run.taskId) !== run || run.finalizing || run.finalized ||
+          run.record.active_turn_id !== run.turnId || run.record.active_child !== child) return;
+      run.record.active_child = { ...child, process_started_at: startedAt };
+      this.#persist(run.record);
+    } catch (error) {
+      this.#logger?.warn?.("v2_child_identity_failed", { task_id: run.taskId, error_code: v2PlainError(error).code, count: 1 });
+    }
   }
 
   #onDriverSessionId(run, sessionId) {
-    if (!run || run.finalized || typeof sessionId !== "string" || sessionId.length === 0) return;
+    if (!run || run.finalizing || this.#activeRuns.get(run.taskId) !== run || typeof sessionId !== "string" || sessionId.length === 0) return;
     run.sessionId = sessionId;
     run.record.external_session_id = sessionId;
     run.turn.external_session_id = sessionId;
@@ -3900,6 +3921,10 @@ class ConductorCoreV2 {
         // Driver teardown is best effort during finalization.
       }
       run.connectionAlive = false;
+      const child = run.record.active_child;
+      if (child && childExited(this.#options.processProbe ?? createDefaultProcessProbe(), child.pid)) {
+        run.record.active_child = null;
+      }
       const ok = outcome.ok === true;
       const driverResult = ok ? outcome.result : null;
       let terminalState;
@@ -4004,7 +4029,6 @@ class ConductorCoreV2 {
       const record = run.record;
       record.lifecycle_state = terminalState;
       record.forced_cancel = terminalState === "cancelled" ? forced : false;
-      record.active_child = null;
       record.active_turn_id = null;
       record.latest_turn_id = run.turnId;
       record.last_error = errorPlain ?? null;
@@ -4029,7 +4053,6 @@ class ConductorCoreV2 {
       }
       try {
         run.record.lifecycle_state = "failed";
-        run.record.active_child = null;
         run.record.active_turn_id = null;
         run.turn.state = "failed";
         run.turn.phase = "failed";
@@ -4199,7 +4222,6 @@ class ConductorCoreV2 {
       now
     });
     const turn = record.turns[0];
-    store.putRecord(record);
     this.#persist(record);
     if (idempotencyKey !== null) {
       store.rememberCreateIdempotency({
@@ -4234,6 +4256,7 @@ class ConductorCoreV2 {
         details: { task_id: taskId }
       });
     }
+    store.assertOwnership(record);
     const state = record.lifecycle_state;
     if (ACTIVE_LIFECYCLE_STATES.has(state)) {
       throw v2Error("task_busy", "Task " + taskId + " already has an active turn.", {
@@ -4245,6 +4268,7 @@ class ConductorCoreV2 {
         }
       });
     }
+    if (record.active_child) record = await store.releaseExitedChild(record);
     if (args.cwd !== undefined) {
       const resolvedCwd = v2ValidateCwd(args.cwd);
       if (!v2SamePath(resolvedCwd, record.cwd)) {
@@ -4281,9 +4305,6 @@ class ConductorCoreV2 {
           details: { task_id: taskId }
         });
       }
-      store.reopenTaskForForceResume(taskId);
-      record = store.getRecord(taskId) ?? record;
-      record.reopened_for_force_resume = true;
     } else if (externalSessionId === null) {
       throw v2Error("external_session_id_missing", "Task " + taskId + " has no external_session_id to resume.", {
         retryable: false,
@@ -4367,15 +4388,13 @@ class ConductorCoreV2 {
       usage: null,
       diagnostics: null
     };
-    if (!Array.isArray(record.turns)) record.turns = [];
-    record.turns.push(turn);
+    record = { ...record, turns: [...record.turns, turn] };
     record.lifecycle_state = "starting";
     record.permission_mode = permissionMode;
     record.model = model;
     record.mode = mode;
     record.metadata = metadata;
     record.forced_cancel = false;
-    record.active_child = null;
     record.active_turn_id = turnId;
     record.latest_turn_id = turnId;
     record.last_error = null;
@@ -4535,6 +4554,8 @@ class ConductorCoreV2 {
   async #respondPermission(args) {
     this.#assertOpen();
     const store = await this.#ensureStore();
+    let record = store.getRecord(args.task_id);
+    if (record) store.assertOwnership(record);
     try {
       this.#coordinator.respond({
         taskId: args.task_id,
@@ -4550,7 +4571,7 @@ class ConductorCoreV2 {
       }
       throw error;
     }
-    let record = store.getRecord(args.task_id);
+    record = store.getRecord(args.task_id) ?? record;
     const baselineState = record?.lifecycle_state ?? null;
     const waitMs = args.wait_ms ?? 25000;
     let timedOut = false;
@@ -4597,13 +4618,8 @@ class ConductorCoreV2 {
     this.#assertOpen();
     const store = await this.#ensureStore();
     const taskId = args.task_id;
-    let record = store.getRecord(taskId);
-    if (!record) {
-      throw v2Error(ERROR_CODES.TASK_NOT_FOUND, "Conductor task " + taskId + " was not found.", {
-        retryable: false,
-        details: { task_id: taskId }
-      });
-    }
+    const record = store.requireRecord(taskId);
+    store.assertOwnership(record);
     const state = record.lifecycle_state;
     if (v2TerminalPhase(state)) {
       return { ok: true, task_id: taskId, accepted: false, already_terminal: true, state };
@@ -4616,30 +4632,14 @@ class ConductorCoreV2 {
       ? redactText(args.reason, []).replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 256)
       : null;
     if (!run || run.finalized) {
-      const finishedAt = this.#nowIso();
-      const turn = this.#latestTurn(record);
-      if (turn) {
-        turn.state = "cancelled";
-        turn.phase = "cancelled";
-        turn.outcome = "cancelled";
-        turn.stop_reason = "cancelled";
-        turn.forced_cancel = false;
-        turn.prompt_delivered = "unknown";
-        turn.completed_at = finishedAt;
-        turn.finished_at = finishedAt;
-        turn.diagnostics = { ...(isPlainObject(turn.diagnostics) ? turn.diagnostics : {}), forced_cancel: false, cancel_reason: reason };
-      }
-      record.lifecycle_state = "cancelled";
-      record.forced_cancel = false;
-      record.active_child = null;
-      record.active_turn_id = null;
-      this.#persist(record);
-      return { ok: true, task_id: taskId, accepted: true, already_terminal: false, state: "cancelled" };
+      throw v2Error("task_owner_unknown", "No local run matches this active task.", {
+        details: { task_id: taskId }
+      });
     }
+    this.#setLiveState(run, "cancelling");
     run.cancelRequested = true;
     run.cancelling = true;
     run.cancelReason = reason;
-    this.#setLiveState(run, "cancelling");
     try {
       this.#coordinator.cancelTaskRequests(taskId);
     } catch {
