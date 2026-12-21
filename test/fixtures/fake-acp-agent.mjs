@@ -392,6 +392,13 @@ async function handleMessage(message) {
 
   if (method === "session/new") {
     if (scenario === "session-new-hang") return;
+    if (scenario === "session-new-exit") {
+      process.stdout.end(() => {
+        fs.writeSync(2, "discard-prefix" + "x".repeat(16000) + "\nsetup-marker token=setupSecretValue\n");
+        process.exit(19);
+      });
+      return;
+    }
     if (scenario === "auth-required-session-new") {
       sendError(id, -32000, "Authentication required");
       return;
@@ -486,6 +493,15 @@ async function handleMessage(message) {
 
   if (method === "session/prompt") {
     const activeSessionId = params?.sessionId;
+    if (scenario === "prompt-disconnect") process.exit(23);
+    if (scenario === "code-output") {
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "const token=readToken();" } }
+      });
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
     if (scenario === "e2e-multi-turn") {
       promptCounter += 1;
       const secret = process.env.E2E_MARKER_VALUE ?? "";

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createConductorRuntime } from "../src/conductor/runtime.mjs";
+import { TaskStore } from "../src/task-store.mjs";
 import { createLogger } from "../src/log.mjs";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -634,4 +635,61 @@ test("acp_cancel settles pending permissions, stays cancelling until terminal an
   assert.equal(terminalAgain.ok, true);
   assert.equal(terminalAgain.accepted, false);
   assert.equal(terminalAgain.already_terminal, true);
+});
+
+for (const stage of ["write", "finalize", "persistent"]) {
+  test("delivery: storage fault at " + stage + " is visible to dispatch and inspect", async (t) => {
+    const root = tempDir(t);
+    const trace = path.join(root, "requests.jsonl");
+    const runtime = createConductorRuntime({ dataDir: path.join(root, "data"), logger: silentLogger });
+    t.after(() => runtime.close());
+    const persist = TaskStore.prototype.persistRecord;
+    let faults = 0;
+    t.mock.method(TaskStore.prototype, "persistRecord", function (record) {
+      const turn = record.turns.at(-1);
+      const block = stage === "write" ? turn.diagnostics?.prompt_delivered === "unknown"
+        : turn.state === "completed" || (stage === "persistent" && turn.state === "failed");
+      if (block) {
+        faults++;
+        throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+      }
+      return persist.call(this, record);
+    });
+    const result = await runtime.handlers.acp_dispatch({
+      command: process.execPath, args: [FAKE_AGENT, "--scenario", "normal", "--trace", trace],
+      cwd: root, prompt: "send once", wait_ms: 8000
+    });
+    assert.equal(faults, stage === "persistent" ? 2 : 1, JSON.stringify(result));
+    assert.equal(result.ok, true);
+    assert.equal(result.state, "failed");
+    assert.equal(result.stop_reason, null);
+    assert.equal(result.error.code, "internal_error");
+    assert.equal(result.error.details.reason, stage === "write" ? "delivery_persist_failed" : "finalization_failed");
+    assert.equal(result.diagnostics.prompt_delivered, stage !== "write");
+    assert.equal(result.diagnostics.retry_safe, stage === "write");
+    assert.equal(result.phase, stage === "write" ? "write" : "finalize");
+    const methods = readJsonLines(trace).map(entry => entry.message.method);
+    assert.equal(methods.filter(method => method === "session/prompt").length, stage === "write" ? 0 : 1);
+    const detail = await runtime.handlers.acp_inspect({ task_id: result.task_id });
+    assert.deepEqual(detail.result.diagnostics, result.diagnostics);
+    assert.deepEqual(detail.result.error, result.error);
+    const history = await runtime.handlers.acp_inspect({ list_history: true });
+    assert.equal(history.tasks[0].state, "failed");
+    assert.deepEqual(history.tasks[0].turns[0].diagnostics, result.diagnostics);
+  });
+}
+
+test("delivery: legacy inferred success lacks protocol evidence", async (t) => {
+  const root = tempDir(t);
+  const taskId = "task_legacy_delivery";
+  writeTaskFile(root, taskDocument({
+    taskId, workspace: root, state: "failed", externalSessionId: null,
+    turns: [{ turn_id: "turn_legacy_delivery", state: "failed", turn_index: 1,
+      diagnostics: { phase: "session_new", prompt_delivered: true, retry_safe: false } }]
+  }));
+  const runtime = createConductorRuntime({ dataDir: root, logger: silentLogger });
+  t.after(() => runtime.close());
+  const detail = await runtime.handlers.acp_inspect({ task_id: taskId });
+  assert.equal(detail.result.diagnostics.prompt_delivered, "unknown");
+  assert.equal(detail.result.diagnostics.retry_safe, false);
 });

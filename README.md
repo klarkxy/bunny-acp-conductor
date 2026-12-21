@@ -55,7 +55,7 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 
 黑盒测试通过 stdio 启动 `server.mjs`，完成 MCP 握手后派发本地模拟 Agent。每例独占临时任务库，同一用例中的两个服务共享该库。无需登录或模型账号。
 
-在 main `f2a55f3` 的运行时代码上，Windows Node 26.10.0 实测如下。正常首轮已进入默认套件。另七项用 `npm run test:regressions` 执行，两次均为 7 项失败，退出码 1。每项断言描述修复后的行为。修复对应问题时，将该用例移入默认套件并更新下表。
+在 main `f2a55f3` 的运行时代码上，Windows Node 26.10.0 实测如下。正常首轮已进入默认套件。另七项用 `npm run test:regressions` 执行，两次均为 7 项失败，退出码 1。每项断言描述修复后的行为。下表记录后续修复进展。#46 的鉴权用例已加入默认套件，原定向命令仍可运行。
 
 | 用例 | 单独运行 | 实测 |
 | --- | --- | --- |
@@ -63,10 +63,14 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 | ACP 双实例 #43 | `node --test --test-name-pattern=acp-owner test/dispatch.regression.mjs` | 失败，读者返回 interrupted，拥有者返回 failed |
 | Codex 双实例 #43 | `node --test --test-name-pattern=codex-owner test/dispatch.regression.mjs` | 失败，读者返回 interrupted，拥有者返回 failed |
 | 旧快照 #44 | `node --test --test-name-pattern=snapshot test/dispatch.regression.mjs` | 失败，拥有者已完成，读者仍返回 running |
-| 鉴权 #46 | `node --test --test-name-pattern=auth test/dispatch.regression.mjs` | 失败，建会话失败后 prompt_delivered 为 true |
+| 鉴权 #46 | `node --test --test-name-pattern=auth test/dispatch.regression.mjs` | 通过，建会话鉴权失败时 prompt_delivered 为 false |
 | 回放 #50 | `node --test --test-name-pattern=history test/dispatch.regression.mjs` | 失败，续派回答包含 replayed 和 ghost |
 | 幂等 #45 | `node --test --test-name-pattern=idempotency test/dispatch.regression.mjs` | 失败，同键并发返回两个任务 ID |
 | Codex 重试 #49 | `node --test --test-name-pattern=retry test/dispatch.regression.mjs` | 失败，成功事件后仍返回 failed 和 agent_error |
+
+运行 `node --test test/dispatch-delivery.test.mjs` 检查派发阶段、审批等待、断连和 CLI 退出诊断。派发和审批响应顶层、查询的 `task` 与历史列表提供 `phase`、`last_activity_at`、`silent_for_ms` 和 `elapsed_ms`。终态将这些字段保存在该轮 `diagnostics`。
+
+`diagnostics.prompt_delivered` 为 `false` 表示确定未发出，为 `"unknown"` 表示缺少确认，为 `true` 表示已收到本轮 ACP 成功响应或 Codex 的 `turn.started`。送达不明时先检查工作区，避免重复执行。
 
 ### 直接运行 MCP Server
 

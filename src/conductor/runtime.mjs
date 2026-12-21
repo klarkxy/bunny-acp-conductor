@@ -2914,6 +2914,31 @@ function v2PlainError(value) {
   };
 }
 
+function progressFields(diagnostics) {
+  return {
+    phase: diagnostics?.phase ?? null,
+    last_activity_at: diagnostics?.last_activity_at ?? null,
+    silent_for_ms: diagnostics?.silent_for_ms ?? null,
+    elapsed_ms: diagnostics?.elapsed_ms ?? null
+  };
+}
+
+function deliveryEvidence(run) {
+  if (run.turn.prompt_delivered !== true) return null;
+  return run.driverName === "codex" ? "turn.started" : "session/prompt.result";
+}
+
+function liveProgress(run) {
+  const now = performance.now();
+  const elapsed = Math.floor(now - run.started);
+  return {
+    phase: run.waitingSince !== null ? "waiting_permission" : run.phase,
+    last_activity_at: run.lastActivity,
+    silent_for_ms: run.silentSince === null ? null : Math.max(0, Math.floor((run.waitingSince ?? now) - run.silentSince)),
+    elapsed_ms: elapsed
+  };
+}
+
 function v2NewId(prefix) {
   return prefix + "_" + randomUUID();
 }
@@ -3246,6 +3271,13 @@ class ConductorCoreV2 {
     record.latest_turn_id = latest ? latest.turn_id : record.latest_turn_id ?? null;
     record.current_turn_id = record.active_turn_id ?? record.latest_turn_id;
     record.agent_profile_id = record.profile_id ?? record.agent_id ?? record.agent_profile_id ?? null;
+    const run = this.#activeRuns.get(record.task_id);
+    if (run && !run.finalizing && latest === run.turn) {
+      latest.diagnostics = {
+        ...liveProgress(run), method: run.method, prompt_delivered: latest.prompt_delivered,
+        delivery_evidence: deliveryEvidence(run)
+      };
+    }
     this.#store.persistRecord(record);
     this.#store.putRecord(record);
   }
@@ -3357,6 +3389,7 @@ class ConductorCoreV2 {
       turn_id: turn?.turn_id ?? record.active_turn_id ?? record.latest_turn_id ?? null,
       external_session_id: record.external_session_id ?? null,
       state,
+      ...this.#progressSnapshot(record),
       pending_permissions: pending,
       next_cursor: record.last_event_seq ?? 0
     };
@@ -3399,7 +3432,7 @@ class ConductorCoreV2 {
       output_text: "",
       tool_calls_summary: [],
       usage: null,
-      diagnostics: null
+      diagnostics: { phase: "spawn", prompt_delivered: false, elapsed_ms: 0, silent_for_ms: null, last_activity_at: null }
     };
     return {
       schema_version: 2,
@@ -3611,8 +3644,14 @@ class ConductorCoreV2 {
     return launch;
   }
 
-  #createRun({ record, turn, driverName, launchPlan, promptRaw, mcpServers, externalSessionId }) {
+  #createRun({ started, record, turn, driverName, launchPlan, promptRaw, mcpServers, externalSessionId }) {
     const run = {
+      started,
+      phase: "spawn",
+      method: null,
+      silentSince: null,
+      waitingSince: null,
+      lastActivity: null,
       taskId: record.task_id,
       turnId: turn.turn_id,
       driverName,
@@ -3650,6 +3689,43 @@ class ConductorCoreV2 {
     return run;
   }
 
+  #progressSnapshot(record) {
+    const run = this.#activeRuns.get(record.task_id);
+    if (run) return { ...liveProgress(run), snapshot_source: "local" };
+    const diagnostics = record.turns.at(-1)?.diagnostics;
+    return { ...progressFields(diagnostics), snapshot_source: diagnostics?.persistence_failed ? "local" : "disk" };
+  }
+
+  #onProgress(run, { phase, method, prompt_delivered: delivery, activity }) {
+    const beforeWrite = delivery === "unknown" && run.turn.prompt_delivered === false;
+    if (beforeWrite && (run.cancelRequested || run.closing || run.finalizing || run.finalized)) {
+      throw v2Error(ERROR_CODES.INTERNAL_ERROR, "Turn stopped before prompt write.");
+    }
+    if (run.finalizing || run.finalized) return;
+    const now = performance.now();
+    if (phase) run.phase = phase;
+    if (method !== undefined) run.method = method;
+    if (phase === "execute" && run.silentSince === null) run.silentSince = now;
+    if (activity) {
+      run.lastActivity = this.#nowIso();
+      if (run.silentSince !== null) run.silentSince = run.waitingSince ?? now;
+    }
+    if (delivery === undefined || run.turn.prompt_delivered === true || delivery === run.turn.prompt_delivered) return;
+    run.turn.prompt_delivered = delivery;
+    try {
+      this.#persist(run.record);
+    } catch (error) {
+      if (beforeWrite) {
+        run.turn.prompt_delivered = false;
+        run.turn.diagnostics.prompt_delivered = false;
+        throw v2Error(ERROR_CODES.INTERNAL_ERROR, "Cannot persist prompt delivery before write.", {
+          details: { reason: "delivery_persist_failed", phase: "write" }
+        });
+      }
+      run.deliveryPersistError = v2PlainError(error).code;
+    }
+  }
+
   #setLiveState(run, state) {
     if (!run || run.finalized) return;
     const record = run.record;
@@ -3670,12 +3746,17 @@ class ConductorCoreV2 {
     if (state === "cancelling" || v2TerminalPhase(state)) return;
     const pending = this.#coordinator.listPending(run.taskId);
     if (kind === "waiting_permission") {
+      run.waitingSince ??= performance.now();
       this.#setLiveState(run, "waiting_permission");
       return;
     }
     if (kind === "running") {
       if (pending.length > 0) return;
-      if (state === "waiting_permission") this.#setLiveState(run, "running");
+      if (state === "waiting_permission") {
+        if (run.silentSince !== null && run.waitingSince !== null) run.silentSince += performance.now() - run.waitingSince;
+        run.waitingSince = null;
+        this.#setLiveState(run, "running");
+      }
     }
   }
 
@@ -3841,6 +3922,7 @@ class ConductorCoreV2 {
     let driverPromise;
     try {
       driverPromise = driver.runTurn({
+        turnId: run.turnId,
         cwd: run.record.cwd,
         promptBlocks: run.promptBlocks,
         externalSessionId: run.sessionId ?? null,
@@ -3848,6 +3930,7 @@ class ConductorCoreV2 {
         model: run.record.model ?? null,
         mode: run.record.mode ?? null,
         mcpServers: run.mcpServers,
+        onProgress: (progress) => this.#onProgress(run, progress),
         onChildSpawned: (info) => this.#onDriverChildSpawned(run, info),
         onSessionId: (id) => this.#onDriverSessionId(run, id),
         onSessionUpdate: (event) => this.#onDriverUpdate(run, event),
@@ -3875,7 +3958,9 @@ class ConductorCoreV2 {
 
   async #finalizeRun(run, outcome) {
     if (!run || run.finalized) return;
+    const businessPhase = liveProgress(run).phase;
     run.finalizing = true;
+    run.phase = "finalize";
     try {
       if (run.cancelRequested && run.cancelPromise) {
         try {
@@ -3920,7 +4005,15 @@ class ConductorCoreV2 {
       );
       let errorPlain = null;
       if (!ok) {
-        errorPlain = v2PlainError(outcome.error);
+        errorPlain = redactStructuredValue(v2PlainError(outcome.error));
+        if (errorPlain.details.phase !== businessPhase) {
+          errorPlain.details.phase = businessPhase;
+        }
+        if (run.method) errorPlain.details.method = run.method;
+        if (errorPlain.code === "process_exited") errorPlain.code = "agent_process_exited";
+        if (!run.cancelRequested && errorPlain.code === "agent_process_exited" && run.turn.prompt_delivered !== false) {
+          terminalState = "unknown";
+        }
       } else if (terminalState === "unknown") {
         errorPlain = v2Error(ERROR_CODES.PROCESS_EXITED, "The external agent process exited without a confirmed result.", {
           retryable: false,
@@ -3937,10 +4030,7 @@ class ConductorCoreV2 {
       } else if (terminalState === "cancelled") {
         stopReason = "cancelled";
       }
-      let promptDelivered;
-      if (terminalState === "completed" || terminalState === "failed") promptDelivered = true;
-      else if (terminalState === "cancelled") promptDelivered = forced ? "unknown" : true;
-      else promptDelivered = "unknown";
+      const promptDelivered = turn.prompt_delivered;
       let reason = null;
       if (terminalState === "cancelled") reason = run.cancelReason ? "cancel_requested" : "cancelled";
       else if (terminalState === "unknown") reason = run.cancelRequested ? "cancel_termination_unconfirmed" : "prompt_response_unknown";
@@ -3981,8 +4071,19 @@ class ConductorCoreV2 {
         secrets: [],
         finalizedAt: finishedAt
       });
-      const driverDiagnostics = ok && isPlainObject(driverResult?.diagnostics) ? driverResult.diagnostics : {};
-      const diagnostics = { ...assembled.diagnostics, ...driverDiagnostics };
+      const driverDiagnostics = driverResult?.diagnostics ?? outcome.error?.diagnostics;
+      const diagnostics = {
+        ...assembled.diagnostics,
+        ...redactStructuredValue(driverDiagnostics ?? {}),
+        ...liveProgress(run),
+        phase: businessPhase,
+        delivery_evidence: deliveryEvidence(run),
+        method: run.method ?? errorPlain?.details?.method ?? null,
+        cause: driverDiagnostics?.cause ?? errorPlain?.details?.reason ?? errorPlain?.code ?? null,
+        prompt_delivered: promptDelivered,
+        retry_safe: promptDelivered === false
+      };
+      if (run.deliveryPersistError) diagnostics.delivery_persist_error = run.deliveryPersistError;
       if (run.cancelReason) diagnostics.cancel_reason = run.cancelReason;
       diagnostics.forced_cancel = terminalState === "cancelled" ? forced : (diagnostics.forced_cancel === true ? true : false);
       const usage = assembled.usage ?? (ok && isPlainObject(driverResult?.usage) ? driverResult.usage : null);
@@ -4028,6 +4129,19 @@ class ConductorCoreV2 {
         });
       }
       try {
+        const failure = v2Error(ERROR_CODES.INTERNAL_ERROR, "Failed to finalize the turn record.", {
+          details: { phase: "finalize", reason: "finalization_failed", cause: v2PlainError(error).code,
+            original_error: run.turn.error ?? null }
+        });
+        run.turn.error = run.record.last_error = failure;
+        run.turn.stop_reason = null;
+        run.turn.finished_at = run.turn.completed_at = this.#nowIso();
+        run.turn.diagnostics = {
+          ...run.turn.diagnostics, ...liveProgress(run), phase: "finalize", method: run.method,
+          error_code: failure.code, error_message: failure.message, error_class: failure.code,
+          reason: failure.details.reason, prompt_delivered: run.turn.prompt_delivered,
+          retry_safe: run.turn.prompt_delivered === false
+        };
         run.record.lifecycle_state = "failed";
         run.record.active_child = null;
         run.record.active_turn_id = null;
@@ -4036,7 +4150,7 @@ class ConductorCoreV2 {
         run.turn.outcome = "failed";
         this.#persist(run.record);
       } catch {
-        // Best effort finalization fallback.
+        run.turn.diagnostics.persistence_failed = true;
       }
       this.#activeRuns.delete(run.taskId);
       run.finalized = true;
@@ -4181,6 +4295,7 @@ class ConductorCoreV2 {
     const resolved = await this.#resolveNewAgent(args, cwd);
     const driverName = args.driver ?? resolved.driver;
     this.#validatePromptForDriver(prompt, driverName);
+    const started = performance.now();
     const now = this.#nowIso();
     const taskId = v2NewId("task");
     const turnId = v2NewId("turn");
@@ -4211,6 +4326,7 @@ class ConductorCoreV2 {
       });
     }
     const run = this.#createRun({
+      started,
       record,
       turn,
       driverName,
@@ -4329,6 +4445,7 @@ class ConductorCoreV2 {
     }
     this.#validatePromptForDriver(prompt, driverName);
     const launchPlan = this.#resolveStoredLaunch(record, record.cwd);
+    const started = performance.now();
     const now = this.#nowIso();
     let turnIndex = 1;
     for (const existingTurn of Array.isArray(record.turns) ? record.turns : []) {
@@ -4365,7 +4482,7 @@ class ConductorCoreV2 {
       output_text: "",
       tool_calls_summary: [],
       usage: null,
-      diagnostics: null
+      diagnostics: { phase: "spawn", prompt_delivered: false, elapsed_ms: 0, silent_for_ms: null, last_activity_at: null }
     };
     if (!Array.isArray(record.turns)) record.turns = [];
     record.turns.push(turn);
@@ -4385,6 +4502,7 @@ class ConductorCoreV2 {
     this.#persist(record);
     if (idempotencyKey !== null) store.rememberTurnIdempotency(taskId, idempotencyKey, turnId);
     const run = this.#createRun({
+      started,
       record,
       turn,
       driverName,
@@ -4450,7 +4568,7 @@ class ConductorCoreV2 {
     const response = {
       ok: true,
       timed_out: timedOut === true,
-      task: toTaskSummary(record),
+      task: { ...toTaskSummary(record), ...this.#progressSnapshot(record) },
       pending_permissions: pending
     };
     if (args.include_events === true) {
@@ -4482,7 +4600,7 @@ class ConductorCoreV2 {
     const store = await this.#ensureStore();
     if (args.task_id === undefined || args.list_history === true) {
       const tasks = store.listTasks({ limit: args.limit ?? 20 });
-      return { ok: true, tasks };
+      return { ok: true, tasks: tasks.map(task => ({ ...task, ...this.#progressSnapshot(task) })) };
     }
     const taskId = args.task_id;
     let record = store.getRecord(taskId);
@@ -4578,6 +4696,7 @@ class ConductorCoreV2 {
       task_id: args.task_id,
       request_id: args.request_id,
       applied: true,
+      ...this.#progressSnapshot(record),
       state,
       timed_out: timedOut,
       pending_permissions: pending,

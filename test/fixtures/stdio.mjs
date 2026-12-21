@@ -94,7 +94,7 @@ export function caseTest(name, fn) {
     const marker = (driver) => join(dir, driver + ".ready");
     const base = { command: process.execPath, cwd: dir, prompt: "hello", wait_ms: 8000 };
     function acp(scenario) {
-      const args = [agent, "--scenario", scenario];
+      const args = [agent, "--scenario", scenario, "--trace", join(dir, "acp.jsonl")];
       if (scenario !== "prompt-hang") return { ...base, args };
       return { ...base, args: [...args, "--ready", marker("acp")], wait_ms: 0 };
     }

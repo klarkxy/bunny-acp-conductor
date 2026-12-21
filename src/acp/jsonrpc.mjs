@@ -178,29 +178,30 @@ export class JsonRpcTransport {
     }
   }
 
-  _writeFrameAsync(message) {
-    return new Promise((resolve, reject) => {
+  async _writeFrameAsync(message, beforeWrite, checkDeadline) {
+    if (this._closed || this._output.destroyed || this._output.writableEnded) {
+      throw this._closedError(null, message.method);
+    }
+    let frame;
+    try {
+      frame = JSON.stringify(message) + "\n";
+    } catch {
+      throw new AcpError(createError(ERROR_CODES.PROTOCOL_ERROR,
+        "Failed to serialize an ACP protocol message.",
+        { retryable: false, details: { reason: "serialize_failed" } }));
+    }
+    checkDeadline();
+    if (typeof beforeWrite === "function") {
+      const ready = beforeWrite({ requestId: message.id, method: message.method });
+      if (ready?.then) await ready;
+      checkDeadline();
       if (this._closed || this._output.destroyed || this._output.writableEnded) {
-        reject(new AcpError(createError(
-          ERROR_CODES.PROCESS_EXITED,
-          "Cannot write to the external agent because the connection is closed.",
-          { retryable: false, details: { reason: "connection_closed" } }
-        )));
-        return;
+        throw this._closedError(null, message.method);
       }
-      let frame;
-      try {
-        frame = `${JSON.stringify(message)}\n`;
-      } catch {
-        reject(new AcpError(createError(
-          ERROR_CODES.PROTOCOL_ERROR,
-          "Failed to serialize an ACP protocol message.",
-          { retryable: false, details: { reason: "serialize_failed" } }
-        )));
-        return;
-      }
+    }
+    return new Promise((resolve, reject) => {
       let settled = false;
-      const finish = (error) => {
+      const finish = (error, writeThrew = false) => {
         if (settled) return;
         settled = true;
         if (error) {
@@ -211,6 +212,7 @@ export class JsonRpcTransport {
               retryable: false,
               details: {
                 reason: "write_failed",
+                ...(writeThrew ? { write_threw: true } : {}),
                 cause: typeof error?.code === "string" ? error.code : null
               }
             }
@@ -222,7 +224,7 @@ export class JsonRpcTransport {
       try {
         this._output.write(frame, (error) => finish(error ?? null));
       } catch (error) {
-        finish(error);
+        finish(error, true);
       }
     });
   }
@@ -288,20 +290,13 @@ export class JsonRpcTransport {
       }
     ));
     try {
-      if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
-        throw deadlineBeforeWriteError();
-      }
-      if (typeof beforeWrite === "function") {
-        await beforeWrite({ requestId: id, method });
-      }
-      if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) {
-        throw deadlineBeforeWriteError();
-      }
-      await this._writeFrameAsync(message);
+      await this._writeFrameAsync(message, beforeWrite, () => {
+        if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) throw deadlineBeforeWriteError();
+      });
     } catch (error) {
       if (pending.timer !== null) clearTimeout(pending.timer);
       this._pending.delete(id);
-      throw asAcpError(error);
+      throw error;
     }
     return { requestId: id, response };
   }

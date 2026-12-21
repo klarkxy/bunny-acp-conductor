@@ -1,3 +1,4 @@
+import { watchProcess } from "../drivers/process-diagnostics.mjs";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -226,6 +227,7 @@ export class AcpConnection {
       ));
     }
 
+    this._processWatcher = watchProcess(child, { tail: this._stderrTail, secrets: this._secrets });
     this._child = child;
     this.pid = Number.isInteger(child.pid) ? child.pid : null;
     ownedChildren.set(child, { pid: this.pid, platform });
@@ -251,10 +253,6 @@ export class AcpConnection {
         onClose: (error) => this._handleStreamClosed(error)
       });
 
-      child.stderr.on("data", (chunk) => {
-        this._stderrTail.push(chunk);
-      });
-      child.stderr.on("error", () => {});
       child.stdout.on("error", () => {});
       child.stdin.on("error", () => {});
 
@@ -506,7 +504,12 @@ export class AcpConnection {
     return () => this._exitListeners.delete(listener);
   }
 
-  _handleStreamClosed() {
+  collectDiagnostics() {
+    return this._processWatcher.collect();
+  }
+
+  async _handleStreamClosed(error) {
+    if (error?.details?.reason === "stdout_closed") await this.collectDiagnostics();
     // stdout ended or an oversized line was read: tear down the owned process tree.
     if (this._state === "closed" || this._state === "exiting" || this._pendingExit || this._closePromise || this._forceTerminating) return;
     try {

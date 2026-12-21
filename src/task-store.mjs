@@ -88,15 +88,10 @@ function normalizeError(value) {
   return value === undefined ? null : clone(value);
 }
 
-function deriveHydratedPromptDelivered(state, forcedCancel, diagnostics) {
-  if (diagnostics && [false, true, "unknown"].includes(diagnostics.prompt_delivered)) {
-    return diagnostics.prompt_delivered;
-  }
-  if (state === "completed") return true;
-  if (state === "cancelled") return forcedCancel === true ? "unknown" : true;
-  if (state === "failed") return true;
-  if (state === "interrupted" || state === "unknown") return "unknown";
-  return false;
+function deriveHydratedPromptDelivered(diagnostics) {
+  if (diagnostics?.prompt_delivered === false) return false;
+  if (diagnostics?.prompt_delivered === true && ["turn.started", "session/prompt.result"].includes(diagnostics.delivery_evidence)) return true;
+  return "unknown";
 }
 
 function deriveHydratedReason(state, diagnostics) {
@@ -117,7 +112,11 @@ function hydrateTurn(raw, index, taskId, externalSessionId) {
   const phase = phaseFromState(state);
   const diagnostics = isPlainObject(raw.diagnostics) ? clone(raw.diagnostics) : null;
   const forcedCancelFlag = raw.forced_cancel === true;
-  const promptDelivered = deriveHydratedPromptDelivered(state, forcedCancelFlag, diagnostics);
+  const promptDelivered = deriveHydratedPromptDelivered(diagnostics);
+  if (diagnostics && diagnostics.prompt_delivered !== promptDelivered) {
+    diagnostics.prompt_delivered = promptDelivered;
+    if (promptDelivered === "unknown") diagnostics.retry_safe = false;
+  }
   const turnIndex = Number.isInteger(raw.turn_index) ? raw.turn_index : index + 1;
   return {
     turn_id: raw.turn_id,
