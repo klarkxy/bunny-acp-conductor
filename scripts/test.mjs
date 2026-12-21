@@ -20,7 +20,18 @@ const valueOptions = [
 ];
 const options = Object.fromEntries(valueOptions.map(name => [name, { type: "string" }]));
 options.require = { type: "string", short: "r" };
-const { positionals } = parseArgs({ args, options, strict: false, allowPositionals: true });
+options.conditions = { type: "string", short: "C" };
+const switches = new Set([
+  "test-only", "test-force-exit", "test-update-snapshots", "experimental-test-coverage",
+  "watch", "watch-preserve-output", "enable-source-maps", "no-warnings", "trace-warnings"
+]);
+const { positionals, tokens } = parseArgs({ args, options, strict: false, tokens: true });
+for (const [index, token] of tokens.entries()) {
+  if (token.kind === "option" && token.value === undefined && !switches.has(token.name)
+      && tokens[index + 1]?.kind === "positional") {
+    throw new Error(`Ambiguous ${token.rawName}: use --option=value or place -- before test paths`);
+  }
+}
 if (!positionals.length) {
   const files = collect("test").sort();
   if (!files.length) throw new Error("No *.test.mjs files found under test/");

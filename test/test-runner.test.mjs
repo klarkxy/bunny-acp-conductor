@@ -20,6 +20,17 @@ test("explicit test file runs alone and preserves its exit status", (t) => {
   writeFileSync(join(cwd, "test", "selected.test.mjs"), 'console.log("selected-file")');
   writeFileSync(join(cwd, "test", "other.test.mjs"), 'throw Error("unexpected-file")');
   const runner = resolve("scripts/test.mjs");
+  mkdirSync(join(cwd, "test", "fixtures"));
+  writeFileSync(join(cwd, "test", "fixtures", "trap.mjs"), 'throw Error("fixture-executed")');
+  const conditions = run([runner, "--conditions", "development"], cwd);
+  assert.doesNotMatch(conditions.output, /fixture-executed/);
+  assert.match(conditions.output, /2 test files/);
+  assert.match(conditions.output, /unexpected-file/);
+  assert.equal(conditions.status, 1, conditions.output);
+  const ambiguous = run([runner, "--stack-trace-limit", "10"], cwd);
+  assert.equal(ambiguous.status, 1);
+  assert.match(ambiguous.output, /Ambiguous --stack-trace-limit/);
+  assert.doesNotMatch(ambiguous.output, /fixture-executed/);
   const selected = run([runner, "test/selected.test.mjs"], cwd);
   assert.equal(selected.status, 0, selected.output);
   assert.match(selected.output, /selected-file/);
