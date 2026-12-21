@@ -354,7 +354,7 @@ test("platform case sensitivity decides path containment", () => {
 });
 
 test("POSIX real filesystem: symlink plus .. and dangling symlink cannot escape path_prefixes", {
-  skip: process.platform === "win32"
+  skip: process.platform === "win32" && "requires POSIX symlink semantics"
 }, (t) => {
   const root = createTempDir("bac-perm-posix-");
   t.after(() => removeTempDir(root));

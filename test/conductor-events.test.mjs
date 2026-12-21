@@ -487,8 +487,9 @@ test("a late update written immediately after the prompt response is classified 
   assert.equal(status.last_event_seq, 1);
 });
 
-test("events stay in memory across runtime restart and config retention/truncation limits are applied", async (t) => {
+test("runtime restart clears in-memory events but preserves completed task status", async (t) => {
   const { root, workspace, dataDir } = setupRoot();
+  t.after(() => removeTempDir(root));
   writeConfig(dataDir, [makeFakeProfile(workspace, {
     profileId: "fake-acp",
     scenario: "events-rich",
@@ -516,7 +517,10 @@ test("events stay in memory across runtime restart and config retention/truncati
   const afterEvents = (await restarted.handlers.acp_list_events({ task_id: created.task_id, after_cursor: 0, limit: 500 })).events;
   assert.deepEqual(afterEvents, []);
   await restarted.close();
+});
 
+test("config retention/truncation limits are applied to new tasks", async (t) => {
+  const { root, workspace, dataDir } = setupRoot();
   writeConfig(dataDir, [makeFakeProfile(workspace, {
     profileId: "fake-acp",
     scenario: "large-event",
@@ -536,7 +540,7 @@ test("events stay in memory across runtime restart and config retention/truncati
     bunny_task_id: "task-large",
     idempotency_key: "large-create"
   }));
-  assert.equal(largeTask.ok, true);
+  assert.equal(largeTask.ok, true, JSON.stringify(largeTask));
   await waitTurnPhase(limited.store, largeTask.turn_id, "completed");
   const largePage = await limited.handlers.acp_list_events({ task_id: largeTask.task_id, after_cursor: 0, limit: 10 });
   assert.equal(largePage.ok, true);

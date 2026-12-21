@@ -1122,28 +1122,73 @@ test("process exit convergence waits for trailing stdout responses and stderr af
   }
 });
 
+test("stream drain fallback finalizes exit without EOF on either pipe", async () => {
+  const tempDir = createTempDir();
+  const child = createFakeChild();
+  const connection = launchAcpConnection({
+    profile: makeFakeProfile(tempDir), cwd: tempDir,
+    spawnImpl: () => child, exitStreamDrainMs: 80
+  });
+  try {
+    child.emit("spawn");
+    const exitedAt = performance.now();
+    child.emit("exit", 0, null);
+    assert.equal(connection.state, "exiting");
+    assert.equal(connection.exitInfo, null);
+    await waitFor(() => connection.exitInfo !== null, { timeoutMs: 1000, description: "drain timeout without EOF" });
+    assert.ok(performance.now() - exitedAt < 400, "drain exceeded 400 ms without EOF");
+    assert.equal(connection.exitInfo.kind, "exit");
+    assert.equal(connection.exitInfo.code, 0);
+  } finally {
+    child.stdout.end();
+    child.stderr.end();
+    await connection.close();
+    removeTempDir(tempDir);
+  }
+});
+
 test("stream drain fallback converges when a grandchild keeps stdout and stderr open", { timeout: 5000 }, async () => {
   const tempDir = createTempDir();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  let deadline;
+  let expired = false;
   let adapter = null;
   try {
-    const started = Date.now();
+    let exited = false;
     adapter = await connectAcpAgent({
       profile: makeFakeProfile(tempDir, { scenario: "grandchild-holds-pipes" }),
+      spawnImpl(...args) {
+        const child = spawn(...args);
+        // Windows can deliver EOF before the grandchild exits. Hold both forwarding streams open.
+        child.stdout = child.stdout.pipe(stdout, { end: false });
+        child.stderr = child.stderr.pipe(stderr, { end: false });
+        child.once("exit", () => {
+          exited = true;
+          deadline = setTimeout(() => { expired = true; }, 400);
+        });
+        return child;
+      },
       cwd: tempDir,
       requestTimeoutMs: 2000,
       initializeTimeoutMs: 2000,
       exitStreamDrainMs: 80
     });
     assert.equal(adapter.protocolVersion, 1);
+    adapter.connection.onExit(() => clearTimeout(deadline));
     await waitFor(() => adapter.connection.exitInfo !== null, {
       timeoutMs: 1200,
       description: "grandchild pipe fallback convergence"
     });
     assert.equal(adapter.connection.exitInfo.kind, "exit");
     assert.equal(adapter.connection.exitInfo.code, 0);
-    assert.ok(Date.now() - started < 1000);
+    assert.equal(exited, true);
+    assert.equal(expired, false, "drain exceeded 400 ms with inherited pipes");
     await adapter.shutdown();
   } finally {
+    clearTimeout(deadline);
+    stdout.destroy();
+    stderr.destroy();
     await closeSafely(adapter);
     removeTempDir(tempDir);
   }
@@ -1445,7 +1490,7 @@ test("AcpConnection forwards plan spawnOptions to spawnImpl for Windows cmd wrap
   }
 });
 
-test("AcpConnection starts a discovered generic .cmd agent from a spaced path through production spawn options", { skip: process.platform !== "win32" }, async () => {
+test("AcpConnection starts a discovered generic .cmd agent from a spaced path through production spawn options", { skip: process.platform !== "win32" && "requires Windows command wrappers" }, async () => {
   const tempDir = createTempDir();
   const trace = path.join(tempDir, "trace.jsonl");
   let adapter = null;
@@ -1501,7 +1546,7 @@ test("AcpConnection starts a discovered generic .cmd agent from a spaced path th
   }
 });
 
-test("AcpConnection keeps npm .cmd shims launching node directly", { skip: process.platform !== "win32" }, async () => {
+test("AcpConnection keeps npm .cmd shims launching node directly", { skip: process.platform !== "win32" && "requires Windows command wrappers" }, async () => {
   const tempDir = createTempDir();
   const trace = path.join(tempDir, "trace.jsonl");
   let adapter = null;

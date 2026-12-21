@@ -9,7 +9,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=1",
+    "test": "node scripts/test.mjs",
+    "test:regressions": "node --test --test-concurrency=1 test/dispatch.regression.mjs",
     "validate:package": "node scripts/validate-package.mjs"
   }
 }

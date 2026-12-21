@@ -566,6 +566,14 @@ async function handleMessage(message) {
       return;
     }
     if (scenario === "prompt-hang") {
+      const ready = argValue("--ready");
+      if (ready) {
+        fs.writeFileSync(ready + ".tmp", String(process.pid));
+        fs.renameSync(ready + ".tmp", ready);
+        setInterval(() => {
+          if (fs.existsSync(ready + ".stop") || !fs.existsSync(ready)) process.exit(4);
+        }, 50).unref();
+      }
       await new Promise(() => {});
       return;
     }
