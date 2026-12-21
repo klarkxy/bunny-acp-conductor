@@ -331,6 +331,23 @@ function initializeResponse() {
   };
 }
 
+function scopeBatch(...frames) {
+  process.stdout.write(frames.map(frame => JSON.stringify({ jsonrpc: "2.0", ...frame })).join("\n") + "\n");
+}
+
+function scopeFrames(sessionId) {
+  const update = data => ({ method: "session/update", params: { sessionId, update: data } });
+  return {
+    text: text => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }),
+    tool: toolCallId => update({ sessionUpdate: "tool_call", toolCallId, kind: "execute", status: "in_progress" }),
+    usage: used => update({ sessionUpdate: "usage_update", used, size: 100 }),
+    permission: id => requestMessage("session/request_permission", {
+      sessionId, toolCall: { toolCallId: "call-" + id, kind: "execute", title: "Run " + id },
+      options: [{ optionId: "once", name: "Allow once", kind: "allow_once" }]
+    }, id)
+  };
+}
+
 async function handleMessage(message) {
   trace({ direction: "received", message });
   if (!message || typeof message !== "object" || typeof message.method !== "string") {
@@ -398,7 +415,7 @@ async function handleMessage(message) {
     }
     sessionCwd = typeof params?.cwd === "string" ? params.cwd : "";
     sessionCounter += 1;
-    const sessionId = uniqueSessions ? `fake-session-${process.pid}-${sessionCounter}` : `fake-session-${sessionCounter}`;
+    const sessionId = argValue("--session-id") ?? (uniqueSessions ? `fake-session-${process.pid}-${sessionCounter}` : `fake-session-${sessionCounter}`);
     knownSessions.add(sessionId);
     if (scenario === "combined-session-new-update") {
       process.stdout.write(
@@ -446,6 +463,15 @@ async function handleMessage(message) {
     if (scenario === "load-no-response") return;
     const sessionId = params?.sessionId;
     knownSessions.add(sessionId);
+    if (scenario === "prompt-scopes") {
+      const local = scopeFrames(sessionId);
+      const replay = registerClientRequest(910);
+      const late = registerClientRequest(911);
+      scopeBatch(local.text("replayed"), local.tool("historical"), local.usage(90), local.permission(910),
+        { id, result: {} }, local.text("between"), local.permission(911));
+      await Promise.all([replay, late]);
+      return;
+    }
     notify("session/update", {
       sessionId,
       update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "replayed" } }
@@ -486,6 +512,24 @@ async function handleMessage(message) {
 
   if (method === "session/prompt") {
     const activeSessionId = params?.sessionId;
+    if (scenario === "prompt-scopes") {
+      const local = scopeFrames(activeSessionId);
+      if (params.prompt[0].text === "hello") {
+        scopeBatch(local.text("first"), { id, result: { stopReason: "end_turn" } });
+        return;
+      }
+      const other = scopeFrames(params.prompt[0].text);
+      const wrong = registerClientRequest(912);
+      scopeBatch(other.text("foreign"), other.tool("foreign"), other.usage(91), other.permission(912));
+      await wrong;
+      const approval = registerClientRequest(913);
+      scopeBatch(local.text(activeSessionId), local.tool("call-913"), local.permission(913));
+      await approval;
+      const usage = args.includes("--omit-usage") ? [] : [local.usage(7)];
+      scopeBatch(...usage, local.text(" tail"), { id, result: { stopReason: "end_turn" } },
+        local.text("late"), local.tool("late"), local.usage(92), local.permission(914));
+      return;
+    }
     if (scenario === "e2e-multi-turn") {
       promptCounter += 1;
       const secret = process.env.E2E_MARKER_VALUE ?? "";
