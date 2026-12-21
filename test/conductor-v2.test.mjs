@@ -95,6 +95,131 @@ function codexWrapperSource() {
   ].join(LF);
 }
 
+function gatedCodex(t) {
+  const root = tempDir(t);
+  const dataDir = path.join(root, "data");
+  const bin = path.join(root, "bin");
+  const trace = path.join(root, "trace.jsonl");
+  installFakeCli(bin, "codex",
+    'const root = ' + JSON.stringify(root) + ';\n' +
+    fs.readFileSync(path.join(ROOT, "test/fixtures/gated-codex.mjs"), "utf8"));
+  const runtime = createConductorRuntime({
+    dataDir, env: isolatedEnv({ PATH: bin }), logger: silentLogger, probeTimeoutMs: 15000, cacheTtlMs: 0
+  });
+  const release = (name) => fs.writeFileSync(path.join(root, name), "ok");
+  t.after(() => runtime.close());
+  const events = () => readJsonLines(trace);
+  async function waitFor(event) {
+    const deadline = Date.now() + 8000;
+    while (!events().some((entry) => entry.event === event)) {
+      assert.ok(Date.now() < deadline, "Timed out waiting for " + event);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  const request = { agent_id: "codex", cwd: root, prompt: "first", metadata: { idempotency_key: "private-key-45" }, wait_ms: 8000 };
+  return { runtime, request, dataDir, dispatch: runtime.handlers.acp_dispatch, release, events, waitFor };
+}
+
+test("idempotency: 20 callers share one slow discovery and execution with independent budgets", async (t) => {
+  const { runtime, request, dispatch, waitFor, release, events, dataDir } = gatedCodex(t);
+  const calls = Array.from({ length: 20 }, (_, i) => dispatch({
+    ...request, wait_ms: i === 0 ? 0 : 8000 + i, max_chars: i === 1 ? 2 : 100
+  }));
+  await waitFor("probe");
+  const conflict = await dispatch({ ...request, prompt: "different", wait_ms: 0 });
+  assert.equal(conflict.error?.code, "idempotency_conflict");
+  release("discover");
+  const first = await calls[0];
+  assert.ok(first.task_id && first.turn_id, JSON.stringify(first));
+  assert.ok(["starting", "running"].includes(first.state));
+  await waitFor("prompt");
+  release("finish");
+  const replies = await Promise.all(calls);
+  for (const [i, reply] of replies.entries()) {
+    assert.equal(reply.task_id, first.task_id);
+    assert.equal(reply.turn_id, first.turn_id);
+    if (i === 0) continue;
+    assert.equal(reply.state, "completed");
+    assert.equal(reply.output_text, i === 1 ? "fi" : "first");
+    assert.equal(reply.truncated, i === 1);
+  }
+  assert.deepEqual(events().map(({ event }) => event), ["probe", "start", "prompt"]);
+  assert.equal(events()[2].text, "first");
+  assert.equal((await runtime.handlers.acp_inspect({ list_history: true })).tasks.length, 1);
+  const history = fs.readFileSync(path.join(dataDir, "tasks", first.task_id + ".json"), "utf8");
+  assert.doesNotMatch(history, /private-key-45/);
+});
+
+test("idempotency: follow-up retries precede busy and replay the original output after later turns", async (t) => {
+  const { request, dispatch, release, events } = gatedCodex(t);
+  release("discover");
+  release("finish");
+  const first = await dispatch(request);
+  assert.equal(first.state, "completed", JSON.stringify(first));
+  for (const change of [{ model: "other" }, { mode: "other" }, { permission_mode: "readonly" },
+    { agent_id: "opencode" }, { cwd: path.join(request.cwd, "bin") }, { mcp_servers: [{ name: "local", command: "node", args: [] }] }]) {
+    const reply = await dispatch({ ...request, ...change });
+    assert.equal(reply.error?.code, "idempotency_conflict", JSON.stringify({ change, reply }));
+  }
+  const next = { task_id: first.task_id, prompt: "second", metadata: request.metadata, wait_ms: 0 };
+  const started = await dispatch(next);
+  assert.ok(started.turn_id);
+  assert.notEqual(started.turn_id, first.turn_id);
+  const conflict = await dispatch({ ...next, prompt: "changed" });
+  assert.equal(conflict.error?.code, "idempotency_conflict");
+  const second = await dispatch({ ...next, wait_ms: 8000 });
+  assert.equal(second.turn_id, started.turn_id);
+  assert.equal(second.state, "completed");
+  assert.equal(second.output_text, "second");
+  const third = await dispatch({ task_id: first.task_id, prompt: "third", wait_ms: 8000 });
+  assert.equal(third.output_text, "third");
+  for (const [args, original] of [[request, first], [next, second]]) {
+    const replay = await dispatch(args);
+    assert.equal(replay.turn_id, original.turn_id);
+    assert.equal(replay.output_text, original.output_text);
+    assert.equal(replay.state, "completed");
+  }
+  assert.deepEqual(events().filter(({ event }) => event === "prompt").map(({ text }) => text), ["first", "second", "third"]);
+});
+
+test("idempotency: failed discovery permits retry of the same request", async (t) => {
+  const { request, dispatch, release, events } = gatedCodex(t);
+  release("discover");
+  release("finish");
+  release("fail-once");
+  assert.equal((await dispatch(request)).error?.code, "agent_not_available");
+  assert.equal((await dispatch(request)).output_text, "first");
+  assert.deepEqual(events().map(({ event }) => event), ["probe", "probe", "start", "prompt"]);
+});
+
+test("idempotency: a different key completes while discovery is blocked", async (t) => {
+  const { request, dispatch, release, waitFor } = gatedCodex(t);
+  const slow = dispatch(request);
+  await waitFor("probe");
+  const fast = await dispatch({ command: process.execPath, args: [FAKE_AGENT, "--scenario", "normal"],
+    cwd: request.cwd, prompt: "other", metadata: { idempotency_key: "other" }, wait_ms: 8000 });
+  assert.equal(fast.state, "completed", JSON.stringify(fast));
+  release("discover");
+  release("finish");
+  assert.equal((await slow).state, "completed");
+});
+
+test("idempotency: close releases both callers before discovery finishes", { timeout: 12000 }, async (t) => {
+  const { runtime, request, dispatch, waitFor, events, release, dataDir } = gatedCodex(t);
+  const pending = Promise.all([dispatch(request), dispatch(request)]);
+  await waitFor("probe");
+  await runtime.close();
+  for (const reply of await pending) assert.equal(reply.error?.details?.reason, "runtime_closing");
+  release("discover");
+  const deadline = Date.now() + 5000;
+  while (!fs.existsSync(path.join(dataDir, "discovery-cache.json"))) {
+    assert.ok(Date.now() < deadline, "Discovery did not finish after close");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(events().map(({ event }) => event), ["probe"]);
+  assert.deepEqual(fs.readdirSync(path.join(dataDir, "tasks")), []);
+});
+
 function readJsonLines(filePath) {
   if (!fs.existsSync(filePath)) return [];
   return fs.readFileSync(filePath, "utf8")
