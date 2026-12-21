@@ -73,3 +73,39 @@ caseTest("concurrent ACP turns isolate replay, permissions and same-write respon
     }
   }
 });
+
+caseTest("session/new binds same-write setup updates before prompt", async ({ start, acp }) => {
+  const server = await start();
+  const first = await server.dispatch(acp("combined-session-new-update"));
+  assert.equal(first.state, "completed");
+  const detail = await server.send("inspect", { task_id: first.task_id, include_events: true });
+  const setup = detail.events.events.find(event => event.kind === "available_commands_update");
+  assert.ok(setup);
+  assert.equal(setup.replay, false);
+  assert.equal(setup.late, true);
+  assert.equal(setup.turn_id, null);
+});
+
+caseTest("cancelling replay drain records an undelivered prompt", async ({ start, acp, dir }) => {
+  const server = await start();
+  const args = acp("prompt-scopes");
+  const trace = join(dir, "drain.jsonl");
+  args.args.push("--keep-draining", "--trace", trace);
+  const { task_id } = await server.dispatch(args);
+  await server.dispatch({ task_id, prompt: "again", wait_ms: 0 });
+  const deadline = Date.now() + 8000;
+  let detail;
+  do {
+    detail = await server.send("inspect", { task_id, include_events: true, wait_ms: 100, limit: 100 });
+    assert.ok(Date.now() < deadline, "expected drain before prompt");
+  } while (!detail.events.events.some(event => event.payload.content?.text === "draining"));
+  assert.equal((await server.send("cancel", { task_id })).accepted, true);
+  do {
+    detail = await server.send("inspect", { task_id, wait_ms: 200 });
+    assert.ok(Date.now() < deadline, "expected cancellation to settle");
+  } while (!detail.result.final);
+  assert.equal(detail.task.state, "cancelled");
+  const sent = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line).message);
+  assert.equal(sent.filter(message => message.method === "session/prompt").length, 1);
+  assert.equal(history(dir, task_id)[1].diagnostics.prompt_delivered, false);
+});

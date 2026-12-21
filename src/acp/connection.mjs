@@ -431,7 +431,7 @@ export class AcpConnection {
     return this.request(
       "session/new",
       { cwd: sessionCwd, mcpServers },
-      { phase: "session_new", ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
+      { phase: "session_new", onSyncResult: opts.onSyncResult, ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
     );
   }
 

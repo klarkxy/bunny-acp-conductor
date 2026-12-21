@@ -469,6 +469,9 @@ async function handleMessage(message) {
       const late = registerClientRequest(911);
       scopeBatch(local.text("replayed"), local.tool("historical"), local.usage(90), local.permission(910),
         { id, result: {} }, local.text("between"), local.permission(911));
+      if (args.includes("--keep-draining")) {
+        setInterval(() => scopeBatch(local.text("draining")), 15).unref();
+      }
       await Promise.all([replay, late]);
       return;
     }

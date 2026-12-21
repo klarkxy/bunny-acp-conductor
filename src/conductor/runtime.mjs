@@ -3934,6 +3934,7 @@ class ConductorCoreV2 {
       }
       let promptDelivered;
       if (terminalState === "completed" || terminalState === "failed") promptDelivered = true;
+      else if (terminalState === "cancelled" && driverResult?.diagnostics?.prompt_delivered === false) promptDelivered = false;
       else if (terminalState === "cancelled") promptDelivered = forced ? "unknown" : true;
       else promptDelivered = "unknown";
       let reason = null;

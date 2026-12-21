@@ -282,14 +282,20 @@ export class AcpDriver {
       const blocks = normalizePromptBlocks(promptBlocks, capabilities?.promptCapabilities ?? {});
 
       if (!resumed) {
-        const newResult = await connection.newSession({ cwd, mcpServers: servers });
-        if (!isPlainObject(newResult) || typeof newResult.sessionId !== "string" || newResult.sessionId.length === 0) {
+        await connection.newSession({
+          cwd, mcpServers: servers,
+          onSyncResult: ({ ok, result }) => {
+            if (ok && isPlainObject(result) && typeof result.sessionId === "string" && result.sessionId.length > 0) {
+              run.sessionId = result.sessionId;
+            }
+          }
+        });
+        if (!run.sessionId) {
           throw driverError(ERROR_CODES.PROTOCOL_ERROR, "External agent returned an invalid session/new result: sessionId must be a non-empty string.", {
             phase: "session_new",
             reason: "invalid_session_id"
           });
         }
-        run.sessionId = newResult.sessionId;
         emitSessionId(run.sessionId);
       } else {
         run.phase = "load";
@@ -365,6 +371,7 @@ export class AcpDriver {
       }
 
       run.activeToolCalls.clear();
+      if (run.cancelRequested) diagnostics.prompt_delivered = false;
       run.phase = run.cancelRequested ? "finished" : "prompt";
       const prompt = run.cancelRequested
         ? Promise.resolve({ stopReason: "cancelled" })
