@@ -128,7 +128,7 @@ export async function terminateProcessTree(pid, {
   confirmTimeoutMs = FORCE_TERMINATE_CONFIRM_MS,
   probe = createDefaultProcessProbe(),
   processGroup = platform !== "win32",
-  allowPidFallback = true,
+  confirmPidFallback = null,
   logger = null
 } = {}) {
   const startedAt = Date.now();
@@ -181,7 +181,8 @@ export async function terminateProcessTree(pid, {
         method = "taskkill_tree_failed";
       }
     }
-    if (allowPidFallback && !rootGone(validPid ? pid : null, child, probe)) {
+    if (!rootGone(validPid ? pid : null, child, probe) &&
+        (!confirmPidFallback || await confirmPidFallback())) {
       let fallback = false;
       if (validPid) fallback = tryKillPid(pid, "SIGKILL", platform) || fallback;
       try {

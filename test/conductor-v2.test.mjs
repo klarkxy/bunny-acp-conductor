@@ -635,3 +635,42 @@ test("acp_cancel settles pending permissions, stays cancelling until terminal an
   assert.equal(terminalAgain.accepted, false);
   assert.equal(terminalAgain.already_terminal, true);
 });
+
+test("dispatch and inspect retain local output when both terminal commits fail", async (t) => {
+  const dataDir = tempDir(t);
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(() => runtime.close());
+  const rename = fs.renameSync;
+  const attempts = [];
+  let before;
+  t.mock.method(fs, "renameSync", (src, dest) => {
+    if (path.dirname(dest) === path.join(dataDir, "tasks")) {
+      const doc = JSON.parse(fs.readFileSync(src, "utf8"));
+      if (TERMINAL.has(doc.lifecycle_state)) {
+        attempts.push(doc.lifecycle_state);
+        before ??= fs.readFileSync(dest, "utf8");
+        throw Object.assign(new Error("injected write failure"), { code: "EIO" });
+      }
+    }
+    return rename(src, dest);
+  });
+  const sent = await runtime.handlers.acp_dispatch({
+    command: process.execPath, args: [FAKE_AGENT, "--scenario", "normal"], driver: "acp",
+    cwd: dataDir, prompt: "hello", wait_ms: 8000
+  });
+  assert.deepEqual(attempts, ["completed", "failed"]);
+  assert.equal(sent.state, "failed");
+  assert.equal(sent.error.code, "task_persist_failed");
+  assert.match(sent.output_text, /hello from fake agent/);
+  const detail = await runtime.handlers.acp_inspect({ task_id: sent.task_id, wait_ms: 1000 });
+  assert.equal(detail.task.state, "failed");
+  assert.equal(detail.timed_out, false);
+  assert.equal(detail.result.final, true);
+  assert.equal(detail.result.error.code, "task_persist_failed");
+  assert.equal(detail.result.output_text, sent.output_text);
+  sent.error.code = "mutated";
+  const history = await runtime.handlers.acp_inspect({ list_history: true });
+  assert.equal(history.tasks[0].state, "failed");
+  assert.equal(history.tasks[0].last_error.code, "task_persist_failed");
+  assert.equal(fs.readFileSync(path.join(dataDir, "tasks", sent.task_id + ".json"), "utf8"), before);
+});

@@ -3049,6 +3049,7 @@ class ConductorCoreV2 {
   #closeRequested = false;
   #background = new Set();
   #activeRuns = new Map();
+  #uncommittedFinals = new Map();
   #coordinator = new PermissionCoordinator();
   #resolvedDataDir = null;
 
@@ -3352,7 +3353,13 @@ class ConductorCoreV2 {
     };
   }
 
+  #readOutcome(record) {
+    const local = this.#uncommittedFinals.get(record.task_id);
+    return local && local.latest_turn_id === record.latest_turn_id ? structuredClone(local) : record;
+  }
+
   #buildDispatchSnapshot(record, { maxChars = 32000 } = {}) {
+    record = this.#readOutcome(record);
     const state = record.lifecycle_state;
     const turn = this.#latestTurn(record);
     const pending = this.#coordinator.listPending(record.task_id);
@@ -4057,9 +4064,16 @@ class ConductorCoreV2 {
         run.turn.state = "failed";
         run.turn.phase = "failed";
         run.turn.outcome = "failed";
+        run.turn.stop_reason = null;
+        run.turn.error = run.record.last_error = {
+          code: "task_persist_failed", message: "Could not save the final turn result.", retryable: false, details: {}
+        };
         this.#persist(run.record);
-      } catch {
-        // Best effort finalization fallback.
+      } catch (fallbackError) {
+        this.#uncommittedFinals.set(run.taskId, structuredClone(run.record));
+        this.#logger?.warn?.("v2_terminal_persist_failed", {
+          task_id: run.taskId, error_code: v2PlainError(fallbackError).code, count: 1
+        });
       }
       this.#activeRuns.delete(run.taskId);
       run.finalized = true;
@@ -4500,7 +4514,10 @@ class ConductorCoreV2 {
     this.#assertOpen();
     const store = await this.#ensureStore();
     if (args.task_id === undefined || args.list_history === true) {
-      const tasks = store.listTasks({ limit: args.limit ?? 20 });
+      const tasks = store.listTasks({ limit: args.limit ?? 20 }).map((task) => {
+        const outcome = this.#readOutcome(task);
+        return outcome === task ? task : toTaskSummary(outcome);
+      });
       return { ok: true, tasks };
     }
     const taskId = args.task_id;
@@ -4511,6 +4528,7 @@ class ConductorCoreV2 {
         details: { task_id: taskId }
       });
     }
+    record = this.#readOutcome(record);
     const waitMs = args.wait_ms ?? 0;
     if (waitMs <= 0 || v2TerminalPhase(record.lifecycle_state) || record.lifecycle_state === "waiting_permission") {
       return this.#buildInspectDetail(record, args, false);
@@ -4548,7 +4566,7 @@ class ConductorCoreV2 {
       }
     }
     record = store.getRecord(taskId) ?? record;
-    return this.#buildInspectDetail(record, args, timedOut);
+    return this.#buildInspectDetail(this.#readOutcome(record), args, timedOut);
   }
 
   async #respondPermission(args) {
@@ -4592,6 +4610,7 @@ class ConductorCoreV2 {
         partial_output_text: ""
       };
     }
+    record = this.#readOutcome(record);
     const state = record.lifecycle_state;
     const pending = this.#coordinator.listPending(args.task_id);
     const base = {

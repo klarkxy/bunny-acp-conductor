@@ -1102,7 +1102,12 @@ export class TaskStore {
     if (checked === "gone") return { pid, terminated: false, confirmed: true };
     if (checked !== "matching") return false;
     const result = await terminateProcessTree(pid, {
-      platform: process.platform, processGroup: process.platform !== "win32", allowPidFallback: false,
+      platform: process.platform, processGroup: process.platform !== "win32",
+      confirmPidFallback: async () => {
+        if (await observeProcessIncarnation(child, this.#probe) !== "matching") return false;
+        this.#locked(record, () => {});
+        return true;
+      },
       confirmTimeoutMs: FORCE_TERMINATE_CONFIRM_MS, logger: this.#logger
     });
     if (result.confirmed !== true || await observeProcessIncarnation(child, this.#probe) !== "gone") return false;
