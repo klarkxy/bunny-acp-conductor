@@ -390,6 +390,10 @@ export class CodexDriver {
     const failStream = (reason, error) => {
       if (error?.name === "MessageTooLargeError") reason = "message_too_large";
       if (run.settled || run.cancelRequested) return;
+      if (run.turn.failure) {
+        diagnostics.stream_error ??= reason;
+        return;
+      }
       run.settled = true;
       const message = reason === "message_too_large" ? error.message : "Failed to read Codex output.";
       run.rejectResult(driverError(ERROR_CODES.AGENT_ERROR, message, {
@@ -437,8 +441,9 @@ export class CodexDriver {
       drainTimer = setTimeout(() => {
         const { code = null, signal = null } = run.exitInfo ?? {};
         if (run.settled || run.cancelRequested) return;
-        if (run.turn.failure || (run.turn.completed && !run.exitInfo)) {
-          if (!run.exitInfo) diagnostics.exit_timeout = true;
+        if (run.turn.failure || run.turn.completed) {
+          if (run.exitInfo) diagnostics.drain_timeout = true;
+          else diagnostics.exit_timeout = true;
           finishTurn(code, signal);
           if (!run.exitInfo) void this.close();
           return;
@@ -495,7 +500,10 @@ export class CodexDriver {
         exit_code: code,
         signal,
         stderr_summary: summary,
-        warnings: run.turn.warnings
+        warnings: run.turn.warnings,
+        ...(diagnostics.stream_error && { stream_error: diagnostics.stream_error }),
+        ...(diagnostics.drain_timeout && { drain_timeout: true }),
+        ...(diagnostics.exit_timeout && { exit_timeout: true })
       }));
     };
 
