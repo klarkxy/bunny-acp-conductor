@@ -61,5 +61,6 @@ test("orphan cleanup stops the live fixture and reports forced shutdown", () => 
   const result = run(["test/fixtures/orphan-cleanup.mjs"], process.cwd());
   assert.equal(result.status, 1, result.output);
   assert.match(result.output, /Fixture required forced shutdown/);
+  assert.doesNotMatch(result.output, /Fixture still running/);
   assert.match(result.output, /cleanup-confirmed/);
 });
