@@ -114,7 +114,7 @@ export class AcpDriver {
     const emitUpdate = (event) => {
       if (typeof onSessionUpdate !== "function") return;
       try {
-        onSessionUpdate(event);
+        onSessionUpdate({ replay: false, late: false, ...event });
       } catch (error) {
         if (this._logger && typeof this._logger.warn === "function") {
           this._logger.warn("driver_session_update_listener_error", {
@@ -139,6 +139,8 @@ export class AcpDriver {
     const run = {
       connection: null,
       sessionId: resumed ? externalSessionId : null,
+      phase: "setup",
+      observedUpdates: 0,
       settled: false,
       cancelRequested: false,
       cancelPromise: null,
@@ -156,6 +158,10 @@ export class AcpDriver {
     this._activeRun = run;
 
     let connection;
+    const finishPrompt = () => {
+      run.phase = "finished";
+      for (const pending of run.pendingPermissions) pending.cancel();
+    };
     try {
       connection = new AcpConnection({
         launchPlan: this._launchPlan,
@@ -187,10 +193,27 @@ export class AcpDriver {
       this._connection = connection;
       run.connection = connection;
 
+      // Each turn owns a fresh connection. ACP updates have no prompt id, so
+      // classify them on receipt, before the next line can close the prompt.
+      const ownsSession = (params) => {
+        if (this._activeRun !== run || this._connection !== connection || this._closed) return false;
+        if (run.sessionId && params?.sessionId === run.sessionId) return true;
+        connection.reportProtocolIssue("unknown_session_update", "Unbound ACP session frame", {
+          onceKey: "unknown_session_update"
+        });
+        return false;
+      };
+      const promptActive = () => run.phase === "prompt" && !run.cancelRequested && !this._closed;
+
       connection.setNotificationHandler((method, params) => {
-        if (method !== "session/update") return;
-        const update = isPlainObject(params) ? params.update : undefined;
-        const normalized = normalizeSessionUpdate(update);
+        if (method !== "session/update" || !ownsSession(params)) return;
+        run.observedUpdates += 1;
+        const normalized = normalizeSessionUpdate(params.update);
+        if (!promptActive()) {
+          const replay = run.phase === "load";
+          emitUpdate({ ...normalized, replay, late: !replay });
+          return;
+        }
         if (normalized.type === "tool_call" && isPlainObject(normalized.payload)) {
           const id = normalized.payload.toolCallId;
           if (typeof id === "string" && id.length > 0 && !["completed", "failed", "cancelled"].includes(normalized.payload.status)) {
@@ -205,7 +228,7 @@ export class AcpDriver {
         emitUpdate(normalized);
       });
 
-      connection.setRequestHandler(async (method, params) => {
+      connection.setRequestHandler(async (method, params, context) => {
         if (method !== "session/request_permission") {
           return {
             error: {
@@ -214,9 +237,9 @@ export class AcpDriver {
             }
           };
         }
-        if (run.cancelRequested) return { result: { outcome: { outcome: "cancelled" } } };
-        if (typeof onPermissionRequest !== "function") {
-          return { result: { outcome: { outcome: "cancelled" } } };
+        if (!ownsSession(params) || !promptActive() || typeof onPermissionRequest !== "function") {
+          context.respondResult({ outcome: { outcome: "cancelled" } });
+          return;
         }
         let cancelPending = null;
         const pending = {
@@ -230,10 +253,10 @@ export class AcpDriver {
         run.pendingPermissions.add(pending);
         try {
           const outcome = await Promise.race([
-            Promise.resolve().then(() => onPermissionRequest(params)),
+            Promise.resolve().then(() => promptActive() ? onPermissionRequest(params) : { outcome: "cancelled" }),
             cancelPromise
           ]);
-          if (run.cancelRequested) return { result: { outcome: { outcome: "cancelled" } } };
+          if (!promptActive()) return { result: { outcome: { outcome: "cancelled" } } };
           return { result: { outcome: normalizePermissionOutcome(outcome) } };
         } catch (error) {
           if (this._logger && typeof this._logger.warn === "function") {
@@ -269,8 +292,25 @@ export class AcpDriver {
         run.sessionId = newResult.sessionId;
         emitSessionId(run.sessionId);
       } else {
+        run.phase = "load";
         try {
-          await connection.loadSession({ sessionId: externalSessionId, cwd, mcpServers: servers });
+          await connection.loadSession({
+            sessionId: externalSessionId, cwd, mcpServers: servers,
+            onSyncResult: () => { run.phase = "draining"; }
+          });
+          // Delivery is synchronous. Wait for a quiet interval after the last
+          // observed update, bounded even if the agent keeps replaying history.
+          const deadline = Date.now() + 5000;
+          while (!run.cancelRequested) {
+            const observed = run.observedUpdates;
+            await new Promise((resolve) => setTimeout(resolve, 80));
+            if (observed === run.observedUpdates) break;
+            if (Date.now() >= deadline) {
+              throw driverError(ERROR_CODES.SESSION_SETUP_FAILED, "Session replay did not drain.", {
+                phase: "session_load", reason: "replay_drain_timeout"
+              });
+            }
+          }
         } catch (error) {
           if (isMethodNotFound(error)) {
             throw driverError("session_resume_unsupported", `External agent does not support restoring session ${externalSessionId} through session/load.`, {
@@ -283,6 +323,8 @@ export class AcpDriver {
             });
           }
           throw asAcpError(error);
+        } finally {
+          run.phase = "setup";
         }
       }
 
@@ -322,11 +364,16 @@ export class AcpDriver {
         }
       }
 
-      connection.request(
-        "session/prompt",
-        { sessionId: run.sessionId, prompt: blocks },
-        { phase: "turn_running", timeoutMs: null }
-      ).then((result) => {
+      run.activeToolCalls.clear();
+      run.phase = run.cancelRequested ? "finished" : "prompt";
+      const prompt = run.cancelRequested
+        ? Promise.resolve({ stopReason: "cancelled" })
+        : connection.request(
+          "session/prompt",
+          { sessionId: run.sessionId, prompt: blocks },
+          { phase: "turn_running", timeoutMs: null, onSyncResult: finishPrompt }
+        );
+      prompt.then((result) => {
         if (run.promptOutcome === null) {
           run.promptOutcome = { ok: true, result };
           run.promptSettledResolve(run.promptOutcome);
@@ -389,6 +436,7 @@ export class AcpDriver {
       }
       throw asAcpError(error);
     } finally {
+      finishPrompt();
       run.settled = true;
       if (this._activeRun === run) this._activeRun = null;
     }

@@ -55,7 +55,7 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 
 黑盒测试通过 stdio 启动 `server.mjs`，完成 MCP 握手后派发本地模拟 Agent。每例独占临时任务库，同一用例中的两个服务共享该库。无需登录或模型账号。
 
-在 main `f2a55f3` 的运行时代码上，Windows Node 26.10.0 实测如下。正常首轮已进入默认套件。另七项用 `npm run test:regressions` 执行，两次均为 7 项失败，退出码 1。每项断言描述修复后的行为。修复对应问题时，将该用例移入默认套件并更新下表。
+首轮与 #50 回放回归已进入默认套件。其余六项用 `npm run test:regressions` 执行，表中保留它们在 `f2a55f3` 上的 Windows Node 26.10.0 基线。修复对应问题时，将该用例移入默认套件并更新下表。
 
 | 用例 | 单独运行 | 实测 |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 | Codex 双实例 #43 | `node --test --test-name-pattern=codex-owner test/dispatch.regression.mjs` | 失败，读者返回 interrupted，拥有者返回 failed |
 | 旧快照 #44 | `node --test --test-name-pattern=snapshot test/dispatch.regression.mjs` | 失败，拥有者已完成，读者仍返回 running |
 | 鉴权 #46 | `node --test --test-name-pattern=auth test/dispatch.regression.mjs` | 失败，建会话失败后 prompt_delivered 为 true |
-| 回放 #50 | `node --test --test-name-pattern=history test/dispatch.regression.mjs` | 失败，续派回答包含 replayed 和 ghost |
+| 回放 #50 | `node --test --test-name-pattern=history test/dispatch.test.mjs` | 通过，续派回答只含本轮正文 |
 | 幂等 #45 | `node --test --test-name-pattern=idempotency test/dispatch.regression.mjs` | 失败，同键并发返回两个任务 ID |
 | Codex 重试 #49 | `node --test --test-name-pattern=retry test/dispatch.regression.mjs` | 失败，成功事件后仍返回 failed 和 agent_error |
 
@@ -105,6 +105,10 @@ MCP Client 的 stdio 配置与 `bunny-acp-conductor.mcp.json` 相同：`command`
 ```json
 { "task_id": "task_00000000-0000-4000-8000-000000000001", "wait_ms": 30000, "include_events": true }
 ```
+
+ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表示加载会话时收到的历史更新，`late: true` 表示真实 prompt 窗口外的更新，后者的 `turn_id` 为空。两者仅供事件查询。拼接正文时只取本轮且两个标记均为 `false` 的消息。其他会话的更新会被丢弃，窗口外或会话不匹配的审批返回 `cancelled`。
+
+加载响应后，驱动等待更新流排空，再发送 prompt。以 JSON-RPC 响应行为界，同批中响应前的尾帧仍属于本轮。ACP 更新缺少 prompt ID，若代理在新 prompt 发出后才通过同一连接发送同会话的无标识旧帧，客户端无法区分，按当前唯一在途 prompt 处理。
 
 4. **同会话续派**：任务达到 `completed`（或可续派的 `cancelled`）后，用 `acp_dispatch` 传 `task_id` 与新 `prompt`。续派省略 `permission_mode` 时沿用任务当前值。
 
