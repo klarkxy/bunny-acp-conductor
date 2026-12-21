@@ -8,7 +8,7 @@ export const ALLOWED_LOG_FIELDS = Object.freeze([
   "duration_ms"
 ]);
 
-const SENSITIVE_KEY_PATTERN = "token|secret|passwd|password|api[_-]?key";
+const SENSITIVE_KEY_PATTERN = "(?:access[_-]?|refresh[_-]?|id[_-]?)?token|secret|passwd|password|api[_-]?key";
 
 const REDACTION_PATTERNS = [
   [/Authorization\s*[:=]\s*(?:Bearer\s+)?[^\s,;]+/gi, "Authorization: [REDACTED]"],

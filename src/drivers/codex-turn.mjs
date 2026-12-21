@@ -98,8 +98,11 @@ function buildToolUpdatePayload(item, kind, toolCallId) {
 function messageOf(value) {
   const text = typeof value === "string" ? value : value?.message;
   const message = sanitizeAgentText(text, { maxChars: 1023 });
-  if (!message || message.length <= 1024) return message;
-  return message.slice(0, 1023).replace(/[\uD800-\uDBFF]$/, "") + "…";
+  if (!message) return null;
+  return {
+    auth: AUTH_FAILURE_PATTERN.test(text),
+    message: message.length <= 1024 ? message : message.slice(0, 1023).replace(/[\uD800-\uDBFF]$/, "") + "…"
+  };
 }
 
 export class CodexTurnState {
@@ -146,11 +149,11 @@ export class CodexTurnState {
         this.startedToolIds.clear();
         break;
       case "error":
-        this.lastError = messageOf(event.message) || messageOf(event.error) || "Codex exec failed without an error message.";
-        this.warn(this.lastError);
+        this.lastError = messageOf(event.message) || messageOf(event.error) || { message: "Codex exec failed without an error message." };
+        this.warn(this.lastError.message);
         break;
       case "turn.failed":
-        this.failure = messageOf(event.error) || messageOf(event.message) || this.lastError || "Codex turn failed.";
+        this.failure = messageOf(event.error) || messageOf(event.message) || this.lastError || { message: "Codex turn failed." };
         break;
       case "turn.completed":
         this.completed = true;
@@ -209,12 +212,13 @@ export class CodexTurnState {
     }
   }
 
-  finalize(code, signal, stderr) {
+  finalize(code, signal, stderr, rawStderr) {
     if (signal) this.warn(`Codex exited on signal ${signal}`);
     else if (code !== null && code !== 0) this.warn(`Codex exited with code ${code}`);
     if (!this.failure && this.completed) return { stopReason: "end_turn", finalText: this.finalText };
-    const message = this.failure || this.lastError || stderr || "Codex process exited before completing the turn.";
-    const auth = AUTH_FAILURE_PATTERN.test(message) || AUTH_FAILURE_PATTERN.test(stderr);
+    const failure = this.failure || this.lastError;
+    const message = failure?.message || stderr || "Codex process exited before completing the turn.";
+    const auth = failure?.auth || AUTH_FAILURE_PATTERN.test(rawStderr ?? stderr);
     const processExit = !this.failure && !this.lastError && code !== 0;
     return { stopReason: "error", message, auth, processExit };
   }

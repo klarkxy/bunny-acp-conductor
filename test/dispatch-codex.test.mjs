@@ -27,7 +27,7 @@ caseTest("Codex bounds and redacts warnings in results and events", async ({ sta
   const task = await server.dispatch(codex("warnings"));
   const page = await server.send("inspect", { task_id: task.task_id, include_events: true, limit: 50 });
   assert.equal(task.state, "completed");
-  assert.doesNotMatch(JSON.stringify([task, page]), /abcdef1234567890/);
+  assert.doesNotMatch(JSON.stringify([task, page]), /abcdef1234567890|DEMO_MARKER/);
   const warnings = task.diagnostics.warnings;
   assert.ok(warnings.length > 0 && warnings.length <= 8);
   assert.ok(warnings.every(text => text.length <= 1024));

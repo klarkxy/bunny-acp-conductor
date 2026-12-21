@@ -18,3 +18,22 @@ test("CodexDriver reports a drain timeout only after exit when close is missing"
   }), { code: "request_timeout", details: { phase: "stdio_drain", reason: "drain_timeout", exit_code: 0,
     signal: null, stderr_summary: "", timeout_ms: 50, warnings: [] } });
 });
+
+for (const [name, message, missingClose] of [
+  ["auth after a long prefix", "x".repeat(1100) + " 401 Unauthorized", false],
+  ["unterminated auth failure before drain timeout", "401 Unauthorized", true]
+]) {
+  test("CodexDriver retains " + name, async (t) => {
+    const event = JSON.stringify({ type: "turn.failed", error: { message } });
+    const launchPlan = resolveCommandLaunch({
+      command: process.execPath,
+      args: ["-e", "process.stdout.write(process.argv[1])", "--", event]
+    });
+    const driver = new CodexDriver({ launchPlan, requestTimeoutMs: 100 });
+    t.after(() => driver.close());
+    await assert.rejects(driver.runTurn({
+      cwd: process.cwd(), promptBlocks: normalizePromptBlocks("test"), permissionMode: "readonly",
+      onChildSpawned() { if (missingClose) driver._child.removeAllListeners("close"); }
+    }), { code: "auth_required" });
+  });
+}

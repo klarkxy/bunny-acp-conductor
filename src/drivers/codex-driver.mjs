@@ -408,6 +408,15 @@ export class CodexDriver {
       run.stderrBuffer = (run.stderrBuffer + stderrDecoder.write(chunk)).slice(-MAX_STDERR_CHARS);
     });
     child.stdin.on("error", () => {});
+    const flushStdout = () => {
+      if (run.settled || run.cancelRequested) return;
+      try {
+        lines.end();
+      } catch (error) {
+        failStream("invalid_stdout", error);
+      }
+    };
+    child.stdout.once("end", flushStdout);
     child.stdout.on("error", () => failStream("stdout_error"));
     child.stderr.on("error", () => failStream("stderr_error"));
     child.once("error", (error) => {
@@ -448,18 +457,13 @@ export class CodexDriver {
       if (run.settled || run.cancelRequested) return;
       run.exitInfo = { code, signal };
       run.stderrBuffer += stderrDecoder.end();
-      try {
-        lines.end();
-      } catch (error) {
-        failStream("invalid_stdout", error);
-        return;
-      }
+      flushStdout();
       finishTurn(code, signal);
     });
     const finishTurn = (code, signal) => {
       if (run.settled || run.cancelRequested) return;
       const summary = stderrSummary(run);
-      const outcome = run.turn.finalize(code, signal, summary);
+      const outcome = run.turn.finalize(code, signal, summary, run.stderrBuffer);
       if (run.settled || run.cancelRequested) return;
       run.settled = true;
       if (outcome.stopReason === "end_turn") {

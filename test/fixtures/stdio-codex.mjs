@@ -94,7 +94,7 @@ switch (mode) {
     send(recovered);
     break;
   case "warnings":
-    for (let i = 0; i < 20; i++) send({ type: "error", message: i + " Bearer abcdef1234567890 " + "x".repeat(2000) });
+    for (let i = 0; i < 20; i++) send({ type: "error", message: i + " https://example.invalid/?access_token=DEMO_MARKER Bearer abcdef1234567890 " + "x".repeat(2000) });
     send(recovered);
     send(completed);
     break;
