@@ -109,9 +109,9 @@ function gatedCodex(t) {
   const release = (name) => fs.writeFileSync(path.join(root, name), "ok");
   t.after(() => runtime.close());
   const events = () => readJsonLines(trace);
-  async function waitFor(event) {
+  async function waitFor(event, text) {
     const deadline = Date.now() + 8000;
-    while (!events().some((entry) => entry.event === event)) {
+    while (!events().some((entry) => entry.event === event && (text === undefined || entry.text === text))) {
       assert.ok(Date.now() < deadline, "Timed out waiting for " + event);
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
@@ -193,6 +193,33 @@ test("idempotency: follow-up retries precede busy and replay the original output
     assert.equal(text, original.output_text);
   }
   assert.deepEqual(events().filter(({ event }) => event === "prompt").map(({ text }) => text), ["first", "second", "third"]);
+});
+
+test("idempotency: historical pages preserve current task timeout and event waits", async (t) => {
+  const { runtime, request, dispatch, waitFor, release } = gatedCodex(t);
+  release("discover");
+  release("finish");
+  const first = await dispatch({ ...request, max_chars: 2 });
+  assert.equal(first.output_text, "fi");
+  fs.unlinkSync(path.join(request.cwd, "finish"));
+  const active = await dispatch({ task_id: first.task_id, prompt: "second", wait_ms: 0 });
+  await waitFor("prompt", "second");
+  const inspect = runtime.handlers.acp_inspect;
+  const page = { task_id: first.task_id, result_cursor: first.next_result_cursor, include_events: true };
+  const baseline = await inspect(page);
+  const timeout = await inspect({ ...page, after_cursor: baseline.events.next_cursor, wait_ms: 100 });
+  assert.equal(timeout.timed_out, true);
+  assert.deepEqual(timeout.events.events, []);
+  const waiting = inspect({ ...page, after_cursor: timeout.events.next_cursor, wait_ms: 8000 });
+  await new Promise(resolve => setImmediate(resolve));
+  release("finish");
+  const changed = await waiting;
+  assert.equal(changed.timed_out, false);
+  assert.ok(changed.events.events.some(event => event.turn_id === active.turn_id));
+  for (const reply of [timeout, changed]) {
+    assert.equal(reply.result.turn_id, first.turn_id);
+    assert.equal(reply.result.output_text, "rst");
+  }
 });
 
 test("idempotency: failed discovery permits retry of the same request", async (t) => {

@@ -4496,7 +4496,7 @@ class ConductorCoreV2 {
       });
     }
     const waitMs = args.wait_ms ?? 0;
-    if (waitMs <= 0 || args.result_cursor?.includes(":") || v2TerminalPhase(record.lifecycle_state) || record.lifecycle_state === "waiting_permission") {
+    if (waitMs <= 0 || v2TerminalPhase(record.lifecycle_state) || record.lifecycle_state === "waiting_permission") {
       return this.#buildInspectDetail(record, args, false);
     }
     const baseline = {
