@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import test from "node:test";
 import { watchProcess } from "../src/drivers/process-diagnostics.mjs";
+import { AcpConnection } from "../src/acp/connection.mjs";
 import { ByteTailBuffer } from "../src/acp/text.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -164,12 +165,20 @@ test("truncated stderr discards the incomplete credential line", async () => {
   const child = new EventEmitter();
   child.stderr = new EventEmitter();
   const suffix = "Bearer hiddenValue\nstartup-marker";
-  const watcher = watchProcess(child, { tail: new ByteTailBuffer(suffix.length) });
+  const tail = new ByteTailBuffer(suffix.length);
+  const watcher = watchProcess(child, { tail });
   child.stderr.emit("data", "Authorization: " + suffix);
   child.emit("close", 1, null);
   const result = await watcher.collect();
   assert.match(result.stderr_summary, /startup-marker/);
   assert.doesNotMatch(result.stderr_summary, /hiddenValue/);
+  const legacy = Object.create(AcpConnection.prototype);
+  const partial = new ByteTailBuffer(suffix.length - 2);
+  partial.push(suffix);
+  legacy._stderrTail = partial;
+  legacy._secrets = [];
+  assert.doesNotMatch(legacy.stderrSummary.text, /hiddenValue/);
+  assert.match(legacy.stderrSummary.text, /startup-marker/);
 });
 
 caseTest("Codex classifies authentication before clipping the error", async ({ start, codex }) => {

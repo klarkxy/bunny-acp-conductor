@@ -1,4 +1,4 @@
-import { watchProcess } from "../drivers/process-diagnostics.mjs";
+import { redactStderrTail, watchProcess } from "../drivers/process-diagnostics.mjs";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -324,7 +324,7 @@ export class AcpConnection {
 
   get stderrSummary() {
     const effectiveLimit = this._stderrTail.maxBytes;
-    const redacted = redactText(this._stderrTail.toString(), this._secrets);
+    const redacted = redactStderrTail(this._stderrTail, this._secrets);
     const text = truncateTextBytes(redacted, effectiveLimit);
     return {
       text,
@@ -708,6 +708,7 @@ export class AcpConnection {
       processGroup: this._processGroup,
       logger: this._logger
     });
+    if (result.confirmed && !this._exitInfo) await this._waitForExit(200);
     return result;
   }
 
