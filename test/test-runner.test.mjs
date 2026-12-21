@@ -23,6 +23,17 @@ test("explicit test file runs alone and preserves its exit status", (t) => {
   const selected = run([runner, "test/selected.test.mjs"], cwd);
   assert.equal(selected.status, 0, selected.output);
   assert.match(selected.output, /selected-file/);
+  const pattern = "test/selected.test.[m]js";
+  const native = run(["--test", pattern], cwd);
+  const glob = run([runner, pattern], cwd);
+  assert.equal(glob.status, native.status, glob.output);
+  assert.doesNotMatch(glob.output, /unexpected-file|test files/);
+  if (native.status === 0) assert.match(glob.output, /selected-file/);
+
+  const defaults = run([runner, "--test-reporter", "tap"], cwd);
+  assert.equal(defaults.status, 1, defaults.output);
+  assert.match(defaults.output, /2 test files/);
+  assert.match(defaults.output, /unexpected-file/);
   const other = run([runner, "test/other.test.mjs"], cwd);
   assert.equal(other.status, 1, other.output);
   assert.match(other.output, /unexpected-file/);
