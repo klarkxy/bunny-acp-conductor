@@ -103,3 +103,17 @@ test('child processes use the same relative PATH from a different project cwd', 
   assert.equal(child.stdout.trim(), process.version);
   assert.equal(plan.env.PATH, dirname(process.execPath));
 });
+
+caseTest('invalid legacy profile does not stop discovery or expose args', async ({ start, dir, acp }) => {
+  const server = await start();
+  const profile = { profile_id: 'good', display_name: 'Good', command: process.execPath,
+    args: acp('normal').args, env_passthrough: [], permission: { default: 'deny', allow: [] } };
+  const bad = { ...profile, profile_id: 'bad', args: ['--token', 'private-marker'] };
+  mkdirSync(join(dir, 'data'), { recursive: true });
+  writeFileSync(join(dir, 'data', 'config.json'), JSON.stringify({ schemaVersion: 1, profiles: [bad, profile] }));
+  const result = await server.send('discover_agents', { refresh: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.ok(result.available_ids.includes('good'));
+  assert.equal(result.agents.find(a => a.id === 'bad').available, false);
+  assert.doesNotMatch(JSON.stringify(result) + readFileSync(join(dir, 'data', 'discovery-cache.json'), 'utf8'), /private-marker/);
+});

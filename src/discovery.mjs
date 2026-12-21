@@ -470,7 +470,6 @@ async function probeCodex(launch, { env, platform, probeTimeoutMs }) {
   }
 }
 async function probeSpec(spec, { env, platform, probeTimeoutMs }) {
-  checkLaunchInput(spec);
   const snapshotEnv = spec.source === 'custom' ? { ...spec.env } : {};
   const base = {
     id: spec.id,
@@ -494,6 +493,10 @@ async function probeSpec(spec, { env, platform, probeTimeoutMs }) {
   try {
     launch = resolveAgentLaunchPlan(spec, { cwd: process.cwd(), env, platform });
   } catch (error) {
+    if (error?.code === 'invalid_params') {
+      if (spec.source !== 'config') throw error;
+      return { ...base, command: '', args: [], reason: 'probe_failed', error_message: 'Invalid profile launch options.' };
+    }
     return {
       ...base,
       launch: { source: spec.source, environment: launchEnvironment(spec, env, platform).environment },

@@ -3579,7 +3579,6 @@ class ConductorCoreV2 {
       env: this.#env(), platform: this.#platform()
     });
     if (saved.signature && saved.signature !== plan.signature) throw unavailable('Launch configuration or target changed.');
-    saved.summary = plan.summary;
     return plan;
   }
 
@@ -4253,9 +4252,6 @@ class ConductorCoreV2 {
           details: { task_id: taskId }
         });
       }
-      store.reopenTaskForForceResume(taskId);
-      record = store.getRecord(taskId) ?? record;
-      record.reopened_for_force_resume = true;
     } else if (externalSessionId === null) {
       throw v2Error("external_session_id_missing", "Task " + taskId + " has no external_session_id to resume.", {
         retryable: false,
@@ -4301,6 +4297,12 @@ class ConductorCoreV2 {
     }
     this.#validatePromptForDriver(prompt, driverName);
     const launchPlan = this.#resolveStoredLaunch(record, record.cwd);
+    if (state === "interrupted" || state === "unknown" || forcedCancel) {
+      store.reopenTaskForForceResume(taskId);
+      record = store.getRecord(taskId) ?? record;
+      record.reopened_for_force_resume = true;
+    }
+    record.launch.summary = launchPlan.summary;
     const now = this.#nowIso();
     let turnIndex = 1;
     for (const existingTurn of Array.isArray(record.turns) ? record.turns : []) {

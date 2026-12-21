@@ -447,6 +447,10 @@ test("interrupted and forced-cancel tasks require force_resume and then resume t
       completed_at: "2026-12-19T00:02:05.000Z"
     }]
   });
+  const stale = { ...interruptedDoc, task_id: 'task_stale_launch',
+    last_error: { code: 'agent_error', message: 'preserve me' },
+    launch: { ...interruptedDoc.launch, source: 'direct', signature: 'changed' } };
+  writeTaskFile(dataDir, stale);
   writeTaskFile(dataDir, interruptedDoc);
   writeTaskFile(dataDir, forcedCancelDoc);
   writeTaskFile(dataDir, missingSessionDoc);
@@ -459,6 +463,11 @@ test("interrupted and forced-cancel tasks require force_resume and then resume t
     task_id: "task_interrupted_1",
     prompt: "resume after interrupt"
   });
+  const stalePath = path.join(dataDir, 'tasks', stale.task_id + '.json');
+  const before = fs.readFileSync(stalePath, 'utf8');
+  const rejected = await runtime.handlers.acp_dispatch({ task_id: stale.task_id, prompt: 'again', force_resume: true });
+  assert.equal(rejected.error.code, 'agent_not_available');
+  assert.equal(fs.readFileSync(stalePath, 'utf8'), before);
   assert.equal(confirmInterrupted.ok, false);
   assert.equal(confirmInterrupted.error.code, "task_resume_confirmation_required");
   assert.equal(confirmInterrupted.error.details.task_id, "task_interrupted_1");
