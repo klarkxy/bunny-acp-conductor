@@ -1,3 +1,4 @@
+import "./dispatch-retry.test.mjs";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import { caseTest } from "./fixtures/stdio.mjs";
@@ -66,11 +67,4 @@ caseTest("idempotency: same key in one stdio write creates one task", async ({ s
   assert.ok(first.task_id && second.task_id);
   assert.equal(first.task_id, second.task_id);
   assert.equal((await server.send("inspect", { list_history: true })).tasks.length, 1);
-});
-
-caseTest("retry: Codex error followed by turn.completed preserves success", async ({ start, codex }) => {
-  const server = await start();
-  const result = await server.dispatch(codex("retry"));
-  assert.equal(result.state, "completed", JSON.stringify(result.error));
-  assert.equal(result.output_text, "recovered");
 });
