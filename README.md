@@ -55,7 +55,7 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 
 黑盒测试通过 stdio 启动 `server.mjs`，完成 MCP 握手后派发本地模拟 Agent。每例独占临时任务库，同一用例中的两个服务共享该库。无需登录或模型账号。
 
-在 main `f2a55f3` 的运行时代码上，Windows Node 26.10.0 实测如下。正常首轮已进入默认套件。另七项用 `npm run test:regressions` 执行，两次均为 7 项失败，退出码 1。每项断言描述修复后的行为。修复对应问题时，将该用例移入默认套件并更新下表。
+在 main `f2a55f3` 的运行时代码上，Windows Node 26.10.0 实测如下。当时正常首轮通过，另七项两次运行均失败。#49 修复后，首轮和 Codex 重试均进入默认套件。`npm run test:regressions` 保留原七项入口。每项断言描述修复后的行为。修复对应问题时，将该用例移入默认套件并更新下表。
 
 | 用例 | 单独运行 | 实测 |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 | 鉴权 #46 | `node --test --test-name-pattern=auth test/dispatch.regression.mjs` | 失败，建会话失败后 prompt_delivered 为 true |
 | 回放 #50 | `node --test --test-name-pattern=history test/dispatch.regression.mjs` | 失败，续派回答包含 replayed 和 ghost |
 | 幂等 #45 | `node --test --test-name-pattern=idempotency test/dispatch.regression.mjs` | 失败，同键并发返回两个任务 ID |
-| Codex 重试 #49 | `node --test --test-name-pattern=retry test/dispatch.regression.mjs` | 失败，成功事件后仍返回 failed 和 agent_error |
+| Codex 重试 #49 | `node --test test/dispatch-retry.test.mjs test/dispatch-codex.test.mjs` | 通过，单次执行返回 completed、recovered 和一条脱敏告警 |
 
 ### 直接运行 MCP Server
 

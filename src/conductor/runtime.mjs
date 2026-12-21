@@ -3717,7 +3717,7 @@ class ConductorCoreV2 {
       unknown: event.unknown === true
     };
     run.events.push(entry);
-    if (event.type === "agent_message_chunk") {
+    if (event.type === "agent_message_chunk" && run.driverName !== "codex") {
       const text = extractEventText(payload);
       if (typeof text === "string" && text.length > 0) run.outputChunks.push(text);
     }
@@ -3976,6 +3976,7 @@ class ConductorCoreV2 {
       const assembled = assembleTurnResult({
         task: run.record,
         turn: provisional,
+        finalText: run.driverName === "codex" ? driverResult?.finalText ?? "" : undefined,
         events: run.events,
         snapshot: this.#snapshotFromError(errorPlain),
         secrets: [],

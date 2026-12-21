@@ -336,6 +336,7 @@ export function assembleTurnResult({
   snapshot = null,
   secrets = [],
   finalizedAt,
+  finalText,
   maxOutputChars = RESULT_OUTPUT_MAX_CHARS
 } = {}) {
   const turnId = turn.turn_id;
@@ -343,7 +344,8 @@ export function assembleTurnResult({
   let collectedChars = 0;
   let outputTruncated = false;
   const collectLimit = Math.max(1, maxOutputChars) + 4096;
-  for (const event of Array.isArray(events) ? events : []) {
+  const messageEvents = finalText === undefined && Array.isArray(events) ? events : [];
+  for (const event of messageEvents) {
     if (event?.type !== "agent_message_chunk" || !isCurrentTurnEvent(event, turnId)) continue;
     if (event.truncated === true) outputTruncated = true;
     const text = extractEventText(event.payload);
@@ -359,7 +361,7 @@ export function assembleTurnResult({
     chunks.push(text);
     collectedChars += chars.length;
   }
-  const joined = chunks.join("");
+  const joined = finalText ?? chunks.join("");
   const clipped = clipChars(joined, maxOutputChars);
   if (clipped.truncated) outputTruncated = true;
   const outputText = clipped.text;
