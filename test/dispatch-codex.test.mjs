@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { caseTest } from "./fixtures/stdio.mjs";
 
-for (const mode of ["batch", "split", "delayed"]) {
+for (const mode of ["batch", "split", "delayed", "completed-alive"]) {
   caseTest("Codex recovers in one exec with one warning: " + mode, async ({ start, codex, dir }) => {
     const server = await start();
     const task = await server.dispatch(codex(mode));
@@ -33,6 +33,17 @@ caseTest("Codex bounds and redacts warnings in results and events", async ({ sta
   assert.ok(warnings.every(text => text.length <= 1024));
   assert.deepEqual(page.result.diagnostics.warnings, warnings);
   assert.deepEqual(page.events.events.filter(e => e.kind === "codex_warning").map(e => e.payload.message), warnings);
+});
+
+caseTest("Codex settles a hard failure while the CLI stays alive", async ({ start, codex, dir }) => {
+  const server = await start();
+  const task = await server.dispatch(codex("failed-alive"));
+  const { result } = await server.inspect(task.task_id);
+  assert.equal(result.final, true);
+  assert.equal(result.state, "failed");
+  assert.equal(result.error.code, "auth_required");
+  assert.match(result.error.message, /401 Unauthorized/);
+  assert.equal(readFileSync(join(dir, "exec.log"), "utf8"), "failed-alive\n");
 });
 
 function messages(page) {

@@ -81,6 +81,16 @@ switch (mode) {
     send(message("1", "first draft"));
     send(completed);
     break;
+  case "completed-alive":
+    send(warning);
+    send(recovered);
+    send(completed);
+    await delay(20000);
+    break;
+  case "failed-alive":
+    send({ type: "turn.failed", error: { message: "401 Unauthorized" } });
+    await delay(20000);
+    break;
   case "failed":
     send({ type: "turn.failed", error: { message: "quota exceeded" } });
     send({ type: "error", message: "boom" });

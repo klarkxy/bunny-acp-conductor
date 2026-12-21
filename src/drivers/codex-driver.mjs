@@ -384,6 +384,7 @@ export class CodexDriver {
         return;
       }
       run.turn.apply(event);
+      if (run.turn.failure || run.turn.completed) startDrainTimer();
     });
     const stderrDecoder = new StringDecoder("utf8");
     const failStream = (reason, error) => {
@@ -431,13 +432,15 @@ export class CodexDriver {
       run.rejectResult(err);
     });
     let drainTimer;
-    child.once("exit", (code, signal) => {
-      run.exitInfo = { code, signal };
-      if (run.settled || run.cancelRequested) return;
+    const startDrainTimer = () => {
+      if (drainTimer || run.settled || run.cancelRequested) return;
       drainTimer = setTimeout(() => {
+        const { code = null, signal = null } = run.exitInfo ?? {};
         if (run.settled || run.cancelRequested) return;
-        if (run.turn.failure) {
+        if (run.turn.failure || (run.turn.completed && !run.exitInfo)) {
+          if (!run.exitInfo) diagnostics.exit_timeout = true;
           finishTurn(code, signal);
+          if (!run.exitInfo) void this.close();
           return;
         }
         run.settled = true;
@@ -451,6 +454,10 @@ export class CodexDriver {
           warnings: run.turn.warnings
         }));
       }, this._drainTimeoutMs);
+    };
+    child.once("exit", (code, signal) => {
+      run.exitInfo = { code, signal };
+      startDrainTimer();
     });
     // Only close guarantees both pipes have drained, including inherited handles.
     child.once("close", (code, signal) => {
