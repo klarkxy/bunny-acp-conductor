@@ -203,7 +203,8 @@ export class AcpDriver {
         });
         return false;
       };
-      const promptActive = () => run.phase === "prompt" && !run.cancelRequested && !this._closed;
+      const promptActive = () => run.phase === "prompt" && !run.forcedCancel && !this._closed;
+      const canRequestPermission = () => promptActive() && !run.cancelRequested;
 
       connection.setNotificationHandler((method, params) => {
         if (method !== "session/update" || !ownsSession(params)) return;
@@ -237,7 +238,7 @@ export class AcpDriver {
             }
           };
         }
-        if (!ownsSession(params) || !promptActive() || typeof onPermissionRequest !== "function") {
+        if (!ownsSession(params) || !canRequestPermission() || typeof onPermissionRequest !== "function") {
           context.respondResult({ outcome: { outcome: "cancelled" } });
           return;
         }
@@ -253,10 +254,10 @@ export class AcpDriver {
         run.pendingPermissions.add(pending);
         try {
           const outcome = await Promise.race([
-            Promise.resolve().then(() => promptActive() ? onPermissionRequest(params) : { outcome: "cancelled" }),
+            Promise.resolve().then(() => canRequestPermission() ? onPermissionRequest(params) : { outcome: "cancelled" }),
             cancelPromise
           ]);
-          if (!promptActive()) return { result: { outcome: { outcome: "cancelled" } } };
+          if (!canRequestPermission()) return { result: { outcome: { outcome: "cancelled" } } };
           return { result: { outcome: normalizePermissionOutcome(outcome) } };
         } catch (error) {
           if (this._logger && typeof this._logger.warn === "function") {

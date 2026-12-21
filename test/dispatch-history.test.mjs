@@ -109,3 +109,31 @@ caseTest("cancelling replay drain records an undelivered prompt", async ({ start
   assert.equal(sent.filter(message => message.method === "session/prompt").length, 1);
   assert.equal(history(dir, task_id)[1].diagnostics.prompt_delivered, false);
 });
+
+caseTest("cancel rejects approvals but retains prompt updates through the response", async ({ start, acp, dir }) => {
+  const server = await start();
+  const trace = join(dir, "cancel.jsonl");
+  const args = acp("cancel-tail");
+  args.args.push("--trace", trace);
+  const first = await server.dispatch({ ...args, permission_mode: "on-request" });
+  assert.equal(first.state, "waiting_permission");
+  const { task_id } = first;
+  assert.equal((await server.send("cancel", { task_id })).accepted, true);
+  const deadline = Date.now() + 8000;
+  let detail;
+  do {
+    detail = await server.send("inspect", { task_id, include_events: true, wait_ms: 200 });
+    assert.ok(Date.now() < deadline, "expected cancelled response");
+  } while (!detail.result.final);
+  assert.equal(detail.task.state, "cancelled");
+  assert.deepEqual(detail.pending_permissions, []);
+  const sent = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line).message);
+  assert.equal(sent.find(message => message.id === 916)?.result.outcome.outcome, "cancelled");
+  for (const result of [detail.result, history(dir, task_id)[0]]) {
+    assert.equal(result.output_text, "start tail");
+    assert.equal(result.usage.used, 8);
+  }
+  const events = detail.events.events;
+  assert.equal(events.find(event => event.payload.content?.text === " tail")?.late, false);
+  assert.equal(events.find(event => event.payload.content?.text === "late")?.late, true);
+});

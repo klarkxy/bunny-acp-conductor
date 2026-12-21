@@ -515,6 +515,19 @@ async function handleMessage(message) {
 
   if (method === "session/prompt") {
     const activeSessionId = params?.sessionId;
+    if (scenario === "cancel-tail") {
+      const local = scopeFrames(activeSessionId);
+      activePrompt = { onCancel: async () => {
+        const denied = registerClientRequest(916);
+        scopeBatch(local.permission(916));
+        await denied;
+        scopeBatch(local.text(" tail"), local.usage(8), { id, result: { stopReason: "cancelled" } },
+          local.text("late"), local.usage(99));
+      } };
+      registerClientRequest(915);
+      scopeBatch(local.text("start"), local.permission(915));
+      return;
+    }
     if (scenario === "prompt-scopes") {
       const local = scopeFrames(activeSessionId);
       if (params.prompt[0].text === "hello") {
