@@ -58,6 +58,8 @@ caseTest("concurrent ACP turns isolate replay, permissions and same-write respon
     assert.equal(replay.late, false);
     assert.ok(!events.some(event => event.payload.content?.text === "foreign"));
     assert.ok(!events.some(({ payload }) => payload.toolCallId === "foreign" || payload.used === 91));
+    // "between" follows the load response during drain, with no prompt owner.
+    // "late" follows the prompt response. Neither is confirmed load replay.
     for (const [text, late] of [["between", true], [" tail", false], ["late", true]]) {
       const event = events.find(event => event.payload.content?.text === text);
       assert.equal(event?.late, late, text);
