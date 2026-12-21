@@ -5,8 +5,9 @@ import { randomUUID } from "node:crypto";
 import { ERROR_CODES, createError, invalidParams, isPlainObject } from "../errors.mjs";
 import { TaskStore, TERMINAL_LIFECYCLE_STATES, ACTIVE_LIFECYCLE_STATES, toTaskSummary, phaseFromState } from "../task-store.mjs";
 import { discoverAgents } from "../discovery.mjs";
-import { resolveCommandLaunch } from "../exec-resolve.mjs";
-import { buildSpawnEnvironment, loadOptionalProfilesConfig } from "../profiles.mjs";
+import { resolveAgentLaunchPlan } from '../launch-plan.mjs';
+import { cachedAgent } from '../discovery.mjs';
+import { loadOptionalProfilesConfig } from "../profiles.mjs";
 import { createAgentDriver } from "../drivers/index.mjs";
 import { resolveDataDir } from "../paths.mjs";
 import { createLogger, redactText } from "../log.mjs";
@@ -3009,6 +3010,7 @@ function v2PublicAgentSnapshot(agent) {
     auth_status: authStatus,
     auth_methods: Array.isArray(agent.auth_methods) ? agent.auth_methods.map(String) : [],
     source,
+    launch: agent.launch ?? null,
     error_message: typeof agent.error_message === "string" ? agent.error_message : null
   };
 }
@@ -3357,6 +3359,10 @@ class ConductorCoreV2 {
       turn_id: turn?.turn_id ?? record.active_turn_id ?? record.latest_turn_id ?? null,
       external_session_id: record.external_session_id ?? null,
       state,
+      cwd: record.cwd,
+      cwd_source: record.launch?.cwd_source ?? 'stored',
+      ...(record.launch?.cwd_source === 'service' ? { cwd_hint: 'Pass cwd explicitly to run in your project workspace.' } : {}),
+      launch: record.launch?.summary,
       pending_permissions: pending,
       next_cursor: record.last_event_seq ?? 0
     };
@@ -3407,7 +3413,7 @@ class ConductorCoreV2 {
       agent_id: resolved.agent_id,
       profile_id: resolved.profile_id,
       driver: driverName,
-      launch: { command: resolved.launchDef.command, args: [...resolved.launchDef.args] },
+      launch: resolved.launchDef,
       cwd,
       external_session_id: resumeSessionId,
       lifecycle_state: "starting",
@@ -3469,25 +3475,10 @@ class ConductorCoreV2 {
         });
       }
       const argList = Array.isArray(args.args) ? [...args.args] : [];
-      const launch = resolveCommandLaunch({
-        command: args.command,
-        args: argList,
-        env: this.#env(),
-        cwd,
-        platform: this.#platform()
-      });
-      const childEnv = buildSpawnEnvironment({ env: {} }, this.#env(), this.#platform());
-      launch.env = childEnv;
       const agentId = typeof args.agent_id === "string" && args.agent_id.length > 0
         ? args.agent_id
         : v2DeriveAgentId(args.command);
-      return {
-        agent_id: agentId,
-        profile_id: agentId,
-        driver: driverName,
-        launchDef: { command: args.command, args: argList },
-        launchPlan: launch
-      };
+      return this.#planAgent({ command: args.command, args: argList, source: 'direct' }, agentId, driverName, cwd, args.cwd);
     }
     const agentId = typeof args.agent_id === "string" && args.agent_id.length > 0 ? args.agent_id : null;
     const dataDir = this.#dataDir();
@@ -3507,23 +3498,7 @@ class ConductorCoreV2 {
           details: { driver: driverName, supported: ["acp", "codex"] }
         });
       }
-      const childEnv = buildSpawnEnvironment(profile, this.#env(), this.#platform());
-      const profileArgs = Array.isArray(profile.args) ? [...profile.args] : [];
-      const launch = resolveCommandLaunch({
-        command: profile.command,
-        args: profileArgs,
-        env: childEnv,
-        cwd,
-        platform: this.#platform()
-      });
-      launch.env = childEnv;
-      return {
-        agent_id: agentId,
-        profile_id: profile.profile_id ?? agentId,
-        driver: driverName,
-        launchDef: { command: profile.command, args: profileArgs },
-        launchPlan: launch
-      };
+      return this.#planAgent({ ...profile, source: 'config' }, agentId, driverName, cwd, args.cwd);
     }
     const discoveryOptions = {
       dataDir,
@@ -3544,6 +3519,9 @@ class ConductorCoreV2 {
       });
     }
     const agent = Array.isArray(discovered.agents) ? discovered.agents.find((entry) => entry && entry.id === agentId) ?? null : null;
+    if (agent?.source === 'config') {
+      throw v2Error('agent_not_available', 'Cached profile is missing. Refresh discovery.', { retryable: false });
+    }
     if (!agent || agent.available !== true) {
       throw v2Error("agent_not_available", "Agent " + agentId + " is not available on this machine.", {
         retryable: false,
@@ -3561,54 +3539,48 @@ class ConductorCoreV2 {
         details: { driver: driverName, supported: ["acp", "codex"] }
       });
     }
-    const agentEnv = isPlainObject(agent.env) ? agent.env : {};
-    const childEnv = buildSpawnEnvironment({ env: agentEnv }, this.#env(), this.#platform());
-    const agentArgs = Array.isArray(agent.args) ? [...agent.args] : [];
-    const launch = resolveCommandLaunch({
-      command: agent.command,
-      args: agentArgs,
-      env: childEnv,
-      cwd,
-      platform: this.#platform()
+    return this.#planAgent(agent, agentId, driverName, cwd, args.cwd);
+  }
+
+  #planAgent(spec, id, driver, cwd, rawCwd) {
+    const direct = spec.source === 'direct';
+    const plan = resolveAgentLaunchPlan(spec, {
+      cwd, base: direct ? cwd : process.cwd(), env: this.#env(), platform: this.#platform()
     });
-    launch.env = childEnv;
+    const previous = direct ? null : cachedAgent(this.#dataDir(), id);
+    if (previous?.signature && previous.signature !== plan.signature) {
+      plan.summary.changed_since_probe = true;
+    }
     return {
-      agent_id: agentId,
-      profile_id: agent.id ?? agentId,
-      driver: driverName,
-      launchDef: { command: agent.command, args: agentArgs },
-      launchPlan: launch
+      agent_id: id, profile_id: id, driver, launchPlan: plan,
+      launchDef: { command: spec.command, args: [...spec.args], source: spec.source, driver: spec.driver,
+        signature: plan.signature, summary: plan.summary, cwd_source: rawCwd == null ? 'service' : 'explicit' }
     };
   }
 
   #resolveStoredLaunch(record, cwd) {
-    const launchDef = isPlainObject(record.launch) ? record.launch : null;
-    if (!launchDef || typeof launchDef.command !== "string" || launchDef.command.length === 0) {
-      throw v2Error("agent_not_available", "The task record does not contain a runnable launch definition.", {
-        retryable: false,
-        details: { task_id: record.task_id }
-      });
-    }
-    const profileId = record.profile_id ?? record.agent_id ?? null;
-    let profile = null;
-    try {
-      const loaded = loadOptionalProfilesConfig({ configPath: this.#configPath(), env: this.#env(), homedir: this.#options.homedir });
-      if (profileId && loaded.profiles && Object.prototype.hasOwnProperty.call(loaded.profiles, profileId)) {
-        profile = loaded.profiles[profileId];
-      }
-    } catch {
-      profile = null;
-    }
-    const childEnv = buildSpawnEnvironment(profile ?? { env: {} }, this.#env(), this.#platform());
-    const launch = resolveCommandLaunch({
-      command: launchDef.command,
-      args: Array.isArray(launchDef.args) ? [...launchDef.args] : [],
-      env: childEnv,
-      cwd,
-      platform: this.#platform()
+    const saved = record.launch;
+    const id = record.profile_id ?? record.agent_id;
+    const unavailable = reason => v2Error('agent_not_available', 'Cannot restore original launch. ' + reason, {
+      retryable: false, details: { task_id: record.task_id, reason }
     });
-    launch.env = childEnv;
-    return launch;
+    if (!saved?.command) throw unavailable('Missing command.');
+    let spec = saved;
+    if (saved.source === 'config') {
+      const config = loadOptionalProfilesConfig({ configPath: this.#configPath(), env: this.#env(), homedir: this.#options.homedir });
+      spec = config.profiles[id];
+    } else if (saved.source === 'custom') {
+      spec = cachedAgent(this.#dataDir(), id);
+      if (spec?.source !== 'custom') throw unavailable('Custom registration missing.');
+    }
+    if (!spec) throw unavailable('Profile missing.');
+    const plan = resolveAgentLaunchPlan({ ...spec, source: saved.source ?? 'legacy' }, {
+      cwd: v2ValidateCwd(cwd), base: !saved.source || saved.source === 'direct' ? cwd : process.cwd(),
+      env: this.#env(), platform: this.#platform()
+    });
+    if (saved.signature && saved.signature !== plan.signature) throw unavailable('Launch configuration or target changed.');
+    saved.summary = plan.summary;
+    return plan;
   }
 
   #createRun({ record, turn, driverName, launchPlan, promptRaw, mcpServers, externalSessionId }) {

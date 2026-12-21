@@ -4,10 +4,10 @@ import { spawn } from "node:child_process";
 import { createError, isPlainObject } from "./errors.mjs";
 import { buildInitializeParams, parseInitializeResult } from "./acp/protocol.mjs";
 import { terminateProcessTree } from "./acp/process-tree.mjs";
-import { resolveCommandLaunch } from "./exec-resolve.mjs";
+import { resolveAgentLaunchPlan, launchEnvironment, checkLaunchInput } from './launch-plan.mjs';
 import { redactText } from "./log.mjs";
 import { getDataPaths, resolveDataDir } from "./paths.mjs";
-import { PROFILE_ID_PATTERN, buildSpawnEnvironment, loadOptionalProfilesConfig, validateEnvConstants } from "./profiles.mjs";
+import { PROFILE_ID_PATTERN, loadOptionalProfilesConfig, validateEnvConstants } from "./profiles.mjs";
 
 export const BUILTIN_AGENT_SPECS = [
   { id: "opencode", name: "OpenCode", driver: "acp", command: "opencode", args: ["acp"] },
@@ -143,6 +143,12 @@ function buildCandidateSpecs({ configPath, customAgent }) {
 
 function normalizeCachedAgent(agent) {
   if (!isPlainObject(agent)) return null;
+  try {
+    checkLaunchInput(agent);
+  } catch (error) {
+    if (error.code === 'invalid_params') return null;
+    throw error;
+  }
   const authStatus = agent.auth_status === "ready" || agent.auth_status === "auth_required" || agent.auth_status === "unknown"
     ? agent.auth_status
     : "unknown";
@@ -224,12 +230,13 @@ function availableIds(agents) {
   return agents.filter((agent) => agent && agent.available === true).map((agent) => agent.id);
 }
 
-function buildProbeEnvironment(spec, env, platform) {
-  return buildSpawnEnvironment({ env: spec.env ?? {} }, env, platform);
+export function cachedAgent(dataDir, id) {
+  return readCacheFile(getDataPaths(dataDir).discoveryCache)?.agents.find(agent => agent.id === id);
 }
 
 function spawnProbe(launch, args, env, platform) {
   return spawn(launch.spawnCommand, args, {
+    cwd: launch.cwd,
     env,
     stdio: ["pipe", "pipe", "pipe"],
     shell: false,
@@ -463,7 +470,8 @@ async function probeCodex(launch, { env, platform, probeTimeoutMs }) {
   }
 }
 async function probeSpec(spec, { env, platform, probeTimeoutMs }) {
-  const snapshotEnv = { ...(spec.env ?? {}) };
+  checkLaunchInput(spec);
+  const snapshotEnv = spec.source === 'custom' ? { ...spec.env } : {};
   const base = {
     id: spec.id,
     name: spec.name,
@@ -484,16 +492,11 @@ async function probeSpec(spec, { env, platform, probeTimeoutMs }) {
   };
   let launch;
   try {
-    launch = resolveCommandLaunch({
-      command: spec.command,
-      args: spec.args,
-      env,
-      cwd: process.cwd(),
-      platform
-    });
+    launch = resolveAgentLaunchPlan(spec, { cwd: process.cwd(), env, platform });
   } catch (error) {
     return {
       ...base,
+      launch: { source: spec.source, environment: launchEnvironment(spec, env, platform).environment },
       ...(error?.code === "invalid_command" ? { error_message: sanitizeErrorMessage(error) } : {})
     };
   }
@@ -503,19 +506,21 @@ async function probeSpec(spec, { env, platform, probeTimeoutMs }) {
     installed: true,
     resolved_path: launch.resolvedPath,
     shim_type: launch.shimType,
+    signature: launch.signature,
+    launch: launch.summary,
     reason: null
   };
 
   let probeResult;
   if (spec.driver === "acp") {
     probeResult = await probeAcp(launch, {
-      env: buildProbeEnvironment(spec, env, platform),
+      env: launch.env,
       platform,
       probeTimeoutMs
     });
   } else if (spec.driver === "codex") {
     probeResult = await probeCodex(launch, {
-      env: buildProbeEnvironment(spec, env, platform),
+      env: launch.env,
       platform,
       probeTimeoutMs
     });

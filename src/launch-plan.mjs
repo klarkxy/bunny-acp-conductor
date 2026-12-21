@@ -1,0 +1,73 @@
+/* Adapted from openclaw/acpx efc2088abc49b0cb4fb867b4df9707b5ce90f72e
+ * src/acp/client.ts and src/spawn-command-options.ts, and Fei-Craft/Agent-Bridge
+ * 50f154f21fb7df37aaf65dfa0883a8b771e91911 src/agent_bridge/worker_env.py and tests/test_worker_env.py.
+MIT License
+
+Copyright (c) 2025 OpenClaw Team
+Copyright (c) 2026 Fei2411
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+*/
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { resolveCommandLaunch } from './exec-resolve.mjs';
+import { buildSpawnEnvironment, validateEnvConstants, valueLooksSensitive } from './profiles.mjs';
+import { createError } from './errors.mjs';
+
+const tracked = ['PATH', 'PATHEXT', 'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'];
+
+export function checkLaunchInput({ command, args = [], env }) {
+  if (typeof command !== "string" || !Array.isArray(args) || args.some(arg => typeof arg !== "string") ||
+      !validateEnvConstants(env).ok || [command, ...args].some(value =>
+    valueLooksSensitive(value) || /^--?(?:api[-_]?key|token|pass(?:word|wd)|secret|authorization)(?:=|$)/i.test(value))) {
+    throw createError('invalid_params', 'Use CLI-managed credentials instead of sensitive launch options.', { retryable: false });
+  }
+}
+
+export function launchEnvironment(spec, host, platform) {
+  const constants = spec.env ?? {};
+  const env = buildSpawnEnvironment({ env: constants }, host, platform);
+  const environment = {};
+  const normalize = key => platform === 'win32' ? key.toUpperCase() : key;
+  const explicit = new Set(Object.keys(constants).map(normalize));
+  for (const key of tracked) {
+    const actual = Object.keys(env).find(name => normalize(name) === key);
+    environment[key] = { present: Boolean(actual && env[actual].trim()), source: explicit.has(key) ? 'explicit' : actual ? 'host' : 'missing' };
+  }
+  return { env, environment };
+}
+
+export function resolveAgentLaunchPlan(spec, { cwd, env: host, platform, base = process.cwd() }) {
+  checkLaunchInput(spec);
+  const { env, environment } = launchEnvironment(spec, host, platform);
+  const { command, args = [], env: constants = {} } = spec;
+  const launch = resolveCommandLaunch({ command, args, cwd: base, env, platform });
+  const target = fs.realpathSync(launch.resolvedPath);
+  const entry = launch.shimType === 'npm-node-shim' ? fs.realpathSync(launch.spawnArgs[0]) : target;
+  const signature = createHash('sha256').update(JSON.stringify([
+    command, args, spec.driver ?? "acp", Object.entries(constants).sort(([a], [b]) => a.localeCompare(b)),
+    target, entry, launch.spawnCommand, launch.spawnArgs, launch.shimType
+  ])).digest('hex');
+  return { ...launch, cwd: path.resolve(cwd), env, signature,
+    summary: { source: spec.source, resolved_path: launch.resolvedPath, target, entry, executable: launch.spawnCommand, shim_type: launch.shimType, environment } };
+}
