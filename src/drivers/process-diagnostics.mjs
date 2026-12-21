@@ -33,7 +33,7 @@ export function watchProcess(child, { tail = new ByteTailBuffer(16384), secrets 
       clearTimeout(timer);
     }
     let text = tail.toString();
-    if (tail.truncated) text = text.replace(/^\S+/, "");
+    if (tail.truncated) text = text.replace(/^[^\r\n]*/, "");
     const summary = redactText(text, secrets).replace(/[\s\x00-\x1f\x7f]+/gu, " ").trim();
     return {
       exit_code: spawnFailed ? null : exitCode ?? child.exitCode ?? null,

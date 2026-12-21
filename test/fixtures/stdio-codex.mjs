@@ -18,7 +18,15 @@ if (mode === "early-exit") {
 let bytes = 0;
 for await (const chunk of process.stdin) bytes += chunk.length;
 appendFileSync(trace, "stdin " + bytes + "\n");
-if (mode === "stderr-fail") {
+if (mode === "long-auth") {
+  send({ type: "error", message: "token=hiddenValue " + "x".repeat(600) + " 401 Unauthorized" });
+  await new Promise(resolve => process.stdout.end(resolve));
+  process.exit(1);
+} else if (mode === "heartbeat") {
+  send({ type: "log", message: "heartbeat" });
+  await new Promise(resolve => process.stdout.end(resolve));
+  process.exit(1);
+} else if (mode === "stderr-fail") {
   writeSync(2, "codex startup failed: invalid config\n");
   process.exit(2);
 }

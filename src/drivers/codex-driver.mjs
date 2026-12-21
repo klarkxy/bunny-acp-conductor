@@ -513,7 +513,7 @@ export class CodexDriver {
     const handleFailureMessage = (message) => {
       if (run.settled || run.turnCompleted) return;
       const text = sanitizeAgentText(message) ?? "Codex exec failed without an error message.";
-      const auth = AUTH_FAILURE_PATTERN.test(text);
+      const auth = AUTH_FAILURE_PATTERN.test(message);
       const code = auth ? ERROR_CODES.AUTH_REQUIRED : ERROR_CODES.AGENT_ERROR;
       emitUpdate({
         type: auth ? "auth_required" : "agent_error",
@@ -578,6 +578,8 @@ export class CodexDriver {
     const handleParsedEvent = (event) => {
       if (!isPlainObject(event) || typeof event.type !== "string") return;
       if (run.settled || diagnostics.phase !== "execute") return;
+      if (!["thread.started", "turn.started", "turn.completed", "turn.failed", "error",
+        "item.started", "item.updated", "item.completed"].includes(event.type)) return;
       const confirmed = event.type === "turn.started" && diagnostics.prompt_delivered !== true;
       if (confirmed) diagnostics.prompt_delivered = true;
       try {

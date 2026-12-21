@@ -1,3 +1,7 @@
+import { EventEmitter } from "node:events";
+import test from "node:test";
+import { watchProcess } from "../src/drivers/process-diagnostics.mjs";
+import { ByteTailBuffer } from "../src/acp/text.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -154,4 +158,31 @@ caseTest("ACP initialize hangs before writing a prompt", async ({ start, acp, di
   assert.equal(detail.result.diagnostics.phase, "initialize");
   assert.equal(detail.result.diagnostics.method, "initialize");
   assert.equal(detail.result.diagnostics.prompt_delivered, false);
+});
+
+test("truncated stderr discards the incomplete credential line", async () => {
+  const child = new EventEmitter();
+  child.stderr = new EventEmitter();
+  const suffix = "Bearer hiddenValue\nstartup-marker";
+  const watcher = watchProcess(child, { tail: new ByteTailBuffer(suffix.length) });
+  child.stderr.emit("data", "Authorization: " + suffix);
+  child.emit("close", 1, null);
+  const result = await watcher.collect();
+  assert.match(result.stderr_summary, /startup-marker/);
+  assert.doesNotMatch(result.stderr_summary, /hiddenValue/);
+});
+
+caseTest("Codex classifies authentication before clipping the error", async ({ start, codex }) => {
+  const server = await start();
+  const result = await server.dispatch(codex("long-auth"));
+  assert.equal(result.error.code, "auth_required");
+  assert.ok(result.error.message.length < 600);
+  assert.doesNotMatch(JSON.stringify(result), /hiddenValue/);
+});
+
+caseTest("Codex heartbeat logs do not count as agent activity", async ({ start, codex }) => {
+  const server = await start();
+  const result = await server.dispatch(codex("heartbeat"));
+  assert.equal(result.error.code, "agent_process_exited");
+  assert.equal(result.last_activity_at, null);
 });

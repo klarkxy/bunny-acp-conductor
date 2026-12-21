@@ -2634,7 +2634,14 @@ export class ConductorRuntime {
         const details = isPlainObject(acp.details) ? acp.details : {};
         try {
           await this.#waitPendingEventAppends(entry);
+          const exit = acp.code === ERROR_CODES.PROCESS_EXITED
+            ? await entry.connection?.collectDiagnostics?.()
+            : null;
           const snapshot = this.#connectionSnapshot(entry.connection);
+          if (exit && snapshot) {
+            snapshot.exit_code ??= exit.exit_code;
+            snapshot.signal ??= exit.signal;
+          }
           const confirmedCancel = details.jsonrpc_code === -32800;
           if (confirmedCancel) {
             await this.#transitionToTerminal({
