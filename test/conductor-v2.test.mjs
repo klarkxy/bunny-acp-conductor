@@ -151,7 +151,7 @@ test("idempotency: 20 callers share one slow discovery and execution with indepe
 });
 
 test("idempotency: follow-up retries precede busy and replay the original output after later turns", async (t) => {
-  const { request, dispatch, release, events } = gatedCodex(t);
+  const { runtime, request, dispatch, release, events } = gatedCodex(t);
   release("discover");
   release("finish");
   const first = await dispatch(request);
@@ -178,16 +178,31 @@ test("idempotency: follow-up retries precede busy and replay the original output
     assert.equal(replay.turn_id, original.turn_id);
     assert.equal(replay.output_text, original.output_text);
     assert.equal(replay.state, "completed");
+    const page = await dispatch({ ...args, max_chars: 2 });
+    let text = page.output_text;
+    let cursor = page.next_result_cursor;
+    while (cursor) {
+      const { result } = await runtime.handlers.acp_inspect({
+        task_id: first.task_id, result_cursor: cursor, max_chars: 2
+      });
+      assert.equal(result.turn_id, original.turn_id);
+      text += result.output_text;
+      assert.ok(text.length <= original.output_text.length);
+      cursor = result.has_more ? result.next_result_cursor : null;
+    }
+    assert.equal(text, original.output_text);
   }
   assert.deepEqual(events().filter(({ event }) => event === "prompt").map(({ text }) => text), ["first", "second", "third"]);
 });
 
 test("idempotency: failed discovery permits retry of the same request", async (t) => {
-  const { request, dispatch, release, events } = gatedCodex(t);
+  const { request, dispatch, release, events, dataDir } = gatedCodex(t);
   release("discover");
   release("finish");
   release("fail-once");
   assert.equal((await dispatch(request)).error?.code, "agent_not_available");
+  // A zero-TTL negative discovery entry is still fresh within the same millisecond.
+  fs.unlinkSync(path.join(dataDir, "discovery-cache.json"));
   assert.equal((await dispatch(request)).output_text, "first");
   assert.deepEqual(events().map(({ event }) => event), ["probe", "probe", "start", "prompt"]);
 });

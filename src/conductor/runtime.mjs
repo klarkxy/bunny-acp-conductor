@@ -3352,7 +3352,7 @@ class ConductorCoreV2 {
     };
   }
 
-  #buildDispatchSnapshot(record, turn, maxChars) {
+  #buildDispatchSnapshot(record, turn, maxChars, keyed) {
     const current = turn.turn_id === record.latest_turn_id;
     const state = current ? record.lifecycle_state : turn.state;
     const pending = current ? this.#coordinator.listPending(record.task_id) : [];
@@ -3366,7 +3366,9 @@ class ConductorCoreV2 {
       next_cursor: record.last_event_seq ?? 0
     };
     if (v2TerminalPhase(state)) {
-      return { ...base, ...this.#terminalInline(record, turn, maxChars) };
+      const result = this.#terminalInline(record, turn, maxChars);
+      if (keyed && result.truncated) result.next_result_cursor = turn.turn_id + ":" + result.next_result_cursor;
+      return { ...base, ...result };
     }
     const run = this.#activeRuns.get(record.task_id);
     return {
@@ -4168,7 +4170,7 @@ class ConductorCoreV2 {
     if (run?.turnId === turnId && waitMs > 0) await this.#waitForDispatchProgress(run, waitMs);
     const record = store.requireRecord(taskId);
     const turn = record.turns.find(item => item.turn_id === turnId);
-    return this.#buildDispatchSnapshot(record, turn, args.max_chars ?? 32000);
+    return this.#buildDispatchSnapshot(record, turn, args.max_chars ?? 32000, args.metadata?.idempotency_key);
   }
 
   async #newDispatch(args, accept) {
@@ -4393,10 +4395,18 @@ class ConductorCoreV2 {
   }
 
   #buildInspectResult(record, args) {
-    const cursor = this.#parseResultCursor(args.result_cursor);
+    const raw = args.result_cursor ?? "0";
+    const separator = raw.indexOf(":");
+    const prefix = raw.slice(0, separator + 1);
+    const cursor = this.#parseResultCursor(raw.slice(separator + 1));
     const maxChars = args.max_chars ?? 32000;
-    const state = record.lifecycle_state;
-    const turn = this.#latestTurn(record);
+    const turn = prefix ? record.turns.find(item => item.turn_id === raw.slice(0, separator)) : this.#latestTurn(record);
+    if (prefix && !turn) {
+      throw v2Error(ERROR_CODES.INVALID_PARAMS, "Result cursor does not belong to this task.", {
+        details: { reason: "invalid_cursor" }
+      });
+    }
+    const state = prefix && turn.turn_id !== record.latest_turn_id ? turn.state : record.lifecycle_state;
     const terminal = v2TerminalPhase(state);
     let text = "";
     let toolCallsSummary = [];
@@ -4427,8 +4437,8 @@ class ConductorCoreV2 {
       state,
       stop_reason: stopReason,
       output_text: chars.slice(start, end).join(""),
-      result_cursor: String(cursor),
-      next_result_cursor: String(end),
+      result_cursor: prefix + cursor,
+      next_result_cursor: prefix + end,
       has_more: end < chars.length,
       truncated: end < chars.length,
       tool_calls_summary: toolCallsSummary,
@@ -4486,7 +4496,7 @@ class ConductorCoreV2 {
       });
     }
     const waitMs = args.wait_ms ?? 0;
-    if (waitMs <= 0 || v2TerminalPhase(record.lifecycle_state) || record.lifecycle_state === "waiting_permission") {
+    if (waitMs <= 0 || args.result_cursor?.includes(":") || v2TerminalPhase(record.lifecycle_state) || record.lifecycle_state === "waiting_permission") {
       return this.#buildInspectDetail(record, args, false);
     }
     const baseline = {
