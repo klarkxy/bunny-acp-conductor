@@ -49,23 +49,34 @@ export function launchEnvironment(spec, host, platform) {
   const env = buildSpawnEnvironment({ env: constants }, host, platform);
   const environment = {};
   const normalize = key => platform === 'win32' ? key.toUpperCase() : key;
-  const explicit = new Set(Object.keys(constants).map(normalize));
+  const explicit = new Map(Object.entries(constants).map(([key, value]) => [normalize(key), value]));
   for (const key of tracked) {
     const actual = Object.keys(env).find(name => normalize(name) === key);
     environment[key] = { present: Boolean(actual && env[actual].trim()), source: explicit.has(key) ? 'explicit' : actual ? 'host' : 'missing' };
   }
-  return { env, environment };
+  return { env, environment, explicit };
 }
 
 export function resolveAgentLaunchPlan(spec, { cwd, env: host, platform, base = process.cwd() }) {
   checkLaunchInput(spec);
-  const { env, environment } = launchEnvironment(spec, host, platform);
-  const { command, args = [], env: constants = {} } = spec;
+  const { env, environment, explicit } = launchEnvironment(spec, host, platform);
+  const { command, args = [] } = spec;
+  const windows = platform === 'win32';
+  const pathKey = Object.keys(env).find(key => (windows ? key.toUpperCase() : key) === 'PATH');
+  if (pathKey && env[pathKey]) {
+    const delimiter = windows ? ';' : ':';
+    env[pathKey] = env[pathKey].split(delimiter).map(part => {
+      const dir = windows ? part.trim().replace(/^"(.*)"$/, '$1') : part;
+      if (windows && !dir) return '';
+      return path.isAbsolute(dir) || (windows && path.win32.isAbsolute(dir)) ? dir : path.resolve(base, dir);
+    }).join(delimiter);
+    if (explicit.has('PATH')) explicit.set('PATH', env[pathKey]);
+  }
   const launch = resolveCommandLaunch({ command, args, cwd: base, env, platform });
   const target = fs.realpathSync(launch.resolvedPath);
   const entry = launch.shimType === 'npm-node-shim' ? fs.realpathSync(launch.spawnArgs[0]) : target;
   const signature = createHash('sha256').update(JSON.stringify([
-    command, args, spec.driver ?? "acp", Object.entries(constants).sort(([a], [b]) => a.localeCompare(b)),
+    command, args, spec.driver ?? "acp", [...explicit].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
     target, entry, launch.spawnCommand, launch.spawnArgs, launch.shimType
   ])).digest('hex');
   return { ...launch, cwd: path.resolve(cwd), env, signature,

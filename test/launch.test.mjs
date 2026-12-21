@@ -1,3 +1,5 @@
+import { spawnSync } from 'node:child_process';
+import { basename, dirname } from 'node:path';
 import test from 'node:test';
 import { resolveAgentLaunchPlan } from '../src/launch-plan.mjs';
 import assert from 'node:assert/strict';
@@ -68,7 +70,7 @@ test('Windows environment origins omit credentials and preserve developer variab
   const options = { cwd: process.cwd(), env: host, platform: 'win32' };
   const spec = { command: process.execPath, env: { Path: 'explicit' } };
   const { env, summary } = resolveAgentLaunchPlan(spec, options);
-  assert.equal(env.Path, 'explicit');
+  assert.equal(env.Path, join(process.cwd(), 'explicit'));
   assert.equal(env.PATH, undefined);
   assert.equal(env.USER_DEV, 'keep');
   assert.equal(env.MINIMAX_HOST, undefined);
@@ -78,4 +80,26 @@ test('Windows environment origins omit credentials and preserve developer variab
   assert.equal(summary.environment.HTTPS_PROXY.source, 'host');
   assert.doesNotMatch(JSON.stringify(summary), /fake-private|localhost/);
   assert.throws(() => resolveAgentLaunchPlan({ ...spec, env: { HTTPS_PROXY: host.HTTPS_PROXY } }, options), { code: 'invalid_params' });
+});
+
+test('resume identity follows the winning Windows constant', () => {
+  const plan = env => resolveAgentLaunchPlan({ command: process.execPath, env }, {
+    cwd: process.cwd(), platform: 'win32', env: {}
+  });
+  const first = plan({ Flag: 'one', FLAG: 'two' });
+  const reordered = plan({ FLAG: 'two', Flag: 'one' });
+  assert.equal(first.env.FLAG, 'two');
+  assert.equal(reordered.env.Flag, 'one');
+  assert.notEqual(first.signature, reordered.signature);
+  assert.equal(first.signature, plan({ flag: 'two' }).signature);
+});
+
+test('child processes use the same relative PATH from a different project cwd', () => {
+  const plan = resolveAgentLaunchPlan({ command: basename(process.execPath), env: { PATH: '.' } }, {
+    base: dirname(process.execPath), cwd: process.cwd(), platform: process.platform, env: {}
+  });
+  const child = spawnSync(basename(process.execPath), ['--version'], { env: plan.env, cwd: plan.cwd, encoding: 'utf8' });
+  assert.equal(child.status, 0, String(child.error));
+  assert.equal(child.stdout.trim(), process.version);
+  assert.equal(plan.env.PATH, dirname(process.execPath));
 });
