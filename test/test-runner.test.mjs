@@ -38,6 +38,15 @@ test("explicit test file runs alone and preserves its exit status", (t) => {
   assert.equal(ambiguous.status, 1);
   assert.match(ambiguous.output, /Ambiguous --stack-trace-limit/);
   assert.doesNotMatch(ambiguous.output, /fixture-executed/);
+  const traced = run([runner, "--trace-uncaught", "test/selected.test.mjs"], cwd);
+  assert.equal(traced.status, 0, traced.output);
+  assert.match(traced.output, /selected-file/);
+  assert.doesNotMatch(traced.output, /unexpected-file|fixture-executed/);
+  const tracedDefaults = run([runner, "--trace-uncaught"], cwd);
+  assert.equal(tracedDefaults.status, 1, tracedDefaults.output);
+  assert.match(tracedDefaults.output, /2 test files/);
+  assert.match(tracedDefaults.output, /unexpected-file/);
+  assert.doesNotMatch(tracedDefaults.output, /fixture-executed/);
   const selected = run([runner, "test/selected.test.mjs"], cwd);
   assert.equal(selected.status, 0, selected.output);
   assert.match(selected.output, /selected-file/);

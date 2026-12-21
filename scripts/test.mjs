@@ -32,7 +32,10 @@ for (const [index, token] of tokens.entries()) {
       (!token.value || (!token.inlineValue && token.value.startsWith("-")))) {
     throw new Error("Missing value for " + token.rawName);
   }
-  if (token.value === undefined && !switches.has(token.name)
+  const flag = token.name.replace(/^no-/, "");
+  const booleanFlag = process.allowedNodeEnvironmentFlags.has("--" + flag)
+    && process.allowedNodeEnvironmentFlags.has("--no-" + flag);
+  if (token.value === undefined && !booleanFlag && !switches.has(token.name)
       && (!tokens[index + 1] || tokens[index + 1].kind === "positional")) {
     throw new Error(`Ambiguous ${token.rawName}: use --option=value or place -- before test paths`);
   }
