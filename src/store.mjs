@@ -64,6 +64,7 @@ function clone(value) {
 function taskView(record) {
   const copy = structuredClone(record);
   delete copy.turns;
+  delete copy.committed;
   return copy;
 }
 

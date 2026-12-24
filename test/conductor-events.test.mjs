@@ -1,3 +1,4 @@
+import { simulateRestart } from "./fixtures/departed-owner.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -673,6 +674,7 @@ test("acp_get_status reports failed and cancelled task summaries with blocking r
   await store.bindSession({ task_id: interruptedCreated.task.task_id, external_session_id: "sess-interrupted" });
   await store.transitionTurn({ task_id: interruptedCreated.task.task_id, turn_id: interruptedCreated.turn.turn_id, to: "dispatching" });
   await store.transitionTurn({ task_id: interruptedCreated.task.task_id, turn_id: interruptedCreated.turn.turn_id, to: "dispatched" });
+  simulateRestart(dataDir, interruptedCreated.task.task_id);
   await store.recoverOnStartup();
   const interruptedStatus = await runtime.handlers.acp_get_status({ task_id: interruptedCreated.task.task_id });
   assert.equal(interruptedStatus.status, "interrupted");

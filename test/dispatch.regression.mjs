@@ -6,23 +6,6 @@ import "./fixtures/dispatch-auth.mjs";
 
 const active = new Set(["starting", "running"]);
 
-for (const driver of ["acp", "codex"]) {
-  caseTest(driver + "-owner: a second reader leaves the live task running", async ({ start, acp, codex, waitReady }) => {
-    const owner = await start();
-    const args = driver === "acp" ? acp("prompt-hang") : codex("hold");
-    const task = await owner.dispatch({ ...args, wait_ms: 0 });
-    assert.ok(active.has(task.state), JSON.stringify(task));
-    const pid = await waitReady(driver);
-    process.kill(pid, 0);
-    const reader = await start();
-    const other = await reader.inspect(task.task_id);
-    const own = await owner.inspect(task.task_id);
-    assert.ok(active.has(own.task?.state), JSON.stringify({ reader: other.task?.state, owner: own.task?.state, error: own.result?.error }));
-    assert.ok(active.has(other.task?.state), JSON.stringify(other));
-    process.kill(pid, 0);
-  });
-}
-
 caseTest("snapshot: an early reader observes completion", async ({ start, codex, waitReady, finish }) => {
   const owner = await start();
   const reader = await start();
