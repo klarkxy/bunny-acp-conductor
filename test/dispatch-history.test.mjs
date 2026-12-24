@@ -146,7 +146,7 @@ caseTest("cancelling replay drain skips session config and session/cancel with u
   const trace = join(dir, "drain.jsonl");
   args.args.push("--keep-draining", "--hang-config-after-load", "--trace", trace);
   const { task_id } = await server.dispatch({ ...args, mode: "plan", model: "demo-model" });
-  await server.dispatch({ task_id, prompt: "again", wait_ms: 0 });
+  await server.dispatch({ task_id, prompt: "again", mode: "plan", model: "demo-model", wait_ms: 0 });
   const deadline = Date.now() + 8000;
   let detail;
   do {
@@ -191,7 +191,7 @@ caseTest("cancelling during a hung session/set_mode converges cleanly without fo
   const trace = join(dir, "hang-config.jsonl");
   args.args.push("--hang-config-after-load", "--trace", trace);
   const { task_id } = await server.dispatch({ ...args, mode: "plan" });
-  await server.dispatch({ task_id, prompt: "hung-mode", wait_ms: 0 });
+  await server.dispatch({ task_id, prompt: "hung-mode", mode: "plan", wait_ms: 0 });
   const deadline = Date.now() + 8000;
   let sent;
   do {
