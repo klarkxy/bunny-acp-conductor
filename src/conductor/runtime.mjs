@@ -3932,9 +3932,13 @@ class ConductorCoreV2 {
       } else if (terminalState === "cancelled") {
         stopReason = "cancelled";
       }
+      const confirmedUndelivered =
+        driverResult?.diagnostics?.prompt_delivered === false ||
+        errorPlain?.details?.prompt_delivered === false;
       let promptDelivered;
-      if (terminalState === "completed" || terminalState === "failed") promptDelivered = true;
-      else if (terminalState === "cancelled" && driverResult?.diagnostics?.prompt_delivered === false) promptDelivered = false;
+      if (terminalState === "completed") promptDelivered = true;
+      else if (confirmedUndelivered) promptDelivered = false;
+      else if (terminalState === "failed") promptDelivered = true;
       else if (terminalState === "cancelled") promptDelivered = forced ? "unknown" : true;
       else promptDelivered = "unknown";
       let reason = null;

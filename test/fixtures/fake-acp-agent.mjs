@@ -431,6 +431,36 @@ async function handleMessage(message) {
       );
       return;
     }
+    if (scenario === "pre-response-session-new-update") {
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "before-response" }] }
+          }
+        }) + "\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "foreign-before-new",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "foreign-before" } }
+          }
+        }) + "\n" +
+        JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId } }) + "\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "after-response" }] }
+          }
+        }) + "\n"
+      );
+      return;
+    }
     sendResult(id, { sessionId });
     if (scenario === "agent-request-after-new") {
       send({ jsonrpc: "2.0", id: 900, method: "fs/read_text_file", params: { sessionId, path: "/tmp/example" } });
@@ -469,6 +499,10 @@ async function handleMessage(message) {
       const late = registerClientRequest(911);
       scopeBatch(local.text("replayed"), local.tool("historical"), local.usage(90), local.permission(910),
         { id, result: {} }, local.text("between"), local.permission(911));
+      if (args.includes("--slow-replay")) {
+        setTimeout(() => scopeBatch(local.text("slow-replay-1")), 120).unref();
+        setTimeout(() => scopeBatch(local.text("slow-replay-2")), 240).unref();
+      }
       if (args.includes("--keep-draining")) {
         setInterval(() => scopeBatch(local.text("draining")), 15).unref();
       }
@@ -1090,6 +1124,15 @@ async function handleMessage(message) {
   }
 
   if (method === "session/cancel") {
+    return;
+  }
+
+  if (
+    (method === "session/set_mode" || method === "session/set_config_option") &&
+    args.includes("--hang-config-after-load") &&
+    knownSessions.size > 0 &&
+    sessionCounter === 0
+  ) {
     return;
   }
 

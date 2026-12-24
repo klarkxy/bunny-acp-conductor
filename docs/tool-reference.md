@@ -171,7 +171,7 @@
 | `timed_out` | 等待到期且未发生目标变化时为 `true`。 |
 | `task` | `TaskSummary`，字段见下表。 |
 | `pending_permissions` | 始终返回；无挂起时为 `[]`。 |
-| `events` | 仅 `include_events: true` 时出现：`{ events: [{ cursor, turn_id, seq, kind, payload, created_at }], next_cursor, has_more }`。 |
+| `events` | 仅 `include_events: true` 时出现：`{ events: [{ cursor, turn_id, seq, kind, replay, late, payload, created_at }], next_cursor, has_more }`。`replay: true` 表示 `session/load` 恢复历史回放，`late: true` 表示真实 `session/prompt` 窗口外的更新（此时 `turn_id` 为 `null`）；正文、工具摘要、usage 与活跃时间戳只统计本轮且 `replay === false && late === false` 的事件。 |
 | `result` | 仅 `include_result: true` 时出现：`{ final, turn_id, state, stop_reason, output_text, result_cursor, next_result_cursor, has_more, truncated, tool_calls_summary, usage, diagnostics, error }`。非终态时 `final: false`，`output_text` 为当前部分输出并按 `max_chars` 分页；终态时 `final: true`，从任务记录的 `output_text` 按 `result_cursor` / `max_chars` 切片。 |
 
 `TaskSummary` 字段：`task_id`、`agent_id`、`profile_id`、`driver`、`launch`（`{ command, args }`）、`cwd`、`external_session_id`、`state`、`permission_mode`、`model`、`mode`、`metadata`（固定含 `bunny_item_id`、`bunny_task_id`）、`active_child`（`{ pid, started_at, command }` 或 `null`）、`active_turn_id`、`latest_turn_id`、`forced_cancel`、`last_error`、`created_at`、`updated_at`、`turns[]`（每项含 `turn_id`、`turn_index`、`state`、`stop_reason`、`error`、`diagnostics`、`forced_cancel`、`started_at`、`completed_at`）。

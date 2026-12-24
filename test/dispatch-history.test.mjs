@@ -88,12 +88,64 @@ caseTest("session/new binds same-write setup updates before prompt", async ({ st
   assert.equal(setup.turn_id, null);
 });
 
-caseTest("cancelling replay drain records an undelivered prompt", async ({ start, acp, dir }) => {
+caseTest("session/new buffers pre-response updates and isolates foreign frames", async ({ start, acp }) => {
+  const server = await start();
+  const first = await server.dispatch(acp("pre-response-session-new-update"));
+  assert.equal(first.state, "completed");
+  const detail = await server.send("inspect", { task_id: first.task_id, include_events: true, limit: 100 });
+  const events = detail.events.events;
+  const commands = events
+    .filter(event => event.kind === "available_commands_update")
+    .map(event => ({
+      name: event.payload.availableCommands?.[0]?.name,
+      replay: event.replay,
+      late: event.late,
+      turn_id: event.turn_id
+    }));
+  assert.deepEqual(commands, [
+    { name: "before-response", replay: false, late: true, turn_id: null },
+    { name: "after-response", replay: false, late: true, turn_id: null }
+  ]);
+  assert.ok(!events.some(event => event.payload.content?.text === "foreign-before"));
+  assert.doesNotMatch(detail.result.output_text, /foreign-before/);
+});
+
+caseTest("slow post-load replay frames spaced beyond 80ms stay isolated from turn output", async ({ start, acp, dir }) => {
+  const server = await start();
+  const args = acp("prompt-scopes");
+  args.args.push("--session-id", "slow-sess", "--slow-replay");
+  const first = await server.dispatch({ ...args, permission_mode: "on-request" });
+  assert.equal(first.state, "completed", JSON.stringify(first));
+  const waiting = await server.dispatch({ task_id: first.task_id, prompt: "other-sess", wait_ms: 8000 });
+  assert.equal(waiting.state, "waiting_permission", JSON.stringify(waiting));
+  assert.equal(waiting.partial_output_text, "slow-sess");
+  const [pending] = waiting.pending_permissions;
+  const done = await server.send("respond_permission", {
+    task_id: first.task_id,
+    request_id: pending.request_id,
+    decision: "allow_once",
+    wait_ms: 8000
+  });
+  assert.equal(done.state, "completed", JSON.stringify(done));
+  assert.equal(done.output_text, "slow-sess tail");
+  const detail = await server.send("inspect", { task_id: first.task_id, include_events: true, limit: 100 });
+  const turns = history(dir, first.task_id);
+  assert.equal(turns[1].output_text, "slow-sess tail");
+  for (const text of ["slow-replay-1", "slow-replay-2"]) {
+    const event = detail.events.events.find(item => item.payload.content?.text === text);
+    assert.ok(event, text);
+    assert.equal(event.replay, false);
+    assert.equal(event.late, true);
+    assert.equal(event.turn_id, null);
+  }
+});
+
+caseTest("cancelling replay drain skips session config and session/cancel with undelivered prompt", async ({ start, acp, dir }) => {
   const server = await start();
   const args = acp("prompt-scopes");
   const trace = join(dir, "drain.jsonl");
-  args.args.push("--keep-draining", "--trace", trace);
-  const { task_id } = await server.dispatch(args);
+  args.args.push("--keep-draining", "--hang-config-after-load", "--trace", trace);
+  const { task_id } = await server.dispatch({ ...args, mode: "plan", model: "demo-model" });
   await server.dispatch({ task_id, prompt: "again", wait_ms: 0 });
   const deadline = Date.now() + 8000;
   let detail;
@@ -107,9 +159,49 @@ caseTest("cancelling replay drain records an undelivered prompt", async ({ start
     assert.ok(Date.now() < deadline, "expected cancellation to settle");
   } while (!detail.result.final);
   assert.equal(detail.task.state, "cancelled");
+  assert.equal(detail.task.forced_cancel, false);
+  assert.equal(detail.result.diagnostics.forced_cancel, false);
+  assert.equal(detail.result.diagnostics.prompt_delivered, false);
+  assert.equal(detail.result.diagnostics.retry_safe, true);
+  const sent = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line).message);
+  const loadIndex = sent.findIndex(message => message.method === "session/load");
+  assert.ok(loadIndex >= 0);
+  const afterLoad = sent.slice(loadIndex + 1);
+  assert.equal(afterLoad.some(message => message.method === "session/set_mode"), false);
+  assert.equal(afterLoad.some(message => message.method === "session/set_config_option"), false);
+  assert.equal(afterLoad.some(message => message.method === "session/cancel"), false);
+  assert.equal(sent.filter(message => message.method === "session/prompt").length, 1);
+  const storedTurn = history(dir, task_id)[1];
+  assert.equal(storedTurn.forced_cancel, false);
+  assert.equal(storedTurn.diagnostics.prompt_delivered, false);
+  assert.equal(storedTurn.diagnostics.retry_safe, true);
+  // Because forced_cancel is false, follow-up does not require force_resume.
+  const resumed = await server.dispatch({ task_id, prompt: "follow-up-without-force", wait_ms: 0 });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal((await server.send("cancel", { task_id })).accepted, true);
+  do {
+    detail = await server.send("inspect", { task_id, wait_ms: 200 });
+    assert.ok(Date.now() < deadline, "expected follow-up cancel to settle");
+  } while (!detail.result.final);
+});
+
+caseTest("replay drain timeout fails with prompt_delivered=false and retry_safe=true", async ({ start, acp, dir }) => {
+  const server = await start();
+  const args = acp("prompt-scopes");
+  const trace = join(dir, "drain-timeout.jsonl");
+  args.args.push("--keep-draining", "--trace", trace);
+  const { task_id } = await server.dispatch(args);
+  const failed = await server.dispatch({ task_id, prompt: "never-delivered", wait_ms: 10000 });
+  assert.equal(failed.state, "failed", JSON.stringify(failed));
+  assert.equal(failed.error?.code, "session_setup_failed");
+  assert.equal(failed.error?.details?.reason, "replay_drain_timeout");
+  assert.equal(failed.diagnostics?.prompt_delivered, false);
+  assert.equal(failed.diagnostics?.retry_safe, true);
+  const storedTurn = history(dir, task_id)[1];
+  assert.equal(storedTurn.diagnostics.prompt_delivered, false);
+  assert.equal(storedTurn.diagnostics.retry_safe, true);
   const sent = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line).message);
   assert.equal(sent.filter(message => message.method === "session/prompt").length, 1);
-  assert.equal(history(dir, task_id)[1].diagnostics.prompt_delivered, false);
 });
 
 caseTest("cancel rejects approvals but retains prompt updates through the response", async ({ start, acp, dir }) => {

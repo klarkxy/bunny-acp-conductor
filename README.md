@@ -108,7 +108,7 @@ MCP Client 的 stdio 配置与 `bunny-acp-conductor.mcp.json` 相同：`command`
 
 ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表示加载会话时收到的历史更新，`late: true` 表示真实 prompt 窗口外的更新，后者的 `turn_id` 为空。两者仅供事件查询。拼接正文时只取本轮且两个标记均为 `false` 的消息。其他会话的更新会被丢弃，窗口外或会话不匹配的审批返回 `cancelled`。
 
-`session/load` 响应行结束 `replay` 窗口。此后直到发出 prompt，整个排空和配置阶段收到的同会话更新都标为 `late: true`、`replay: false`、`turn_id: null`，即使和加载响应在同一批到达。此时协议没有提供可确认的历史归属。排空只推迟新 prompt 的发送，不延长回放标记。`session/prompt` 响应前的有效尾帧仍属于本轮，响应后的更新标为 `late`。ACP 更新缺少 prompt ID，若代理在新 prompt 发出后才通过同一连接发送同会话的无标识旧帧，客户端无法区分，按当前唯一在途 prompt 处理。
+`session/new` 响应行之前（含同一写块内位于响应行前）到达的 `session/update` 会先按序暂存，待响应行同步绑定 `sessionId` 后立即校验归属：匹配本会话的标为 `late: true`、`turn_id: null` 保留在事件流中，外会话帧丢弃并记去重诊断。`session/load` 响应行结束 `replay` 窗口；此后直到写出 `session/prompt`，排空与配置阶段收到的同会话更新都标为 `late: true`、`replay: false`、`turn_id: null`（此时协议没有提供可确认的历史归属）。排空通过事件驱动静默窗口（默认 250 ms，受限于 5 s 及请求超时上限）延迟发送新 prompt，不延长回放标记；排空超时或任意写前准备失败均记录 `prompt_delivered: false`、`retry_safe: true`。写前取消直接跳过 `session/set_mode`、`session/set_config_option`、`session/cancel` 与 `session/prompt`，稳定收敛为 `cancelled` 且 `prompt_delivered: false`、`forced_cancel: false`。`session/prompt` 响应前的有效尾帧仍属于本轮，响应后的更新标为 `late`。ACP 更新缺少 prompt ID，若代理在新 prompt 发出后才通过同一连接发送同会话的无标识旧帧，客户端无法区分，按当前唯一在途 prompt 处理。
 
 4. **同会话续派**：任务达到 `completed`（或可续派的 `cancelled`）后，用 `acp_dispatch` 传 `task_id` 与新 `prompt`。续派省略 `permission_mode` 时沿用任务当前值。
 

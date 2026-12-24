@@ -24,7 +24,7 @@
 | `status`、`prompt_delivered` | 任务状态与 task 级投递投影。 |
 | `current_turn` | 当前 turn 的 `turn_id`、`seq`、`phase`、`stop_reason`、`prompt_delivered`、`outcome`、`forced_cancel`、`reason`、`started_at`、`finished_at`、`error`（仅 `code`/`message`/`retryable`）。 |
 | `external_session_id` | 已绑定外部会话 ID；绑定前为 `null`。 |
-| `last_event_seq`、`earliest_cursor`、`last_event_at` | 最近分配的事件序号、保留窗口起点、最近事件时间。 |
+| `last_event_seq`、`earliest_cursor`、`last_event_at` | 最近分配的事件序号、保留窗口起点、最近实时有效事件时间（`replay`/`late` 事件只推进 `last_event_seq`，不刷新 `last_event_at` 与 `updated_at`）。 |
 | `last_error` | 任务最后错误（`code`/`message`/`retryable`）或 `null`。 |
 | `blocking_reason` | 仅终态失败/不确定任务给出阻塞结论：`failed` 取最后错误码或 turn 原因；`unknown`、`interrupted` 取错误码或 turn 原因；其余状态（含进行中、`completed`、`cancelled`）为 `null`。 |
 | `cancel_requested_at`、`created_at`、`updated_at` | 取消接受时间与任务时间戳。 |
@@ -57,7 +57,7 @@
 
 ## 持久化、游标与保留
 
-事件追加到 `store/events/<task_id>.jsonl`，每行一个 JSON 事件；每次追加同步更新 `task.last_event_seq`、`task.last_event_at` 与保留起点 `task.earliest_available_seq`。事件写入与状态更新在同一存储事务内串行执行，`listEvents()` 通过同一队列读取，避免读到半提交状态。
+事件追加到 `store/events/<task_id>.jsonl`，每行一个 JSON 事件；每次追加同步更新 `task.last_event_seq` 与保留起点 `task.earliest_available_seq`，仅实时有效事件（`!replay && !late`）刷新 `task.last_event_at` 与 `task.updated_at`（回放与迟到事件只推进游标，不刷新活跃时钟）。事件写入与状态更新在同一存储事务内串行执行，`listEvents()` 通过同一队列读取，避免读到半提交状态。
 
 - **单行上限**：`max_event_bytes` 合法范围 `512..16777216`（默认 65,536），限制单个事件最终序列化 JSONL 行（含结尾换行）的 UTF-8 字节数。完整事件行超限时把 `payload` 替换为 `{"truncated":true}` 并置 `truncated=true`，事件保留原 `seq`，重算后的最终行仍受同一上限约束；若事件封装本身仍超过上限（例如极长 `turn_id`），`appendEvent` 拒绝写入并返回校验错误，不写出超限行。
 - **数量上限**：`max_events_per_task` 合法范围 `0..1000000`（默认 20,000）。超限时裁剪最早连续前缀，事件文件与 `earliest_available_seq` 保持连续后缀，不制造中间空洞；`0` 表示保留窗口为空，`earliest_available_seq = last_event_seq + 1`。降低 `max_events_per_task` 时，`setRetentionPolicy` 立即对所有已有事件文件重新应用裁剪。
