@@ -56,8 +56,11 @@
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | - | - | - | - | - |
-| `refresh` | boolean | 否 | `false` | 为 `true` 时忽略缓存，强制重新探测全部候选项并原子重写缓存。 |
-| `custom_agent` | object | 否 | 无 | 现场探测自定义命令：`{ id?, name?, driver?, command, args?, env? }`。`command` 必填非空；`id` 缺省由命令 basename 去扩展名清洗得到；`driver` 缺省 `acp`；`args` 缺省 `[]`；`env` 只允许非敏感字符串常量。 |
+| `refresh` | boolean | 否 | `false` | 为 `true` 时忽略缓存，强制重新探测全部候选项（含已持久化的自定义注册）并原子重写缓存。 |
+| `custom_agent` | object | 否 | 无 | 现场探测自定义命令：`{ id?, name?, driver?, command, args?, env? }`。`command` 必填非空；`id` 缺省由命令 basename 去扩展名清洗得到；`driver` 缺省 `acp`；`args` 缺省 `[]`；`env` 只允许非敏感字符串常量。不能与 `agent_id` 同时传入。 |
+| `agent_id` | string | 否 | 无 | 仅探测单个目标 Agent，避免全量扫描拖慢等待窗口；不能与 `custom_agent` 同时传入。 |
+| `session_preflight` | boolean | 否 | `false` | 显式单目标会话预检（需同时指定 `agent_id` 或 `custom_agent`，且必须提供 `cwd`）。默认关闭。对 ACP 执行 `initialize` + `session/new` 后清理子进程，**不发送 prompt、不自动登录，但可能创建空外部会话**；对 Codex 明确报告不支持无生成预检，仅校验版本身份与 `exec --help`。 |
+| `cwd` | string | 否 | 无 | 显式 `session_preflight: true` 时必填的已有工作目录路径；未开启 `session_preflight` 时禁止传入。 |
 
 **成功返回**
 
@@ -74,18 +77,22 @@
 | `resolved_path` | 解析到的可执行文件或脚本路径；未安装时为 `null`。 |
 | `installed`、`available` | 是否找到可执行入口、是否通过探测。 |
 | `reason` | `null`、`executable_not_found` 或 `probe_failed`。 |
+| `probe_level`（可选） | 已验证层级：`none`（未找到或参数无效）、`installed`（找到入口但协议探测失败）、`protocol`（ACP 握手或 Codex 身份+`exec --help` 通过）、`session`（显式 ACP `session/new` 预检通过）。 |
+| `readiness`（可选） | 分层状态 `{ installed, protocol_ready, session_ready }`；未做会话预检或 Codex 不支持预检时 `session_ready` 为 `null`。 |
+| `failure_phase`（可选） | 失败阶段或 `null`：`resolve`、`validate`、`version`、`exec_help`、`initialize`、`session_new`、`discovery_timeout`、`unsupported_driver`。 |
 | `version` | ACP `agentInfo.version` 或 Codex `--version` 输出；未知时为 `null`。 |
 | `capabilities` | 能力快照（ACP 为握手协商结果；Codex 为固定 `{ loadSession: true, promptCapabilities: { image: false, embeddedContext: false }, supportsResume: true }`）。 |
-| `auth_status` | `ready`、`auth_required` 或 `unknown`。探测提示，不是权威登录校验。 |
+| `auth_status` | `ready`、`auth_required` 或 `unknown`。默认探测不做登录校验保持 `unknown`，显式 ACP `session_preflight` 成功时为 `ready`，遇鉴权错误时为 `auth_required`。 |
 | `auth_methods` | Agent 声明的登录方式 ID 或名称数组。 |
 | `source` | `builtin`、`config` 或 `custom`。 |
 | `error_message` | 探测失败的限长脱敏说明或 `null`。 |
-| `error_code`（可选） | 探测或校验失败时的细化错误码（如 `invalid_params`、`probe_timeout`）。 |
+| `error_code`（可选） | 探测或校验失败时的细化错误码（如 `invalid_params`、`not_codex_cli`、`unsupported_codex_cli`、`auth_required`、`probe_timeout`、`discovery_timeout`）。 |
 | `shim_type`、`signature`、`launch`（可选） | 启动解析扩展诊断：`shim_type` 为可执行包装类型，`signature` 为启动目标指纹，`launch` 含来源、解析路径及非敏感环境来源表 `environment`。 |
+| `session_preflight`（可选） | 显式 `session_preflight: true` 时返回单目标预检摘要（`checked`、`ready`、`supported`、`cwd` 及说明/失败诊断）；不创建任务历史记录。 |
 
 **行为要点**
 
-- 缓存有效期默认 600000ms（10 分钟）；损坏的缓存文件视为过期并重新探测，不导致插件启动失败。
+- 缓存有效期默认 600000ms（10 分钟），并在 `config.json`、`custom-agents.json`、`PATH` 或已解析可执行文件身份变化时自动失效；损坏的缓存文件视为过期并重新探测，不导致插件启动失败。全量探测限制并发与总超时并共享进行中探针，按 `agent_id` 派发时优先单目标解析，不被其他慢目标阻塞。
 - 未找到命令时对应条目标记 `installed: false`、`available: false`、`reason: "executable_not_found"`；握手失败或超时标记 `installed: true`、`available: false`、`reason: "probe_failed"`，不返回工具级错误。
 - 可选 `config.json` 存在时，同名 `profile_id` 覆盖内置项，新 ID 追加为候选项；文件存在但 JSON 或 schema 非法时返回 `config_invalid`。`custom_agent` 结构非法返回 `invalid_params` 或 `invalid_command`；探测成功结果写入缓存，后续可在 `acp_dispatch` 中按 `agent_id` 引用。
 

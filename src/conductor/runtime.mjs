@@ -3006,6 +3006,9 @@ function v2PublicAgentSnapshot(agent) {
     installed: agent.installed === true,
     available: agent.available === true,
     reason: agent.reason === null || agent.reason === undefined ? null : String(agent.reason),
+    ...(typeof agent.probe_level === "string" ? { probe_level: agent.probe_level } : {}),
+    ...(isPlainObject(agent.readiness) ? { readiness: agent.readiness } : {}),
+    ...(agent.failure_phase !== undefined ? { failure_phase: typeof agent.failure_phase === "string" ? agent.failure_phase : null } : {}),
     version: typeof agent.version === "string" ? agent.version : null,
     capabilities: isPlainObject(agent.capabilities) ? agent.capabilities : null,
     auth_status: authStatus,
@@ -3014,6 +3017,7 @@ function v2PublicAgentSnapshot(agent) {
     ...(typeof agent.shim_type === "string" ? { shim_type: agent.shim_type } : {}),
     ...(typeof agent.signature === "string" ? { signature: agent.signature } : {}),
     launch: agent.launch ?? null,
+    ...(isPlainObject(agent.session_preflight) ? { session_preflight: agent.session_preflight } : {}),
     error_message: typeof agent.error_message === "string" ? agent.error_message : null,
     ...(typeof agent.error_code === "string" ? { error_code: agent.error_code } : {})
   };
@@ -3515,6 +3519,7 @@ class ConductorCoreV2 {
       configPath,
       refresh: false,
       customAgent: null,
+      agentId,
       env: this.#env(),
       platform: this.#platform()
     };
@@ -3539,6 +3544,9 @@ class ConductorCoreV2 {
           agent_id: agentId,
           available_ids: availableIds,
           reason: agent ? (agent.reason ?? "probe_failed") : "not_found",
+          ...(typeof agent?.probe_level === "string" ? { probe_level: agent.probe_level } : {}),
+          ...(isPlainObject(agent?.readiness) ? { readiness: agent.readiness } : {}),
+          ...(typeof agent?.failure_phase === "string" ? { failure_phase: agent.failure_phase } : {}),
           ...(typeof agent?.error_code === "string" ? { error_code: agent.error_code } : {}),
           ...(typeof agent?.error_message === "string" ? { error_message: agent.error_message } : {})
         }
@@ -4122,23 +4130,39 @@ class ConductorCoreV2 {
 
   async #discoverAgents(args) {
     this.#assertOpen();
+    const sessionPreflight = args.session_preflight === true;
+    const preflightCwd = sessionPreflight ? v2ValidateCwd(args.cwd) : null;
     const discoveryOptions = {
       dataDir: this.#dataDir(),
       configPath: this.#configPath(),
       refresh: args.refresh === true,
       customAgent: args.custom_agent ?? null,
+      agentId: args.agent_id ?? null,
+      sessionPreflight,
+      cwd: preflightCwd,
       env: this.#env(),
       platform: this.#platform()
     };
     if (Number.isFinite(this.#options.probeTimeoutMs)) discoveryOptions.probeTimeoutMs = this.#options.probeTimeoutMs;
     if (Number.isFinite(this.#options.cacheTtlMs)) discoveryOptions.cacheTtlMs = this.#options.cacheTtlMs;
     const result = await discoverAgents(discoveryOptions);
+    const agents = Array.isArray(result.agents) ? result.agents.map(v2PublicAgentSnapshot).filter(Boolean) : [];
+    if (sessionPreflight && args.agent_id && agents.length === 0) {
+      throw v2Error("agent_not_available", "Agent " + args.agent_id + " is not registered or known.", {
+        retryable: false,
+        details: {
+          agent_id: args.agent_id,
+          available_ids: Array.isArray(result.available_ids) ? [...result.available_ids] : [],
+          reason: "not_found"
+        }
+      });
+    }
     return {
       ok: true,
       discovered_at: result.discovered_at,
       from_cache: result.from_cache === true,
       available_ids: Array.isArray(result.available_ids) ? [...result.available_ids] : [],
-      agents: Array.isArray(result.agents) ? result.agents.map(v2PublicAgentSnapshot).filter(Boolean) : []
+      agents
     };
   }
 
