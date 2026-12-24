@@ -737,6 +737,7 @@ export class AcpDriver {
         }
       };
     } catch (error) {
+      if (!run.cancelRequested) run.terminalOutcomeBeforeCancel = true;
       const isWriteError = writeError !== undefined && error === writeError;
       const failure = asAcpError(error);
       if (failure.code === ERROR_CODES.SPAWN_FAILED && method !== null) progress("spawn", null);

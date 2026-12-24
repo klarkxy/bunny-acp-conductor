@@ -883,6 +883,8 @@ export class PermissionCoordinator {
     this._pending = new Map();
   }
 
+  // AbortSignal pending-permission cancellation adapted from openclaw/acpx@efc2088a
+  // src/acp/client.ts (MIT, see ./acp/acpx-LICENSE.txt and ../THIRD_PARTY_NOTICES.md).
   enqueuePendingRequest({
     taskId,
     turnId = null,

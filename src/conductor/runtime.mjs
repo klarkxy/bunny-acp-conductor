@@ -3242,7 +3242,6 @@ class ConductorCoreV2 {
           resolve(value);
         };
         const timer = setTimeout(() => finish(null), remaining);
-        if (typeof timer.unref === "function") timer.unref();
         Promise.resolve(promise).then(finish, () => finish(null));
       });
     };
@@ -3290,6 +3289,16 @@ class ConductorCoreV2 {
         }
       }
       const store = this.#store;
+      if (store && this.#uncommittedFinals.size > 0) {
+        for (const [taskId, pendingRecord] of [...this.#uncommittedFinals]) {
+          try {
+            store.persistRecord(pendingRecord);
+            this.#uncommittedFinals.delete(taskId);
+          } catch {
+            // Best effort final flush before closing the store.
+          }
+        }
+      }
       this.#store = null;
       this.#opening = null;
       if (store) {
@@ -3930,7 +3939,6 @@ class ConductorCoreV2 {
         Promise.resolve(promise),
         new Promise((resolve) => {
           timer = setTimeout(() => resolve(null), timeoutMs);
-          if (typeof timer.unref === "function") timer.unref();
         })
       ]);
     } finally {
@@ -4305,7 +4313,23 @@ class ConductorCoreV2 {
       }
       let closeOutcome = null;
       try {
-        if (run.driver) closeOutcome = await run.driver.close();
+        if (run.driver) {
+          if (run.closing || this.#closeRequested) {
+            let closeTimer = null;
+            try {
+              closeOutcome = await Promise.race([
+                run.driver.close(),
+                new Promise((resolve) => {
+                  closeTimer = setTimeout(() => resolve({ exitConfirmed: false }), 500);
+                })
+              ]);
+            } finally {
+              if (closeTimer !== null) clearTimeout(closeTimer);
+            }
+          } else {
+            closeOutcome = await run.driver.close();
+          }
+        }
       } catch {
         closeOutcome = { exitConfirmed: false };
       }
@@ -4391,6 +4415,8 @@ class ConductorCoreV2 {
       }
       const forced = terminalState === "cancelled" && !exitUnconfirmed && (
         run.cancelOutcome?.forcedCancel === true ||
+        driverExitStatus?.forced === true ||
+        run.driver?.exitStatus?.forced === true ||
         (isPlainObject(driverResult?.diagnostics) && driverResult.diagnostics.forced_cancel === true)
       );
       let errorPlain = null;

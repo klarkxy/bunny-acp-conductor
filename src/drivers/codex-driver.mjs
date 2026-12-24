@@ -258,7 +258,7 @@ export class CodexDriver {
 
   hasActivePrompt() {
     const run = this._activeRun;
-    return Boolean(run && !run.settled && !this._closed);
+    return Boolean(run && !run.settled && !run.terminalOutcomeBeforeCancel && !this._closed);
   }
 
   async runTurn(options = {}) {
@@ -412,6 +412,7 @@ export class CodexDriver {
       pid: Number.isInteger(child.pid) ? child.pid : null,
       diagnostics,
       settled: false,
+      terminalOutcomeBeforeCancel: false,
       cancelRequested: Boolean(signal?.aborted),
       cancelPromise: null,
       forcedCancel: false,
@@ -424,6 +425,7 @@ export class CodexDriver {
     this._activeRun = run;
     this._child = child;
     const onExternalAbort = () => {
+      if (run.terminalOutcomeBeforeCancel) return;
       run.cancelRequested = true;
       if (!run.cancelPromise && !run.settled) {
         void this.cancel({ reason: "signal_aborted", graceMs: 3000 });
@@ -485,7 +487,10 @@ export class CodexDriver {
         }
       }
       run.turn.apply(event);
-      if (run.turn.failure || run.turn.completed) startDrainTimer();
+      if (run.turn.failure || run.turn.completed) {
+        if (!run.cancelRequested) run.terminalOutcomeBeforeCancel = true;
+        startDrainTimer();
+      }
     });
     const stderrDecoder = new StringDecoder("utf8");
     const failStream = (reason, error) => {
@@ -538,13 +543,13 @@ export class CodexDriver {
     });
     let drainTimer;
     const startDrainTimer = () => {
-      if (drainTimer || run.settled || run.cancelRequested) return;
+      if (drainTimer || run.settled || (run.cancelRequested && !run.terminalOutcomeBeforeCancel)) return;
       drainTimer = setTimeout(() => {
         const { code = null, signal = null } = run.exitInfo ?? {};
-        if (run.settled || run.cancelRequested) return;
+        if (run.settled || (run.cancelRequested && !run.terminalOutcomeBeforeCancel)) return;
         run.stderrBuffer += stderrDecoder.end();
         flushStdout();
-        if (run.settled || run.cancelRequested) return;
+        if (run.settled || (run.cancelRequested && !run.terminalOutcomeBeforeCancel)) return;
         if (run.turn.failure || run.turn.completed) {
           if (run.exitInfo) diagnostics.drain_timeout = true;
           else diagnostics.exit_timeout = true;
@@ -571,17 +576,17 @@ export class CodexDriver {
     });
     // Only close guarantees both pipes have drained, including inherited handles.
     child.once("close", (code, signal) => {
-      if (run.settled || run.cancelRequested) return;
+      if (run.settled || (run.cancelRequested && !run.terminalOutcomeBeforeCancel)) return;
       run.exitInfo = { code, signal };
       run.stderrBuffer += stderrDecoder.end();
       flushStdout();
       finishTurn(code, signal);
     });
     const finishTurn = (code, signal) => {
-      if (run.settled || run.cancelRequested) return;
+      if (run.settled || (run.cancelRequested && !run.terminalOutcomeBeforeCancel)) return;
       const summary = stderrSummary(run, envSecrets);
       const outcome = run.turn.finalize(code, signal, summary, run.stderrBuffer);
-      if (run.settled || run.cancelRequested) return;
+      if (run.settled || (run.cancelRequested && !run.terminalOutcomeBeforeCancel)) return;
       run.settled = true;
       if (outcome.stopReason === "end_turn") {
         emitUpdate({ type: "end_turn", payload: { stopReason: "end_turn" }, unknown: false });
@@ -590,6 +595,7 @@ export class CodexDriver {
           externalSessionId: run.turn.threadId,
           usage: run.turn.usage,
           capabilities: CODEX_CAPABILITIES,
+          terminalBeforeCancel: run.terminalOutcomeBeforeCancel === true,
           diagnostics: { ...diagnostics, ...(code !== 0 || signal ? { exit_code: code, signal } : {}) }
         });
         return;
@@ -601,7 +607,7 @@ export class CodexDriver {
         payload: { message: auth ? message : (rawMessage ?? message) },
         unknown: false
       });
-      run.rejectResult(driverError(errorCode, message, {
+      const failureError = driverError(errorCode, message, {
         phase: "turn_running",
         reason: auth ? "auth_required" : processExit ? "process_exited" :
           run.turn.failure || run.turn.lastError ? "agent_error" : "exited_without_turn_completed",
@@ -613,7 +619,9 @@ export class CodexDriver {
         ...(diagnostics.stream_error && { stream_error: diagnostics.stream_error }),
         ...(diagnostics.drain_timeout && { drain_timeout: true }),
         ...(diagnostics.exit_timeout && { exit_timeout: true })
-      }));
+      });
+      if (run.terminalOutcomeBeforeCancel) failureError.terminalBeforeCancel = true;
+      run.rejectResult(failureError);
     };
 
     if (typeof onChildSpawned === "function" && Number.isInteger(child.pid)) {
@@ -673,7 +681,7 @@ export class CodexDriver {
 
   async cancel({ reason = null, graceMs = 3000 } = {}) {
     const run = this._activeRun;
-    if (!run || run.settled) return { cancelled: false, forcedCancel: false };
+    if (!run || run.settled || run.terminalOutcomeBeforeCancel) return { cancelled: false, forcedCancel: false };
     if (run.cancelPromise) return run.cancelPromise;
     run.cancelRequested = true;
     run.cancelReason = typeof reason === "string" ? reason : null;
