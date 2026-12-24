@@ -126,7 +126,8 @@
 
 **续派规则**
 
-- 任务不存在返回 `task_not_found`。任务处于 `starting`、`running`、`waiting_permission` 或 `cancelling` 时返回 `task_busy`（`retryable: true`），`details` 附 `task_id`、`turn_id` 与 `pending_permissions`。
+- 任务不存在返回 `task_not_found`。本实例活跃任务处于 `starting`、`running`、`waiting_permission` 或 `cancelling` 时返回 `task_busy`（`retryable: true`），`details` 附 `task_id`、`turn_id` 与 `pending_permissions`。
+- 由其他实例持有的活跃任务续派返回 `task_owner_conflict`（`details.reason: "foreign_owner"`，或恢复认领期间为 `"lock_busy"`）；归属或子进程退出证据不足返回 `task_owner_unknown`（`details.reason: "identity_unknown"`）。当原 owner 已确认退出时，显式传 `force_resume: true` 可按需锁内核验并清理孤儿进程后恢复续派（若原 owner 仍存活则仍拒绝并报 `foreign_owner`）。
 - 拥有非空 `external_session_id` 且状态为 `completed`、`failed` 或未强制取消的 `cancelled` 时可直接续派。
 - 状态为 `interrupted`、`unknown` 或 `cancelled` 且 `forced_cancel === true` 时，未传 `force_resume: true` 返回 `task_resume_confirmation_required`；`details` 固定包含 `task_id`、`external_session_id`、`lifecycle_state`、`forced_cancel` 与 `last_turn_summary`。传 `force_resume: true` 后复用原外部会话；需要恢复但没有 `external_session_id` 时返回 `external_session_id_missing`。
 - 每轮 turn 重新拉起独立子进程，并以任务记录的 `external_session_id` 恢复会话：ACP 走 `session/load`，Codex 走 `resume <thread_id>`。不存在跨 turn 复用的存活子进程。
@@ -170,10 +171,10 @@
 
 | 字段 | 说明 |
 | - | - |
-| `timed_out` | 等待到期且未发生目标变化时为 `true`。外部只读任务在 `wait_ms > 0` 时按剩余预算异步退避重读磁盘，状态、轮次或拥有者变化、进入终态或确认原 owner 退出时提前返回。 |
+| `timed_out` | 等待到期且未发生目标变化时为 `true`。外部只读任务在 `wait_ms > 0` 时按剩余预算异步退避重读磁盘，状态、轮次或拥有者变化、进入终态或确认原 owner 退出时提前返回（只读查询不改写任务文件；若确认原 owner 退出导致状态滞留非终态，可核验工作区后以 `force_resume: true` 按需恢复）。 |
 | `task` | `TaskSummary`，字段见下表，并附运行期生成的 `snapshot_source`（`"local"` 表示本地运行快照，`"disk"` 表示磁盘快照，不写入任务文件）。 |
 | `pending_permissions` | 始终返回；无挂起时为 `[]`。**注意**：当 `task.snapshot_source === "disk"` 时，挂起审批仅存在于拥有者内存，因此 `pending_permissions: []` 不代表无需审批；应结合 `task.state === "waiting_permission"` 判断并回到拥有者实例处理。 |
-| `events` | 仅 `include_events: true` 时出现：`{ events: [{ cursor, turn_id, seq, kind, replay, late, payload, created_at }], next_cursor, has_more }`。当 `task.snapshot_source === "disk"` 时，外部实例内存中没有该任务的流式事件，返回空页且 `next_cursor` 保持 `after_cursor`。`replay: true` 表示 `session/load` 恢复历史回放，`late: true` 表示真实 `session/prompt` 窗口外的更新（此时 `turn_id` 为 `null`）；正文、工具摘要、usage 与活跃时间戳只统计本轮且 `replay === false && late === false` 的事件。 |
+| `events` | 仅 `include_events: true` 时出现：`{ events: [{ cursor, turn_id, seq, kind, replay, late, payload, created_at }], next_cursor, has_more }`。对于其他实例拥有或最新轮次由其他实例执行的外部磁盘快照，当前实例内存中没有该轮流式事件，返回空页且 `next_cursor` 保持 `after_cursor`（本实例自己完成的轮次在终态落盘后虽标 `snapshot_source: "disk"`，仍可能返回本实例内存保留事件）。`replay: true` 表示 `session/load` 恢复历史回放，`late: true` 表示真实 `session/prompt` 窗口外的更新（此时 `turn_id` 为 `null`）；正文、工具摘要、usage 与活跃时间戳只统计本轮且 `replay === false && late === false` 的事件。 |
 | `result` | 仅 `include_result: true` 时出现：`{ final, turn_id, state, stop_reason, output_text, result_cursor, next_result_cursor, has_more, truncated, tool_calls_summary, usage, diagnostics, error }`。非终态时 `final: false`，ACP 驱动下拥有者内存中的 `output_text` 为当前部分输出并按 `max_chars` 分页，外部磁盘快照（`snapshot_source === "disk"`）下为 `""`；Codex 驱动在运行期将过程消息保留在 `events` 中，`output_text` 保持 `""`、`next_result_cursor` 保持 `"0"`，避免草稿长度推进结果游标导致漏读较短的最终答复。终态时 `final: true`，从任务记录的 `output_text` 按 `result_cursor` / `max_chars` 切片（Codex 仅返回选定的最终答复）。 |
 
 `TaskSummary` 字段：`task_id`、`agent_id`、`profile_id`、`driver`、`launch`（基础 `{ command, args }`，v2.1 可选扩展含 `source`、`driver`、`signature`、`cwd_source`、`summary`）、`cwd`、`external_session_id`、`state`、`snapshot_source`（`"local"` 或 `"disk"`，按读取来源生成，不落盘）、`permission_mode`、`model`、`mode`、`metadata`（固定含 `bunny_item_id`、`bunny_task_id`）、`active_child`（`{ pid, started_at, command }` 或 `null`）、`active_turn_id`、`latest_turn_id`、`forced_cancel`、`last_error`、`created_at`、`updated_at`、`turns[]`（每项含 `turn_id`、`turn_index`、`state`、`stop_reason`、`error`、`diagnostics`、`forced_cancel`、`started_at`、`completed_at`）。
@@ -225,7 +226,7 @@
 | `already_terminal` | 任务在调用前已是终态时为 `true`。 |
 | `state` | 返回时的任务状态：活跃任务首次取消为 `cancelling`；重复取消仍为 `cancelling`；无活跃运行收尾时可为 `cancelled`；终态任务返回既有终态。 |
 
-**后续跟踪**：使用 `acp_inspect` 读取终态、`forced_cancel`、`stop_reason`、`error` 与 `diagnostics`。Agent 以 `stop_reason: "cancelled"` 确认时终态 `cancelled` 且 `forced_cancel: false`；宽限期届满或驱动强制回收进程树时终态 `cancelled` 且 `forced_cancel: true`；进程退出无法确认时终态 `unknown`。任务不存在返回 `task_not_found`。
+**后续跟踪**：使用 `acp_inspect` 读取终态、`forced_cancel`、`stop_reason`、`error` 与 `diagnostics`。Agent 以 `stop_reason: "cancelled"` 确认时终态 `cancelled` 且 `forced_cancel: false`；宽限期届满或驱动强制回收进程树时终态 `cancelled` 且 `forced_cancel: true`；进程退出无法确认时终态 `unknown`。任务不存在返回 `task_not_found`；外部活跃任务返回 `task_owner_conflict`，归属不明或无匹配本地运行时返回 `task_owner_unknown`（`details.reason: "identity_unknown"`）。
 
 ## 状态、权限模式与恢复
 
@@ -271,6 +272,8 @@
 | `config_invalid` | false | 可选 `config.json` 存在但 JSON 语法或 schema 非法；`details.errors` 给出精确路径。 |
 | `task_not_found` | false | 指定 `task_id` 不存在。核对 ID 与数据目录。 |
 | `task_busy` | true | 任务已有活跃 turn；`details` 含 `task_id`、`turn_id` 与 `pending_permissions`。先用 `acp_inspect` 等待终态。 |
+| `task_owner_conflict` | true | 外部控制冲突、恢复认领占用或磁盘版本变化；`details.reason` 为 `"foreign_owner"`、`"lock_busy"` 或 `"stale_revision"`。先只读 `acp_inspect` 重读最新状态，或回到拥有者实例操作。 |
+| `task_owner_unknown` | false | 归属或受管子进程退出证据不足（`details.reason: "identity_unknown"`）。仅只读检查并人工离线核验，`force_resume` 不绕过。 |
 | `task_resume_confirmation_required` | false | 任务为 `interrupted`、`unknown` 或曾 `forced_cancel`，需要显式 `force_resume: true`；`details` 含 `task_id`、`external_session_id`、`lifecycle_state`、`forced_cancel`、`last_turn_summary`。 |
 | `external_session_id_missing` | false | 需要恢复但任务没有非空 `external_session_id`。新建任务。 |
 | `permission_request_not_found` | false | `task_id` 与 `request_id` 没有对应挂起请求（已响应、已取消、已终态或 Codex 任务）。 |

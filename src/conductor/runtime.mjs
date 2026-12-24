@@ -3100,6 +3100,7 @@ class ConductorCoreV2 {
   #opening = null;
   #closing = null;
   #closeRequested = false;
+  #inFlight = new Set();
   #background = new Set();
   #closeWaiters = new Set();
   #activeRuns = new Map();
@@ -3256,6 +3257,7 @@ class ConductorCoreV2 {
         }
       }));
       await Promise.allSettled([...this.#background]);
+      await Promise.allSettled([...this.#inFlight]);
       await Promise.allSettled(runs.map((run) => {
         if (run.finalized) return Promise.resolve();
         return new Promise((resolve) => {
@@ -3461,6 +3463,37 @@ class ConductorCoreV2 {
     const run = this.#activeRuns.get(record.task_id);
     if (run && (turnId === null || run.turnId === turnId)) return "local";
     return "disk";
+  }
+
+  #raceClose(promise) {
+    if (this.#closeRequested) {
+      Promise.resolve(promise).catch(() => {});
+      return Promise.resolve({ closed: true, value: undefined });
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onClose = () => {
+        if (settled) return;
+        settled = true;
+        this.#closeWaiters.delete(onClose);
+        resolve({ closed: true, value: undefined });
+      };
+      this.#closeWaiters.add(onClose);
+      Promise.resolve(promise).then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          this.#closeWaiters.delete(onClose);
+          resolve({ closed: false, value });
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          this.#closeWaiters.delete(onClose);
+          reject(error);
+        }
+      );
+    });
   }
 
   #sleepInspect(ms) {
@@ -3792,10 +3825,10 @@ class ConductorCoreV2 {
 
   #progressSnapshot(record, turn = null) {
     const run = this.#activeRuns.get(record.task_id);
-    if (run && (!turn || run.turnId === turn.turn_id)) return { ...liveProgress(run), snapshot_source: "local" };
+    if (run && (!turn || run.turnId === turn.turn_id)) return liveProgress(run);
     const target = turn ?? record.turns.at(-1);
     const diagnostics = target?.diagnostics;
-    return { ...progressFields(diagnostics), snapshot_source: diagnostics?.persistence_failed ? "local" : "disk" };
+    return progressFields(diagnostics);
   }
 
   #onProgress(run, { phase, method, prompt_delivered: delivery, activity }) {
@@ -4511,11 +4544,16 @@ class ConductorCoreV2 {
     }
     const validation = validateToolInput(toolName, rawArgs);
     if (!validation.ok) return { ok: false, error: validation.error };
-    try {
-      return await fn(validation.value);
-    } catch (error) {
-      return { ok: false, error: this.#mapError(error) };
-    }
+    const execution = (async () => {
+      try {
+        return await fn(validation.value);
+      } catch (error) {
+        return { ok: false, error: this.#mapError(error) };
+      }
+    })();
+    this.#inFlight.add(execution);
+    execution.finally(() => this.#inFlight.delete(execution));
+    return execution;
   }
 
   handleDiscoverAgents(rawArgs) {
@@ -4644,12 +4682,17 @@ class ConductorCoreV2 {
 
   async #followUpDispatch(args, store, accept) {
     const taskId = args.task_id;
-    const stored = store.getRecord(taskId);
+    let stored = store.getRecord(taskId);
     if (!stored) {
       throw v2Error(ERROR_CODES.TASK_NOT_FOUND, "Conductor task " + taskId + " was not found.", {
         retryable: false,
         details: { task_id: taskId }
       });
+    }
+    if (args.force_resume === true && stored.owner && !store.isOwnedBySelf(stored)) {
+      await store.recoverTask(taskId);
+      this.#assertOpen();
+      stored = store.getRecord(taskId, { refresh: true }) ?? stored;
     }
     store.assertOwnership(stored);
     let record = this.#readOutcome(stored);
@@ -4889,7 +4932,7 @@ class ConductorCoreV2 {
     };
   }
 
-  #buildInspectDetail(record, args, timedOut, parsedResultCursor, snapshotSource = this.#snapshotSourceFor(record)) {
+  #buildInspectDetail(record, args, timedOut, parsedResultCursor, snapshotSource = this.#snapshotSourceFor(record), store = this.#store) {
     const pending = snapshotSource === "local" ? this.#coordinator.listPending(record.task_id) : [];
     const response = {
       ok: true,
@@ -4898,10 +4941,11 @@ class ConductorCoreV2 {
       pending_permissions: pending
     };
     if (args.include_events === true) {
-      const page = this.#store.listEvents(record.task_id, {
-        after_cursor: args.after_cursor ?? 0,
-        limit: args.limit ?? 20
-      });
+      const afterCursor = args.after_cursor ?? 0;
+      const limit = args.limit ?? 20;
+      const page = store
+        ? store.listEventsForRecord(record, { after_cursor: afterCursor, limit })
+        : { events: [], next_cursor: afterCursor, has_more: false };
       response.events = {
         events: page.events.map((event) => ({
           cursor: event.seq,
@@ -4955,7 +4999,7 @@ class ConductorCoreV2 {
     const waitMs = args.wait_ms ?? 0;
     if (waitMs <= 0 || v2TerminalPhase(record.lifecycle_state) ||
         (source === "local" && record.lifecycle_state === "waiting_permission")) {
-      return this.#buildInspectDetail(record, args, false, parsedResultCursor, source);
+      return this.#buildInspectDetail(record, args, false, parsedResultCursor, source, store);
     }
     const baseline = {
       revision: record.revision ?? 0,
@@ -4982,8 +5026,9 @@ class ConductorCoreV2 {
     };
     const deadline = Date.now() + waitMs;
     let timedOut = false;
-    let backoffMs = 25;
-    let lastOwnerProbeAt = Date.now();
+    let backoffMs = Math.min(25, Math.max(5, Math.floor(waitMs / 4)));
+    let lastOwnerProbeAt = 0;
+    let externalAttempt = 0;
     for (;;) {
       if (this.#closeRequested) break;
       snapshot = this.#readTaskSnapshot(store, taskId);
@@ -5007,12 +5052,15 @@ class ConductorCoreV2 {
         continue;
       }
       const nowMs = Date.now();
-      if (record.owner?.instance_id && nowMs - lastOwnerProbeAt >= 250) {
+      if (externalAttempt > 0 && record.owner?.instance_id && nowMs - lastOwnerProbeAt >= 250) {
         const beforeRevision = record.revision ?? 0;
         const beforeOwnerKey = this.#ownerKey(record.owner);
-        const ownerState = await store.observeOwner(record.owner, { timeoutMs: Math.min(remaining, 1500) });
+        const probeOutcome = await this.#raceClose(
+          store.observeOwner(record.owner, { timeoutMs: Math.min(remaining, 1500) })
+        );
+        if (probeOutcome.closed || this.#closeRequested) break;
+        const ownerState = probeOutcome.value;
         lastOwnerProbeAt = Date.now();
-        if (this.#closeRequested) break;
         const afterSnapshot = this.#readTaskSnapshot(store, taskId);
         if (afterSnapshot) {
           record = afterSnapshot.record;
@@ -5020,6 +5068,7 @@ class ConductorCoreV2 {
         }
         if ((record.revision ?? 0) !== beforeRevision || this.#ownerKey(record.owner) !== beforeOwnerKey) {
           if (isChanged(record, source)) break;
+          if (ownerState === "gone") lastOwnerProbeAt = 0;
           continue;
         }
         if (ownerState === "gone") break;
@@ -5028,18 +5077,21 @@ class ConductorCoreV2 {
           break;
         }
       }
+      externalAttempt += 1;
       const sleepMs = Math.min(backoffMs, Math.max(1, deadline - Date.now()));
       backoffMs = Math.min(backoffMs * 2, 250);
       const signal = await this.#sleepInspect(sleepMs);
       if (signal === "closed") break;
     }
-    const finalSnapshot = this.#readTaskSnapshot(store, taskId);
-    if (finalSnapshot) {
-      record = finalSnapshot.record;
-      source = finalSnapshot.source;
+    if (!this.#closeRequested) {
+      const finalSnapshot = this.#readTaskSnapshot(store, taskId);
+      if (finalSnapshot) {
+        record = finalSnapshot.record;
+        source = finalSnapshot.source;
+      }
     }
     if (timedOut && isChanged(record, source)) timedOut = false;
-    return this.#buildInspectDetail(record, args, timedOut, parsedResultCursor, source);
+    return this.#buildInspectDetail(record, args, timedOut, parsedResultCursor, source, store);
   }
 
   async #respondPermission(args) {
@@ -5131,7 +5183,7 @@ class ConductorCoreV2 {
       : null;
     if (!run || run.finalized) {
       throw v2Error("task_owner_unknown", "No local run matches this active task.", {
-        details: { task_id: taskId }
+        details: { task_id: taskId, reason: "identity_unknown" }
       });
     }
     this.#setLiveState(run, "cancelling");

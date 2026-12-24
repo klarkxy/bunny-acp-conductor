@@ -41,7 +41,7 @@ caseTest("snapshot: an early reader observes completion with matching turn, outp
 
   // External control operations must fail with foreign_owner without modifying disk or signaling A's child.
   const taskFile = join(dir, "data", "tasks", task.task_id + ".json");
-  const diskBefore = readFileSync(taskFile, "utf8");
+  const diskBefore = JSON.parse(readFileSync(taskFile, "utf8"));
   const cancelRes = await reader.send("cancel", { task_id: task.task_id, reason: "foreign" });
   assert.equal(cancelRes.ok, false);
   assert.equal(cancelRes.error?.code, "task_owner_conflict");
@@ -64,7 +64,13 @@ caseTest("snapshot: an early reader observes completion with matching turn, outp
   assert.equal(resumeRes.ok, false);
   assert.equal(resumeRes.error?.code, "task_owner_conflict");
   assert.equal(resumeRes.error?.details?.reason, "foreign_owner");
-  assert.equal(readFileSync(taskFile, "utf8"), diskBefore);
+  const diskAfter = JSON.parse(readFileSync(taskFile, "utf8"));
+  assert.deepEqual(diskAfter.owner, diskBefore.owner);
+  assert.equal(diskAfter.recovery_owner, undefined);
+  assert.equal(diskAfter.lifecycle_state, diskBefore.lifecycle_state);
+  assert.equal(diskAfter.active_turn_id, diskBefore.active_turn_id);
+  assert.equal(diskAfter.turns.length, diskBefore.turns.length);
+  assert.equal(diskAfter.active_child?.pid, pid);
   process.kill(pid, 0);
 
   // Reader starts waiting BEFORE owner finishes and wakes early on completion.

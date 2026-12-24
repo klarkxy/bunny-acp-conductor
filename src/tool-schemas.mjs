@@ -163,7 +163,7 @@ const TOOL_LIST = [
   },
   {
     name: "acp_inspect",
-    description: "Inspect a task (state, snapshot_source, pending permissions, incremental events, paged result) or list recent task history. When snapshot_source is \"disk\", live streaming text, events, and pending permissions exist only in the owning instance's memory.",
+    description: "Inspect a task (state, snapshot_source, pending permissions, incremental events, paged result) or list recent task history. On external disk snapshots (snapshot_source: \"disk\"), pending_permissions is [] (which does NOT mean approval-free; check task.state === \"waiting_permission\" and handle approval on the owning instance), external events return an empty page with unchanged next_cursor, and non-terminal output_text is \"\".",
     inputSchema: {
       type: "object",
       properties: {
@@ -171,7 +171,7 @@ const TOOL_LIST = [
         list_history: { type: "boolean", description: "Return recent task summaries; also takes precedence when task_id is supplied." },
         limit: { type: "integer", minimum: 1, maximum: 100, default: 20, description: "History entry limit or event page limit, 1-100." },
         wait_ms: { ...waitMsSchema, default: 0 },
-        include_events: { type: "boolean", default: false, description: "Include in-memory events after after_cursor." },
+        include_events: { type: "boolean", default: false, description: "Include in-memory events after after_cursor. External disk snapshots return an empty page with next_cursor equal to after_cursor; turns completed on this instance may still return retained local events." },
         after_cursor: { type: "integer", minimum: 0, default: 0, description: "Return events with cursor greater than this value." },
         include_result: { type: "boolean", default: true, description: "Include the latest result or partial output." },
         result_cursor: { type: "string", pattern: resultCursorPattern, default: "0", description: "Pass next_result_cursor unchanged, including any turn prefix." },
