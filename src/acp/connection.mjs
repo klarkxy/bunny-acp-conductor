@@ -815,6 +815,12 @@ export class AcpConnection {
       await this._exitConvergePromise;
     }
     if (this._exitInfo) return;
+    // Unref surviving unconfirmed child handles so host EOF shutdown can still exit.
+    try {
+      if (child && typeof child.unref === "function") child.unref();
+    } catch {
+      // Best effort unref on surviving handle.
+    }
     this._finalizeExit({
       kind: "forced_close",
       code: null,

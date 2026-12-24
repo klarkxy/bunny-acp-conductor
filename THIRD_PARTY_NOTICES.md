@@ -2,7 +2,7 @@
 
 ## [openclaw/acpx](https://github.com/openclaw/acpx/tree/efc2088abc49b0cb4fb867b4df9707b5ce90f72e)
 
-Adapted src/acp/client.ts, src/acp/observed-stream.ts, src/runtime/engine/reconnect.ts, and src/acp/agent-command.ts for synchronous JSON-RPC delivery, capability-based session restore, model/config option handling, and Gemini CLI version adaptation in src/drivers/acp-driver.mjs, src/acp/connection.mjs, and src/acp/session-adapters.mjs. Adapted test/conformance-prompt-scopes.test.ts and test/connect-load.test.ts to the stdio fixture and test/dispatch-history.test.mjs / test/acp-session-adapters.test.mjs.
+Adapted src/acp/client.ts, src/acp/observed-stream.ts, src/runtime/engine/reconnect.ts, src/runtime/engine/manager.ts, src/session/queue/owner-turn-controller.ts, and src/acp/agent-command.ts for synchronous JSON-RPC delivery, per-turn cancellation/shutdown control, capability-based session restore, model/config option handling, and Gemini CLI version adaptation in src/drivers/acp-driver.mjs, src/acp/connection.mjs, src/acp/session-adapters.mjs, src/conductor/turn-controller.mjs, and src/conductor/runtime.mjs. Adapted test/conformance-prompt-scopes.test.ts, test/connect-load.test.ts, test/turn-controller.test.ts, and test/client.test.ts into the stdio fixture, test/dispatch-history.test.mjs, test/acp-session-adapters.test.mjs, test/turn-controller.test.mjs, and test/lifecycle-cancel.test.mjs.
 
 MIT License
 
@@ -28,7 +28,7 @@ SOFTWARE.
 
 ## [Fei-Craft/Agent-Bridge](https://github.com/Fei-Craft/Agent-Bridge/tree/50f154f21fb7df37aaf65dfa0883a8b771e91911)
 
-Adapted reset_turn, configOptions refresh, and per-CLI model/mode option handling in src/agent_bridge/adapters/acp.py (excluding automatic yolo/bypass permission escalation) to per-run event and text buffers in src/conductor/runtime.mjs, src/acp/session-adapters.mjs, and src/drivers/acp-driver.mjs.
+Adapted reset_turn, configOptions refresh, and per-CLI model/mode option handling in src/agent_bridge/adapters/acp.py (excluding automatic yolo/bypass permission escalation) to per-run event and text buffers in src/conductor/runtime.mjs, src/acp/session-adapters.mjs, and the prompt tool cache in src/drivers/acp-driver.mjs. Adapted test_late_turn_result_does_not_overwrite_cancelled in tests/test_registry.py to test/lifecycle-cancel.test.mjs.
 
 MIT License
 

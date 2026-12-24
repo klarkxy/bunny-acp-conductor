@@ -101,11 +101,25 @@ export class AcpDriver {
     }
     this._connection = null;
     this._activeRun = null;
+    this._lastExitConfirmation = null;
     this._closed = false;
   }
 
   get capabilities() {
     return this._capabilities ?? null;
+  }
+
+  get exitStatus() {
+    return this._lastExitConfirmation;
+  }
+
+  hasActivePrompt() {
+    return Boolean(
+      this._activeRun &&
+      !this._activeRun.settled &&
+      !this._activeRun.terminalOutcomeBeforeCancel &&
+      !this._closed
+    );
   }
 
   async runTurn({
@@ -118,6 +132,7 @@ export class AcpDriver {
     agentId = null,
     mcpServers,
     turnId = Symbol("turn"),
+    signal = null,
     onProgress,
     onChildSpawned,
     onSessionId,
@@ -197,26 +212,43 @@ export class AcpDriver {
       onDrainingUpdate: null,
       wakeDrain: null,
       settled: false,
-      cancelRequested: false,
+      terminalOutcomeBeforeCancel: false,
+      cancelRequested: Boolean(signal?.aborted),
       cancelledBeforeWrite: false,
       cancelPromise: null,
       cancelOutcome: null,
       cancelFinished: false,
+      permissionAbort: new AbortController(),
       pendingPermissions: new Set(),
       activeToolCalls: new Map(),
       emitUpdate,
       promptOutcome: null,
-      promptSettledResolve: null
+      promptSettledResolve: null,
+      abortPermissions: null
     };
+    const abortPermissions = (abortReason = new Error("Turn cancelled")) => {
+      if (!run.permissionAbort.signal.aborted) {
+        run.permissionAbort.abort(abortReason);
+      }
+      for (const pending of [...run.pendingPermissions]) {
+        try {
+          pending.cancel();
+        } catch {
+          // Pending permission cancellation is best effort.
+        }
+      }
+    };
+    run.abortPermissions = abortPermissions;
     run.promptSettled = new Promise((resolve) => {
       run.promptSettledResolve = resolve;
     });
+    this._lastExitConfirmation = null;
     this._activeRun = run;
 
     let connection;
     const finishPrompt = () => {
       run.phase = "finished";
-      for (const pending of run.pendingPermissions) pending.cancel();
+      abortPermissions(new Error("Turn finished"));
     };
     const completePrePromptCancel = () => {
       diagnostics.prompt_delivered = false;
@@ -250,8 +282,40 @@ export class AcpDriver {
         });
       }
     };
+    const onExternalAbort = () => {
+      run.cancelRequested = true;
+      try {
+        run.probeAbortController?.abort();
+      } catch {
+        // Aborting version probe is best effort.
+      }
+      abortPermissions(signal?.reason ?? new Error("Turn cancelled"));
+      if (typeof run.wakeDrain === "function") {
+        try {
+          run.wakeDrain();
+        } catch {
+          // Waking an active drain wait is best effort.
+        }
+      }
+      if (!run.cancelPromise && !run.settled) {
+        void this.cancel({ reason: "signal_aborted", graceMs: 3000 });
+      }
+    };
+    if (signal && typeof signal.addEventListener === "function" && !signal.aborted) {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     try {
       progress("spawn", null, { prompt_delivered: false });
+      if (run.cancelRequested || signal?.aborted) {
+        this._lastExitConfirmation = {
+          exitConfirmed: true,
+          exitCode: null,
+          signal: null,
+          forced: false,
+          method: "pre_spawn"
+        };
+        return completePrePromptCancel();
+      }
       const { launchPlan: effectiveLaunchPlan, adaptation } = await adaptLaunchPlanForAcp(this._launchPlan, {
         cwd,
         env: isPlainObject(this._launchPlan?.env) ? this._launchPlan.env : process.env,
@@ -260,7 +324,16 @@ export class AcpDriver {
         signal: run.probeAbortController.signal
       });
       if (adaptation) diagnostics.cli_adaptation = adaptation;
-      if (run.cancelRequested) return completePrePromptCancel();
+      if (run.cancelRequested || signal?.aborted) {
+        this._lastExitConfirmation = {
+          exitConfirmed: true,
+          exitCode: null,
+          signal: null,
+          forced: false,
+          method: "pre_spawn"
+        };
+        return completePrePromptCancel();
+      }
       throwIfClosedBeforePrompt();
 
       const sessionConfig = createSessionConfigState();
@@ -363,6 +436,8 @@ export class AcpDriver {
         handleSessionUpdate(params);
       });
 
+      // Permission AbortSignal + late decision rejection adapted from openclaw/acpx@efc2088a
+      // src/acp/client.ts (see ../acp/acpx-LICENSE.txt and ../../THIRD_PARTY_NOTICES.md).
       connection.setRequestHandler(async (method, params, context) => {
         if (method !== "session/request_permission") {
           return {
@@ -372,7 +447,14 @@ export class AcpDriver {
             }
           };
         }
-        if (!ownsSession(params) || !canRequestPermission() || typeof onPermissionRequest !== "function") {
+        const permissionSignal = run.permissionAbort.signal;
+        if (
+          !ownsSession(params) ||
+          !canRequestPermission() ||
+          permissionSignal.aborted ||
+          signal?.aborted ||
+          typeof onPermissionRequest !== "function"
+        ) {
           context.respondResult({ outcome: { outcome: "cancelled" } });
           return;
         }
@@ -388,13 +470,25 @@ export class AcpDriver {
         run.pendingPermissions.add(pending);
         try {
           const outcome = await Promise.race([
-            Promise.resolve().then(() => canRequestPermission() ? onPermissionRequest(params) : { outcome: "cancelled" }),
+            Promise.resolve().then(() =>
+              canRequestPermission() && !permissionSignal.aborted && !signal?.aborted
+                ? onPermissionRequest(params, { signal: permissionSignal })
+                : { outcome: "cancelled" }
+            ),
             cancelPromise
           ]);
-          if (!canRequestPermission()) return { result: { outcome: { outcome: "cancelled" } } };
+          if (!canRequestPermission() || permissionSignal.aborted || signal?.aborted) {
+            return { result: { outcome: { outcome: "cancelled" } } };
+          }
           return { result: { outcome: normalizePermissionOutcome(outcome) } };
         } catch (error) {
-          if (this._logger && typeof this._logger.warn === "function") {
+          if (
+            !permissionSignal.aborted &&
+            !signal?.aborted &&
+            error?.name !== "AbortError" &&
+            this._logger &&
+            typeof this._logger.warn === "function"
+          ) {
             this._logger.warn("driver_permission_handler_error", {
               error_code: typeof error?.code === "string" ? error.code : null
             });
@@ -627,6 +721,7 @@ export class AcpDriver {
             modeResp = await connection.setSessionMode({ sessionId: run.sessionId, mode });
             modeApplied = true;
           } catch (error) {
+            if (run.cancelRequested) return completePrePromptCancel();
             const acpError = asAcpError(error);
             if (acpError.code === ERROR_CODES.AUTH_REQUIRED) throw acpError;
             if (isMethodNotFoundError(acpError) && modeMeta.configId) {
@@ -640,6 +735,7 @@ export class AcpDriver {
                 });
                 modeApplied = true;
               } catch (fallbackError) {
+                if (run.cancelRequested) return completePrePromptCancel();
                 const fallbackAcpError = asAcpError(fallbackError);
                 if (fallbackAcpError.code === ERROR_CODES.AUTH_REQUIRED) throw fallbackAcpError;
                 if (isMethodNotFoundError(fallbackAcpError)) {
@@ -778,6 +874,7 @@ export class AcpDriver {
             }
             modelApplied = true;
           } catch (error) {
+            if (run.cancelRequested) return completePrePromptCancel();
             const acpError = asAcpError(error);
             if (acpError.code === ERROR_CODES.AUTH_REQUIRED) throw acpError;
             if (
@@ -795,6 +892,7 @@ export class AcpDriver {
                 });
                 modelApplied = true;
               } catch (fallbackError) {
+                if (run.cancelRequested) return completePrePromptCancel();
                 const fallbackAcpError = asAcpError(fallbackError);
                 if (fallbackAcpError.code === ERROR_CODES.AUTH_REQUIRED) throw fallbackAcpError;
                 if (isMethodNotFoundError(fallbackAcpError)) {
@@ -928,11 +1026,13 @@ export class AcpDriver {
         return response;
       }).then((result) => {
         if (run.promptOutcome === null) {
+          if (!run.cancelRequested) run.terminalOutcomeBeforeCancel = true;
           run.promptOutcome = { ok: true, result };
           run.promptSettledResolve(run.promptOutcome);
         }
       }, (error) => {
         if (run.promptOutcome === null) {
+          if (!run.cancelRequested) run.terminalOutcomeBeforeCancel = true;
           run.promptOutcome = { ok: false, error };
           run.promptSettledResolve(run.promptOutcome);
         }
@@ -985,12 +1085,14 @@ export class AcpDriver {
         stopReason: result.stopReason,
         usage: isPlainObject(result.usage) ? result.usage : null,
         capabilities,
+        terminalBeforeCancel: run.terminalOutcomeBeforeCancel === true,
         diagnostics: {
           ...diagnostics,
           ...(run.cancelOutcome?.forcedCancel ? { forced_cancel: true } : {})
         }
       };
     } catch (error) {
+      if (!run.cancelRequested) run.terminalOutcomeBeforeCancel = true;
       const isWriteError = writeError !== undefined && error === writeError;
       const failure = asAcpError(error);
       if (failure.code === ERROR_CODES.SPAWN_FAILED && method !== null) progress("spawn", null);
@@ -1017,12 +1119,20 @@ export class AcpDriver {
         }))
         : failure;
       finalError.diagnostics = failure.diagnostics;
+      if (run.terminalOutcomeBeforeCancel) finalError.terminalBeforeCancel = true;
       if (run.promptOutcome === null) {
         run.promptOutcome = { ok: false, error: finalError };
         run.promptSettledResolve(run.promptOutcome);
       }
       throw finalError;
     } finally {
+      if (signal && typeof signal.removeEventListener === "function") {
+        try {
+          signal.removeEventListener("abort", onExternalAbort);
+        } catch {
+          // Signal cleanup is best effort.
+        }
+      }
       finishPrompt();
       if (typeof run.wakeDrain === "function") {
         try {
@@ -1040,9 +1150,10 @@ export class AcpDriver {
     }
   }
 
+  // Memoized cancellation adapted from openclaw/acpx@efc2088a src/acp/client.ts:1859-1898.
   async cancel({ reason = null, graceMs = 3000 } = {}) {
     const run = this._activeRun;
-    if (!run) return { cancelled: false, forcedCancel: false };
+    if (!run || run.settled || run.terminalOutcomeBeforeCancel) return { cancelled: false, forcedCancel: false };
     if (run.cancelPromise) return run.cancelPromise;
     run.cancelRequested = true;
     run.cancelReason = typeof reason === "string" ? reason : null;
@@ -1050,6 +1161,9 @@ export class AcpDriver {
       run.probeAbortController?.abort();
     } catch {
       // Aborting version probe is best effort.
+    }
+    if (typeof run.abortPermissions === "function") {
+      run.abortPermissions(new Error("Turn cancelled"));
     }
     if (typeof run.wakeDrain === "function") {
       try {
@@ -1059,13 +1173,6 @@ export class AcpDriver {
       }
     }
     run.cancelPromise = (async () => {
-      for (const pending of [...run.pendingPermissions]) {
-        try {
-          pending.cancel();
-        } catch {
-          // Pending permission cancellation is best effort.
-        }
-      }
       if (!run.connection) {
         const preSpawnGraceMs = Math.min(Math.max(graceMs, 200), 2000);
         const settledOutcome = await raceWithTimeout(run.promptSettled, preSpawnGraceMs);
@@ -1073,7 +1180,17 @@ export class AcpDriver {
           const stopReason = settledOutcome.ok && isPlainObject(settledOutcome.result)
             ? settledOutcome.result.stopReason
             : null;
-          run.cancelOutcome = { cancelled: stopReason === "cancelled", forcedCancel: false };
+          const cancelled = stopReason === "cancelled";
+          if (cancelled) {
+            this._lastExitConfirmation = {
+              exitConfirmed: true,
+              exitCode: null,
+              signal: null,
+              forced: false,
+              method: "pre_spawn"
+            };
+          }
+          run.cancelOutcome = { cancelled, forcedCancel: false };
           run.cancelFinished = true;
           return run.cancelOutcome;
         }
@@ -1102,6 +1219,13 @@ export class AcpDriver {
           // Process exit confirmation is checked below.
         }
         const confirmed = !connection.processAlive && connection.exitInfo?.kind !== "forced_close";
+        this._lastExitConfirmation = {
+          exitConfirmed: confirmed,
+          exitCode: connection.exitInfo?.code ?? null,
+          signal: connection.exitInfo?.signal ?? null,
+          forced: false,
+          method: confirmed ? (connection.exitInfo?.kind ?? "close") : "unconfirmed"
+        };
         run.cancelOutcome = { cancelled: confirmed, forcedCancel: false };
         run.cancelFinished = true;
         return run.cancelOutcome;
@@ -1128,7 +1252,14 @@ export class AcpDriver {
         } catch {
           // Best effort shutdown after confirmed pre-write cancellation.
         }
-        const confirmed = connection.exitInfo?.kind !== "forced_close";
+        const confirmed = !connection.processAlive && connection.exitInfo?.kind !== "forced_close";
+        this._lastExitConfirmation = {
+          exitConfirmed: confirmed,
+          exitCode: connection.exitInfo?.code ?? null,
+          signal: connection.exitInfo?.signal ?? null,
+          forced: false,
+          method: confirmed ? (connection.exitInfo?.kind ?? "close") : "unconfirmed"
+        };
         run.cancelOutcome = { cancelled: confirmed, forcedCancel: false };
         run.cancelFinished = true;
         return run.cancelOutcome;
@@ -1148,6 +1279,13 @@ export class AcpDriver {
         termination = null;
       }
       const confirmed = termination?.confirmed === true;
+      this._lastExitConfirmation = {
+        exitConfirmed: confirmed,
+        exitCode: termination?.exit_code ?? connection.exitInfo?.code ?? null,
+        signal: termination?.signal ?? connection.exitInfo?.signal ?? null,
+        forced: true,
+        method: termination?.method ?? (confirmed ? "terminate" : "unconfirmed")
+      };
       run.cancelOutcome = { cancelled: confirmed, forcedCancel: true };
       try {
         await connection.close({ gracefulMs: 0, killTimeoutMs: 500 });
@@ -1170,6 +1308,9 @@ export class AcpDriver {
       } catch {
         // Best effort abort of any pre-connection probe.
       }
+      if (typeof this._activeRun.abortPermissions === "function") {
+        this._activeRun.abortPermissions(new Error("Driver closed"));
+      }
       if (typeof this._activeRun.wakeDrain === "function") {
         try {
           this._activeRun.wakeDrain();
@@ -1179,11 +1320,29 @@ export class AcpDriver {
       }
     }
     const connection = this._connection;
-    if (!connection) return;
+    if (!connection) {
+      this._lastExitConfirmation = this._lastExitConfirmation ?? {
+        exitConfirmed: true,
+        exitCode: null,
+        signal: null,
+        forced: false,
+        method: "not_spawned"
+      };
+      return this._lastExitConfirmation;
+    }
     try {
       await connection.close({ gracefulMs: 100, killTimeoutMs: 500 });
     } catch {
       // Closing is idempotent and best effort once the turn is over.
     }
+    const confirmed = !connection.processAlive && connection.exitInfo?.kind !== "forced_close";
+    this._lastExitConfirmation = {
+      exitConfirmed: confirmed,
+      exitCode: connection.exitInfo?.code ?? null,
+      signal: connection.exitInfo?.signal ?? null,
+      forced: Boolean(this._activeRun?.forcedCancel || this._lastExitConfirmation?.forced),
+      method: confirmed ? (connection.exitInfo?.kind ?? "exit") : "unconfirmed"
+    };
+    return this._lastExitConfirmation;
   }
 }

@@ -883,6 +883,8 @@ export class PermissionCoordinator {
     this._pending = new Map();
   }
 
+  // AbortSignal pending-permission cancellation adapted from openclaw/acpx@efc2088a
+  // src/acp/client.ts (MIT, see ./acp/acpx-LICENSE.txt and ../THIRD_PARTY_NOTICES.md).
   enqueuePendingRequest({
     taskId,
     turnId = null,
@@ -890,8 +892,12 @@ export class PermissionCoordinator {
     toolCall = null,
     options = [],
     onStateChange = null,
-    timeoutMs = DEFAULT_PERMISSION_TIMEOUT_MS
+    timeoutMs = DEFAULT_PERMISSION_TIMEOUT_MS,
+    signal = null
   } = {}) {
+    if (signal?.aborted) {
+      return Promise.resolve({ outcome: { outcome: "cancelled" } });
+    }
     const requestIdText = String(requestId);
     const key = `${taskId}:${requestIdText}`;
     const existing = this._pending.get(key);
@@ -925,10 +931,18 @@ export class PermissionCoordinator {
       options: optionList,
       resolve: resolvePromise,
       timer: null,
+      signal: signal && typeof signal.addEventListener === "function" ? signal : null,
+      onAbort: null,
       onStateChange: typeof onStateChange === "function" ? onStateChange : null,
       settled: false
     };
     this._pending.set(key, entry);
+    if (entry.signal) {
+      entry.onAbort = () => {
+        this._settle(entry, { outcome: "cancelled" }, { notifyRunning: false });
+      };
+      entry.signal.addEventListener("abort", entry.onAbort, { once: true });
+    }
     const normalizedTimeout = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs >= 0
       ? timeoutMs
       : DEFAULT_PERMISSION_TIMEOUT_MS;
@@ -1007,6 +1021,15 @@ export class PermissionCoordinator {
         // Clearing a timer must not fail permission settlement.
       }
       entry.timer = null;
+    }
+    if (entry.signal && entry.onAbort) {
+      try {
+        entry.signal.removeEventListener("abort", entry.onAbort);
+      } catch {
+        // Abort listener cleanup is best effort.
+      }
+      entry.signal = null;
+      entry.onAbort = null;
     }
     this._pending.delete(entry.key);
     entry.resolve({ outcome });
@@ -1380,7 +1403,8 @@ export class PermissionController {
         toolCall,
         options: entry.options,
         onStateChange: this._onPermissionStateChange,
-        timeoutMs: this._permissionTimeoutMs
+        timeoutMs: this._permissionTimeoutMs,
+        signal: entry.signal
       });
     } catch {
       outcome = { outcome: "cancelled" };
@@ -1388,6 +1412,10 @@ export class PermissionController {
       entry.coordinatorPending = false;
     }
     if (entry.settled) return;
+    if (entry.signal?.aborted) {
+      this.#finalizeDecision(entry, cancelledDecision("session_cancelling"));
+      return;
+    }
     this.#finalizeDecision(entry, this.#decisionFromPendingOutcome(entry, outcome));
   }
 
@@ -1467,6 +1495,7 @@ export class PermissionController {
       cached,
       options: params.options,
       context,
+      signal: context?.signal && typeof context.signal.addEventListener === "function" ? context.signal : null,
       settled: false,
       delivered: false,
       decidedAt: null,
@@ -1484,7 +1513,7 @@ export class PermissionController {
     if (!entry.settled) {
       let decision;
       if (this.#connectionClosed()) decision = cancelledDecision("connection_closed");
-      else if (this._cancellingSessions.has(entry.sessionId)) decision = cancelledDecision("session_cancelling");
+      else if (entry.signal?.aborted || this._cancellingSessions.has(entry.sessionId)) decision = cancelledDecision("session_cancelling");
       else {
         decision = this._policy.evaluate({
           cachedToolCall: entry.cached,
