@@ -711,6 +711,10 @@ export class TaskStore {
     return this.#opened;
   }
 
+  get ownerInstanceId() {
+    return this.#owner.instance_id;
+  }
+
   get activeEventsByTask() {
     return this.#activeEventsByTask;
   }
@@ -950,17 +954,39 @@ export class TaskStore {
     return document;
   }
 
-  persistRecord(record) {
-    const needsOwner = !(TERMINAL_LIFECYCLE_STATES.has(lifecycleForRecord(record)) && !record.active_child);
+  persistRecord(record, { retainOwner = false } = {}) {
+    const needsOwner = retainOwner || !(TERMINAL_LIFECYCLE_STATES.has(lifecycleForRecord(record)) && !record.active_child);
     if (needsOwner && !this.#ensureOwnerIdentity()) throw ownershipError("identity_unknown");
     return this.#locked(record, (file) => {
       this.assertOwnership(record);
       const document = toTaskDocument(record);
-      const docNeedsOwner = !(TERMINAL_LIFECYCLE_STATES.has(document.lifecycle_state) && !document.active_child);
+      const docNeedsOwner = retainOwner || !(TERMINAL_LIFECYCLE_STATES.has(document.lifecycle_state) && !document.active_child);
       if (docNeedsOwner && !this.#ensureOwnerIdentity()) throw ownershipError("identity_unknown");
       document.owner = docNeedsOwner ? { ...this.#owner } : null;
       if (docNeedsOwner) this.#wroteOwnership = true;
       return this.#commit(file, document, record);
+    });
+  }
+
+  releaseIdleOwner(taskId) {
+    if (!this.#opened || typeof taskId !== "string" || !TASK_ID_PATTERN.test(taskId)) return false;
+    const file = this.#paths.taskFile(taskId);
+    return withTaskLock(file, this.#owner, () => {
+      const current = this.#readTaskDocument(taskId);
+      if (!current || !sameOwner(current.owner, this.#owner)) return false;
+      if (!TERMINAL_LIFECYCLE_STATES.has(current.lifecycle_state) || current.active_child != null || current.active_turn_id != null) {
+        return false;
+      }
+      current.owner = null;
+      delete current.recovery_owner;
+      current.revision ??= 0;
+      if (!Number.isSafeInteger(current.revision) || current.revision < 0 || current.revision === Number.MAX_SAFE_INTEGER) {
+        throw ownershipError("stale_revision");
+      }
+      current.revision++;
+      writeJsonAtomic(file, current);
+      this.#tasks.delete(taskId);
+      return true;
     });
   }
 
@@ -1548,8 +1574,11 @@ export class TaskStore {
       if (!record.owner && !record.recovery_owner) {
         this.#unknown.delete(taskId);
         if (this.#tasks.has(taskId)) this.#tasks.delete(taskId);
+        return null;
       }
-      return null;
+      if (record.owner && sameOwner(record.owner, this.#owner)) {
+        return null;
+      }
     }
     if (this.#recoveringTasks.has(taskId)) return null;
     this.#recoveringTasks.add(taskId);
@@ -1577,8 +1606,9 @@ export class TaskStore {
         return null;
       }
       if (!taskInProgress && !latestInProgress) {
-        // A terminal task can still carry active_child when forced termination was unconfirmed.
-        // Clean the orphan and clear the record without rewriting the finalized task state.
+        // A terminal task can still carry active_child when forced termination was unconfirmed,
+        // or carry a dead owner after an idle-retained ACP host crashed.
+        // Clean the orphan/owner without rewriting the finalized task state.
         const draft = structuredClone(record);
         draft.active_child = null;
         draft.updated_at = timestamp;
@@ -1587,9 +1617,9 @@ export class TaskStore {
         return {
           task_id: taskId,
           turn_id: latest?.turn_id ?? null,
-          action: "cleared_orphan_child",
+          action: hasActiveChild ? "cleared_orphan_child" : "released_dead_owner",
           status: lifecycle,
-          reason: "orphan_child_cleanup",
+          reason: hasActiveChild ? "orphan_child_cleanup" : "dead_idle_owner_cleanup",
           diagnostics: null,
           orphan_process: orphanProcess
         };
