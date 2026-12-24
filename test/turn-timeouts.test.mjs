@@ -252,6 +252,27 @@ test("TurnWatchdog disabled thresholds schedule zero timers and same-tick dispos
   assert.equal(vc.activeTimers, 0);
   vc.advance(10);
   assert.equal(fired.length, 0);
+
+  // Pre-execution approval anchored cleanly when enterExecution() arrives while approval is pending.
+  const preExec = new TurnWatchdog({
+    stallTimeoutMs: 500,
+    turnTimeoutMs: 0,
+    clock: vc.clock,
+    onTimeout: (info) => fired.push(info)
+  });
+  preExec.start();
+  preExec.syncPendingApprovals(1);
+  vc.advance(300);
+  preExec.enterExecution();
+  vc.advance(700);
+  preExec.syncPendingApprovals(0);
+  assert.equal(preExec.getSnapshot().silentForMs, 0);
+  vc.advance(499);
+  assert.equal(fired.length, 0);
+  vc.advance(1);
+  assert.equal(fired.length, 1);
+  assert.equal(fired[0].code, "stalled");
+  assert.equal(fired[0].silentForMs, 500);
 });
 
 // ---------------------------------------------------------------------------

@@ -261,6 +261,10 @@ export class CodexDriver {
     return Boolean(run && !run.settled && !run.terminalOutcomeBeforeCancel && !this._closed);
   }
 
+  hasTerminalOutcome() {
+    return Boolean(this._activeRun?.terminalOutcomeBeforeCancel);
+  }
+
   async runTurn(options = {}) {
     const diagnostics = { phase: "spawn", method: "codex exec", prompt_delivered: false };
     const context = { diagnostics, collectSummary: null };

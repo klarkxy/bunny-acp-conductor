@@ -115,6 +115,10 @@ export class AcpDriver {
     );
   }
 
+  hasTerminalOutcome() {
+    return Boolean(this._activeRun?.terminalOutcomeBeforeCancel);
+  }
+
   async runTurn({
     cwd,
     promptBlocks,

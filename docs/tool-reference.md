@@ -141,8 +141,8 @@
 
 - 任务不存在返回 `task_not_found`。本实例活跃任务处于 `starting`、`running`、`waiting_permission` 或 `cancelling` 时返回 `task_busy`（`retryable: true`），`details` 附 `task_id`、`turn_id` 与 `pending_permissions`。
 - 由其他实例持有的活跃任务续派返回 `task_owner_conflict`（`details.reason: "foreign_owner"`，或恢复认领期间为 `"lock_busy"`）；归属或子进程退出证据不足返回 `task_owner_unknown`（`details.reason: "identity_unknown"`）。当原 owner 已确认退出时，显式传 `force_resume: true` 可按需锁内核验并清理孤儿进程后恢复续派（若原 owner 仍存活则仍拒绝并报 `foreign_owner`）。
-- 拥有非空 `external_session_id` 且状态为 `completed`、`failed` 或未强制取消的 `cancelled` 时可直接续派。
-- 状态为 `interrupted`、`unknown` 或 `cancelled` 且 `forced_cancel === true` 时，未传 `force_resume: true` 返回 `task_resume_confirmation_required`；`details` 固定包含 `task_id`、`external_session_id`、`lifecycle_state`、`forced_cancel` 与 `last_turn_summary`。传 `force_resume: true` 后复用原外部会话；需要恢复但没有 `external_session_id` 时返回 `external_session_id_missing`。
+- 拥有非空 `external_session_id` 且状态为 `completed`、未触发强制终止（`forced_cancel !== true`）的 `failed` 或 `cancelled` 时可直接续派。
+- 状态为 `interrupted`、`unknown` 或任意终态且 `forced_cancel === true`（含取消或超时强制回收进程树）时，未传 `force_resume: true` 返回 `task_resume_confirmation_required`；`details` 固定包含 `task_id`、`external_session_id`、`lifecycle_state`、`forced_cancel` 与 `last_turn_summary`。传 `force_resume: true` 后复用原外部会话；需要恢复但没有 `external_session_id` 时返回 `external_session_id_missing`。
 - 每轮 turn 重新拉起独立子进程，并以任务记录的 `external_session_id` 恢复会话：ACP 走 `session/load`，Codex 走 `resume <thread_id>`。不存在跨 turn 复用的存活子进程。
 - 同一进程内传入相同的 `metadata.idempotency_key` 再次派发时，命中内存幂等表并返回既有任务快照（新建）或既有 turn 快照（续派）。
 

@@ -3937,6 +3937,9 @@ class ConductorCoreV2 {
     if (!run || run.finalized || run.finalizing || run.finalizePromise || run.cancelRequested || run.closing || run.timeoutReason) {
       return;
     }
+    if (typeof run.driver?.hasTerminalOutcome === "function" && run.driver.hasTerminalOutcome()) {
+      return;
+    }
     run.timeoutReason = info;
     if (typeof this.#logger?.warn === "function") {
       this.#logger.warn("v2_turn_timeout", {
@@ -4762,9 +4765,11 @@ class ConductorCoreV2 {
         diagnostics.timeout_reason = run.timeoutReason.code;
         diagnostics.stall_timeout_ms = run.stallTimeoutMs;
         diagnostics.turn_timeout_ms = run.turnTimeoutMs;
+        diagnostics.silent_for_ms = run.timeoutReason.silentForMs;
+        diagnostics.elapsed_ms = run.timeoutReason.elapsedMs;
       }
       if (run.deliveryPersistError) diagnostics.delivery_persist_error = run.deliveryPersistError;
-      if (run.cancelReason) diagnostics.cancel_reason = run.cancelReason;
+      if (run.cancelReason && (terminalState === "cancelled" || timedOut)) diagnostics.cancel_reason = run.cancelReason;
       diagnostics.forced_cancel = forcedPersist;
       const usage = assembled.usage ?? (ok && isPlainObject(driverResult?.usage) ? driverResult.usage : null);
       turn.state = terminalState;

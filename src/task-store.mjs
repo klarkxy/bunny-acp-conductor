@@ -172,7 +172,7 @@ function hydrateTurn(raw, index, taskId, externalSessionId, requireDeliveryEvide
     error: normalizeError(raw.error),
     completed_at: raw.completed_at ?? null,
     finished_at: raw.completed_at ?? null,
-    forced_cancel: phase === "cancelled" ? forcedCancelFlag : null,
+    forced_cancel: forcedCancelFlag ? true : (phase === "cancelled" ? false : null),
     reason: deriveHydratedReason(state, diagnostics),
     external_session_id: externalSessionId,
     idempotency_key: null,

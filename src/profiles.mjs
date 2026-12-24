@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ERROR_CODES, createError, isPlainObject } from "./errors.mjs";
-import { EVENT_RETENTION_LIMITS } from "./limits.mjs";
+import { EVENT_RETENTION_LIMITS, MAX_TIMEOUT_MS } from "./limits.mjs";
 import { resolveDataDir } from "./paths.mjs";
 import { resolveCommandLaunch } from "./exec-resolve.mjs";
 
@@ -35,7 +35,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
   turn_timeout_ms: 0
 });
 
-const MAX_TIMEOUT_SETTING_MS = 2147483647;
 const TIMEOUT_SETTING_KEYS = new Set(["stall_timeout_ms", "turn_timeout_ms"]);
 
 export const PROFILE_DEFAULTS = Object.freeze({
@@ -380,8 +379,8 @@ function validateSettings(raw, errors) {
       continue;
     }
     if (TIMEOUT_SETTING_KEYS.has(key)) {
-      if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_TIMEOUT_SETTING_MS) {
-        errors.push({ path: `$.settings.${key}`, message: `must be an integer between 0 and ${MAX_TIMEOUT_SETTING_MS}` });
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > MAX_TIMEOUT_MS) {
+        errors.push({ path: `$.settings.${key}`, message: `must be an integer between 0 and ${MAX_TIMEOUT_MS}` });
         continue;
       }
       settings[key] = value;

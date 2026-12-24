@@ -9,9 +9,11 @@
 // Adapted for Bunny: millisecond units per ADR 0003 §4, execution-phase silence start,
 // concurrent approval freeze/resume preserving remaining silence budget, and real cancellation callback.
 
+import { MAX_TIMEOUT_MS } from "../limits.mjs";
+
 export const DEFAULT_STALL_TIMEOUT_MS = 1800000;
 export const DEFAULT_TURN_TIMEOUT_MS = 0;
-export const MAX_TIMEOUT_MS = 2147483647;
+export { MAX_TIMEOUT_MS };
 
 export function createDefaultClock() {
   return {
@@ -109,7 +111,8 @@ export class TurnWatchdog {
     this.#executing = true;
     const now = this.#clock.now();
     this.#silentSince = now;
-    if (this.#pendingApprovals > 0 && this.#pausedAt === null) {
+    if (this.#pendingApprovals > 0) {
+      // Anchor pause to execution start so pre-execution approvals do not shift silence negative.
       this.#pausedAt = now;
     }
     this.#reschedule();
@@ -174,7 +177,7 @@ export class TurnWatchdog {
   #resumeFromApproval() {
     const now = this.#clock.now();
     if (this.#silentSince !== null && this.#pausedAt !== null) {
-      this.#silentSince += Math.max(0, now - this.#pausedAt);
+      this.#silentSince = Math.min(now, this.#silentSince + Math.max(0, now - this.#pausedAt));
     }
     this.#pausedAt = null;
     this.#reschedule();
