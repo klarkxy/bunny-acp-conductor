@@ -5,9 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { ERROR_CODES } from "../src/errors.mjs";
 import { getDataPaths } from "../src/paths.mjs";
-import { openStore } from "../src/store.mjs";
 import { TaskStore, TASK_SCHEMA_VERSION, writeJsonAtomic } from "../src/task-store.mjs";
 import { getProcessStartTimeAsync, isProcessAlive } from "../src/store/process-info.mjs";
 import { createConductorRuntime } from "../src/conductor/runtime.mjs";
@@ -109,49 +107,26 @@ test("replay and late frames advance the cursor without refreshing live activity
 
 test("task-store persists one compact JSON file per task and never rewrites it for streaming chunks", async (t) => {
   const dataDir = tempDir(t);
-  const store = await openStore({ dataDir });
+  const store = new TaskStore({ dataDir });
+  await store.open();
+  const taskId = "task_stream_compact";
+  const turnId = "turn_stream_compact";
   try {
-    const promptSha = sha("a");
-    const created = await store.createTask({
-      agent_profile_id: "example-agent",
-      cwd: dataDir,
-      prompt_sha256: promptSha,
-      prompt_bytes: 5,
-      prompt_summary: "hello"
-    });
-    const taskId = created.task.task_id;
-    const turnId = created.turn.turn_id;
-    assert.equal(created.task.bunny_item_id, null);
-    assert.equal(created.task.bunny_task_id, null);
-
-    await store.transitionTask({ task_id: taskId, to: "starting" });
-    await store.bindSession({ task_id: taskId, external_session_id: "sess-stream-1" });
-    await store.writeTurnRequest({
-      task_id: taskId,
-      turn_id: turnId,
-      request: {
-        task_id: taskId,
-        turn_id: turnId,
-        seq: 1,
-        external_session_id: "sess-stream-1",
-        agent_profile_id: "example-agent",
-        cwd: dataDir,
-        idempotency_key: null,
-        prompt_sha256: promptSha,
-        prompt_bytes: 5,
-        prompt_summary: "hello",
-        prompt: [{ type: "text", text: "hello" }],
-        truncated: false,
-        created_at: created.turn.started_at
-      }
-    });
-    await store.registerActiveChild(taskId, {
+    const record = makeStoredTaskDocument(taskId, { state: "running", cwd: dataDir });
+    record.external_session_id = "sess-stream-1";
+    record.active_turn_id = turnId;
+    record.latest_turn_id = turnId;
+    record.active_child = {
       pid: process.pid,
       started_at: new Date().toISOString(),
       command: "fake-agent"
-    });
-    await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatching" });
-    await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatched" });
+    };
+    record.turns[0].turn_id = turnId;
+    record.turns[0].state = "running";
+    record.turns[0].stop_reason = null;
+    record.turns[0].output_text = "";
+    record.turns[0].completed_at = null;
+    store.persistRecord(record);
 
     const filePath = store.paths.taskFile(taskId);
     assert.equal(fs.existsSync(filePath), true);
@@ -171,7 +146,7 @@ test("task-store persists one compact JSON file per task and never rewrites it f
       for (let index = 0; index < 50; index += 1) {
         const text = "chunk-" + index + "|";
         chunks.push(text);
-        const event = await store.appendEvent({
+        const event = store.appendEvent({
           task_id: taskId,
           turn_id: turnId,
           type: "agent_message_chunk",
@@ -186,44 +161,19 @@ test("task-store persists one compact JSON file per task and never rewrites it f
     assert.equal(fs.readFileSync(filePath, "utf8"), beforeStreaming);
 
     const outputText = chunks.join("");
-    const result = {
-      task_id: taskId,
-      turn_id: turnId,
-      status: "completed",
-      outcome: "completed",
-      stop_reason: "end_turn",
-      prompt_delivered: true,
-      forced_cancel: null,
-      reason: null,
-      output_text: outputText,
-      output_chars: Array.from(outputText).length,
-      output_truncated: false,
-      tool_calls: [{ tool_call_id: "call-1", name: "read", kind: "read", status: "completed", title: "Read", locations: null, output_summary: "ok" }],
-      tool_calls_truncated: false,
-      usage: { input_tokens: 3, output_tokens: 4 },
-      duration_ms: 5,
-      started_at: created.turn.started_at,
-      finished_at: "2026-12-19T00:00:05.000Z",
-      finalized_at: "2026-12-19T00:00:05.000Z",
-      diagnostics: {
-        phase: null,
-        error_class: null,
-        error_code: null,
-        error_message: null,
-        retry_safe: false,
-        prompt_delivered: true,
-        uncertain: false,
-        reason: null,
-        forced_cancel: null,
-        exit_code: null,
-        signal: null,
-        stderr_summary: null,
-        cancel_diagnostics: null,
-        acp_error: null
-      },
-      error: null
-    };
-    await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "completed", patch: { stop_reason: "end_turn" } }, { result });
+    record.lifecycle_state = "completed";
+    record.active_child = null;
+    record.active_turn_id = null;
+    record.turns[0].state = "completed";
+    record.turns[0].stop_reason = "end_turn";
+    record.turns[0].output_text = outputText;
+    record.turns[0].tool_calls_summary = [
+      { tool_call_id: "call-1", name: "read", kind: "read", status: "completed", title: "Read", locations: null, output_summary: "ok" }
+    ];
+    record.turns[0].usage = { input_tokens: 3, output_tokens: 4 };
+    record.turns[0].completed_at = "2026-12-19T00:00:05.000Z";
+    record.updated_at = "2026-12-19T00:00:05.000Z";
+    store.persistRecord(record);
 
     const disk = JSON.parse(fs.readFileSync(filePath, "utf8"));
     assert.deepEqual(Object.keys(disk), [
@@ -289,17 +239,16 @@ test("task-store persists one compact JSON file per task and never rewrites it f
     await store.close();
   }
 
-  const reopened = await openStore({ dataDir });
+  const reopened = new TaskStore({ dataDir });
+  await reopened.open();
   try {
     const summaries = reopened.listTasks();
     assert.equal(summaries.length, 1);
-    const taskId = summaries[0].task_id;
-    assert.equal(reopened.getTask(taskId).status, "completed");
-    const turnId = reopened.listTurns(taskId)[0].turn_id;
-    const historical = reopened.readTurnResult(turnId);
-    assert.equal(historical.status, "completed");
-    assert.match(historical.output_text, /chunk-49\|$/);
-    assert.equal(historical.usage.output_tokens, 4);
+    assert.equal(summaries[0].task_id, taskId);
+    const loaded = reopened.getRecord(taskId);
+    assert.equal(loaded.lifecycle_state, "completed");
+    assert.match(loaded.turns[0].output_text, /chunk-49\|$/);
+    assert.equal(loaded.turns[0].usage.output_tokens, 4);
     const events = reopened.listEvents(taskId, { after_cursor: 0, limit: 100 });
     assert.deepEqual(events.events, []);
     assert.equal(events.next_cursor, 0);
@@ -309,83 +258,48 @@ test("task-store persists one compact JSON file per task and never rewrites it f
   }
 });
 
-test("updateTask persists last_error updates across reopen", async (t) => {
+test("persistRecord persists last_error updates across reopen", async (t) => {
   const dataDir = tempDir(t);
-  let store = await openStore({ dataDir });
-  let taskId = null;
+  let store = new TaskStore({ dataDir });
+  await store.open();
+  const taskId = "task_persist_last_error";
   try {
-    const created = await store.createTask({
-      agent_profile_id: "example-agent",
-      cwd: dataDir,
-      prompt_sha256: sha("a"),
-      prompt_bytes: 5,
-      prompt_summary: "hello"
-    });
-    taskId = created.task.task_id;
-    await store.updateTask(taskId, {
-      last_error: { code: "internal_error", message: "persisted error", retryable: false, details: {} }
-    });
+    const record = makeStoredTaskDocument(taskId, { state: "failed", cwd: dataDir });
+    record.last_error = { code: "internal_error", message: "persisted error", retryable: false, details: {} };
+    store.persistRecord(record);
   } finally {
     await store.close();
   }
-  store = await openStore({ dataDir });
+  store = new TaskStore({ dataDir });
+  await store.open();
   try {
-    const task = store.getTask(taskId);
-    assert.equal(task.last_error?.code, "internal_error");
-    assert.equal(task.last_error?.message, "persisted error");
+    const loaded = store.getRecord(taskId);
+    assert.equal(loaded.last_error?.code, "internal_error");
+    assert.equal(loaded.last_error?.message, "persisted error");
   } finally {
     await store.close();
   }
 });
 
-test("transitionTurn preserves active_child only with the explicit preserveActiveChild option", async (t) => {
+test("persistRecord preserves active_child on terminal records when explicitly kept and clears it when null", async (t) => {
   const dataDir = tempDir(t);
-  const store = await openStore({ dataDir });
+  const store = new TaskStore({ dataDir });
+  await store.open();
   try {
-    async function completeTask(key, options) {
-      const created = await store.createTask({
-        agent_profile_id: "example-agent",
-        cwd: dataDir,
-        prompt_sha256: sha("a"),
-        prompt_bytes: 5,
-        prompt_summary: "hello",
-        bunny_item_id: "item-" + key,
-        bunny_task_id: "task-" + key,
-        idempotency_key: "create-" + key
-      });
-      const taskId = created.task.task_id;
-      const turnId = created.turn.turn_id;
-      await store.transitionTask({ task_id: taskId, to: "starting" });
-      await store.bindSession({ task_id: taskId, external_session_id: "sess-" + key });
-      await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatching" });
-      await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatched" });
-      await store.registerActiveChild(taskId, {
-        pid: process.pid,
-        started_at: new Date().toISOString(),
-        command: process.execPath
-      });
-      await store.transitionTurn(
-        { task_id: taskId, turn_id: turnId, to: "completed", patch: { stop_reason: "end_turn" } },
-        options
-      );
-      const task = store.getTask(taskId);
-      const disk = JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", taskId + ".json"), "utf8"));
-      return { task, disk };
-    }
+    const preserved = makeStoredTaskDocument("task_keep_child", { state: "completed", cwd: dataDir });
+    preserved.active_child = { pid: process.pid, started_at: new Date().toISOString(), command: process.execPath };
+    store.persistRecord(preserved);
+    store.putRecord(preserved);
+    const preservedDisk = JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", "task_keep_child.json"), "utf8"));
+    assert.equal(store.getRecord("task_keep_child").active_child?.pid, process.pid);
+    assert.equal(preservedDisk.active_child?.pid, process.pid);
 
-    const preserved = await completeTask("preserve", { preserveActiveChild: true });
-    assert.equal(preserved.task.status, "completed");
-    assert.equal(preserved.task.active_child?.pid, process.pid);
-    assert.equal(preserved.disk.active_child?.pid, process.pid);
-
-    const cleared = await completeTask("clear");
-    assert.equal(cleared.task.active_child, null);
-    assert.equal(cleared.disk.active_child, null);
-
-    await assert.rejects(
-      () => completeTask("invalid", { preserveActiveChild: "yes" }),
-      /Turn transition options are invalid/
-    );
+    preserved.active_child = null;
+    store.persistRecord(preserved);
+    store.putRecord(preserved);
+    const clearedDisk = JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", "task_keep_child.json"), "utf8"));
+    assert.equal(store.getRecord("task_keep_child").active_child, null);
+    assert.equal(clearedDisk.active_child, null);
   } finally {
     await store.close();
   }
@@ -462,15 +376,16 @@ test("startup recovery validates active_child identity, kills the orphan and mar
   };
   writeJsonAtomic(path.join(tasksDir, taskId + ".json"), document);
 
-  const store = await openStore({ dataDir });
+  const store = new TaskStore({ dataDir });
+  await store.open();
   try {
     await waitFor(() => !isProcessAlive(pid), { timeoutMs: 6000, description: "orphan child killed" });
-    const task = store.getTask(taskId);
-    assert.equal(task.status, "interrupted");
-    assert.equal(task.external_session_id, "sess-keep-me");
-    assert.equal(task.active_child, null);
-    const turn = store.getTurn(turnId);
-    assert.equal(turn.phase, "interrupted");
+    const record = store.getRecord(taskId);
+    assert.equal(record.lifecycle_state, "interrupted");
+    assert.equal(record.external_session_id, "sess-keep-me");
+    assert.equal(record.active_child, null);
+    const turn = record.turns.find((entry) => entry.turn_id === turnId);
+    assert.equal(turn.state, "interrupted");
     assert.equal(turn.output_text, "partial output before crash");
     assert.equal(turn.diagnostics.interrupted_reason, "host_restarted");
     const disk = JSON.parse(fs.readFileSync(path.join(tasksDir, taskId + ".json"), "utf8"));
@@ -560,13 +475,14 @@ test("startup recovery clears a stale active_child when process identity does no
 
   const logLines = [];
   const logger = createLogger({ stream: { write(chunk) { logLines.push(String(chunk)); return true; } } });
-  const store = await openStore({ dataDir, logger });
+  const store = new TaskStore({ dataDir, logger });
+  await store.open();
   try {
     assert.equal(isProcessAlive(pid), true, "unrelated process must survive recovery");
-    const task = store.getTask(taskId);
-    assert.equal(task.status, "interrupted");
-    assert.equal(task.external_session_id, "sess-mismatch");
-    assert.equal(task.active_child, null);
+    const record = store.getRecord(taskId);
+    assert.equal(record.lifecycle_state, "interrupted");
+    assert.equal(record.external_session_id, "sess-mismatch");
+    assert.equal(record.active_child, null);
     const disk = JSON.parse(fs.readFileSync(path.join(tasksDir, taskId + ".json"), "utf8"));
     assert.equal(disk.active_child, null);
     assert.equal(disk.turns[0].state, "interrupted");
@@ -732,129 +648,55 @@ test("task-store listTasks sorts by updated_at, filters and skips corrupt files 
   }
 });
 
-test("optional metadata, in-memory idempotency and reopenTaskForForceResume follow the v2 lifecycle", async (t) => {
+test("optional metadata and reopenTaskForForceResume follow the v2 lifecycle", async (t) => {
   const dataDir = tempDir(t);
-  let store = await openStore({ dataDir });
-  const promptSha = sha("b");
-  const promptSummary = "work";
+  let store = new TaskStore({ dataDir });
+  await store.open();
   try {
-    const first = await store.createTask({
-      agent_profile_id: "opencode",
-      cwd: dataDir,
-      prompt_sha256: promptSha,
-      prompt_bytes: 4,
-      prompt_summary: promptSummary
-    });
-    const second = await store.createTask({
-      agent_profile_id: "opencode",
-      cwd: dataDir,
-      prompt_sha256: promptSha,
-      prompt_bytes: 4,
-      prompt_summary: promptSummary
-    });
-    assert.notEqual(first.task.task_id, second.task.task_id);
-    assert.deepEqual(JSON.parse(fs.readFileSync(store.paths.taskFile(first.task.task_id), "utf8")).metadata, {
+    const taskId = "task_force_resume";
+    const resumable = makeStoredTaskDocument(taskId, { state: "running", cwd: dataDir });
+    resumable.external_session_id = "sess-force-resume";
+    resumable.active_turn_id = resumable.latest_turn_id;
+    resumable.turns[0].state = "running";
+    resumable.turns[0].completed_at = null;
+    store.persistRecord(resumable);
+    assert.deepEqual(JSON.parse(fs.readFileSync(store.paths.taskFile(taskId), "utf8")).metadata, {
       bunny_item_id: null,
       bunny_task_id: null
     });
 
-    const keyed = await store.createTask({
-      agent_profile_id: "opencode",
-      cwd: dataDir,
-      prompt_sha256: promptSha,
-      prompt_bytes: 4,
-      prompt_summary: promptSummary,
-      idempotency_key: "idem-key-1"
-    });
-    const keyedReplay = await store.createTask({
-      agent_profile_id: "opencode",
-      cwd: dataDir,
-      prompt_sha256: promptSha,
-      prompt_bytes: 4,
-      prompt_summary: promptSummary,
-      idempotency_key: "idem-key-1"
-    });
-    assert.equal(keyedReplay.reused, true);
-    assert.equal(keyedReplay.task.task_id, keyed.task.task_id);
-    assert.equal("idempotency_key" in JSON.parse(fs.readFileSync(store.paths.taskFile(keyed.task.task_id), "utf8")), false);
-
-    // Force-resume lifecycle: interrupted task with a session can be reopened and followed up.
-    const resumable = await store.createTask({
-      agent_profile_id: "opencode",
-      cwd: dataDir,
-      prompt_sha256: sha("c"),
-      prompt_bytes: 4,
-      prompt_summary: "first"
-    });
-    const taskId = resumable.task.task_id;
-    const turnId = resumable.turn.turn_id;
-    await store.transitionTask({ task_id: taskId, to: "starting" });
-    await store.bindSession({ task_id: taskId, external_session_id: "sess-force-resume" });
-    await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatching" });
-    await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatched" });
     simulateRestart(dataDir, taskId);
-    await store.recoverOnStartup();
-    assert.equal(store.getTask(taskId).status, "interrupted");
-    assert.equal(store.getTask(taskId).external_session_id, "sess-force-resume");
-    await assert.rejects(
-      () => store.followUp({
-        task_id: taskId,
-        prompt_sha256: sha("d"),
-        prompt_bytes: 4,
-        prompt_summary: "next"
-      }),
-      (error) => error.code === ERROR_CODES.TASK_NOT_FOLLOWABLE
-    );
-    const reopened = await store.reopenTaskForForceResume(taskId);
+    await store.recoverInterruptedTasks();
+    const interrupted = store.getRecord(taskId);
+    assert.equal(interrupted.lifecycle_state, "interrupted");
+    assert.equal(interrupted.external_session_id, "sess-force-resume");
+
+    const reopened = store.reopenTaskForForceResume(taskId);
     assert.equal(reopened.task_id, taskId);
     assert.equal(reopened.external_session_id, "sess-force-resume");
     assert.equal(reopened.forced_cancel, false);
-    const followed = await store.followUp({
-      task_id: taskId,
-      prompt_sha256: sha("d"),
-      prompt_bytes: 4,
-      prompt_summary: "next"
-    });
-    assert.equal(followed.reused, false);
-    assert.equal(followed.task.status, "starting");
-    assert.equal(followed.turn.seq, 2);
-    const persisted = JSON.parse(fs.readFileSync(store.paths.taskFile(taskId), "utf8"));
-    assert.equal(persisted.lifecycle_state, "starting");
-    assert.equal(persisted.external_session_id, "sess-force-resume");
-    assert.equal(persisted.turns.length, 2);
+    assert.equal(store.getRecord(taskId).reopened_for_force_resume, true);
 
-    const missingSession = await store.createTask({
-      agent_profile_id: "opencode",
-      cwd: dataDir,
-      prompt_sha256: sha("e"),
-      prompt_bytes: 4,
-      prompt_summary: "no session"
-    });
-    await store.transitionTask({ task_id: missingSession.task.task_id, to: "starting" });
-    await store.transitionTurn({ task_id: missingSession.task.task_id, turn_id: missingSession.turn.turn_id, to: "dispatching" });
-    await store.transitionTurn({ task_id: missingSession.task.task_id, turn_id: missingSession.turn.turn_id, to: "dispatched" });
-    simulateRestart(dataDir, missingSession.task.task_id);
-    await store.recoverOnStartup();
-    await assert.rejects(
-      () => store.reopenTaskForForceResume(missingSession.task.task_id),
+    const missingSessionId = "task_no_session";
+    const missingSession = makeStoredTaskDocument(missingSessionId, { state: "running", cwd: dataDir });
+    missingSession.external_session_id = null;
+    missingSession.active_turn_id = missingSession.latest_turn_id;
+    missingSession.turns[0].state = "running";
+    missingSession.turns[0].completed_at = null;
+    store.persistRecord(missingSession);
+    simulateRestart(dataDir, missingSessionId);
+    await store.recoverInterruptedTasks();
+    assert.throws(
+      () => store.reopenTaskForForceResume(missingSessionId),
       (error) => error.code === "external_session_id_missing"
     );
   } finally {
     await store.close();
   }
 
-  store = await openStore({ dataDir, recoverOnOpen: false });
+  store = new TaskStore({ dataDir, recoverOnOpen: false });
+  await store.open();
   try {
-    // In-memory idempotency is process-scoped only.
-    const afterRestart = await store.createTask({
-      agent_profile_id: "opencode",
-      cwd: dataDir,
-      prompt_sha256: promptSha,
-      prompt_bytes: 4,
-      prompt_summary: promptSummary,
-      idempotency_key: "idem-key-1"
-    });
-    assert.equal(afterRestart.reused, false);
     assert.equal(fs.existsSync(path.join(dataDir, "store", "state.json")), false);
     assert.equal(fs.existsSync(path.join(dataDir, ".owner.lock")), false);
   } finally {
@@ -862,7 +704,7 @@ test("optional metadata, in-memory idempotency and reopenTaskForForceResume foll
   }
 });
 
-test("runtime startup backfill preserves interrupted output, tool calls and usage stored in the task file", async (t) => {
+test("runtime startup preserves interrupted output, tool calls and usage via acp_inspect", async (t) => {
   const dataDir = tempDir(t);
   const workspace = path.join(dataDir, "workspace");
   fs.mkdirSync(workspace, { recursive: true });
@@ -935,27 +777,25 @@ test("runtime startup backfill preserves interrupted output, tool calls and usag
   const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
   try {
     await runtime.open();
-    const result = await runtime.handlers.acp_get_result({ task_id: taskId });
-    assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(result.final, true);
-    assert.equal(result.status, "interrupted");
-    assert.equal(result.output_text, "partial-answer");
-    assert.deepEqual(result.tool_calls, seedToolCalls);
-    assert.deepEqual(result.usage, seedUsage);
-    assert.equal(result.prompt_delivered, "unknown");
-    assert.equal(result.reason, "conductor_restarted_while_running");
-    assert.equal(result.diagnostics.phase, "restart_recovery");
-    assert.equal(result.diagnostics.error_class, "conductor_restarted_while_running");
-    assert.equal(result.diagnostics.uncertain, true);
-    assert.equal(result.diagnostics.prompt_delivered, "unknown");
-    assert.equal(result.diagnostics.interrupted_reason, "host_restarted");
-    const repeated = await runtime.handlers.acp_get_result({ task_id: taskId });
-    assert.deepEqual(repeated, result);
+    const inspected = await runtime.handlers.acp_inspect({ task_id: taskId });
+    assert.equal(inspected.ok, true, JSON.stringify(inspected));
+    assert.equal(inspected.task.state, "interrupted");
+    assert.equal(inspected.task.external_session_id, "sess-recovered");
+    assert.equal(inspected.result.final, true);
+    assert.equal(inspected.result.state, "interrupted");
+    assert.equal(inspected.result.output_text, "partial-answer");
+    assert.deepEqual(inspected.result.tool_calls_summary, seedToolCalls);
+    assert.deepEqual(inspected.result.usage, seedUsage);
+    assert.equal(inspected.result.diagnostics.interrupted_reason, "host_restarted");
+    const repeated = await runtime.handlers.acp_inspect({ task_id: taskId });
+    assert.deepEqual(repeated, inspected);
     const diskDocument = JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", taskId + ".json"), "utf8"));
     assert.deepEqual(diskDocument.turns[0].output_text, "partial-answer");
     assert.deepEqual(diskDocument.turns[0].tool_calls_summary, seedToolCalls);
     assert.deepEqual(diskDocument.turns[0].usage, seedUsage);
-    assert.deepEqual(diskDocument.turns[0].diagnostics, { interrupted_reason: "host_restarted" });
+    assert.equal(diskDocument.turns[0].diagnostics.interrupted_reason, "host_restarted");
+    assert.equal(diskDocument.turns[0].diagnostics.prompt_delivered, "unknown");
+    assert.equal(diskDocument.owner, null);
     assert.equal(diskDocument.lifecycle_state, "interrupted");
     assert.equal(diskDocument.external_session_id, "sess-recovered");
   } finally {
@@ -1147,22 +987,24 @@ test("unknown tasks become writable once another instance recovers them to a rel
 
 test("closing and reopening a store in the same process recovers the closed instance's active tasks", async (t) => {
   const dataDir = tempDir(t);
-  const a = await openStore({ dataDir });
-  const created = await a.createTask({
-    agent_profile_id: "opencode",
-    cwd: dataDir,
-    prompt_sha256: sha("f"),
-    prompt_bytes: 4,
-    prompt_summary: "work"
-  });
-  await a.transitionTask({ task_id: created.task.task_id, to: "starting" });
+  const taskId = "task_reopen_same_process";
+  const a = new TaskStore({ dataDir });
+  await a.open();
+  const active = makeStoredTaskDocument(taskId, { state: "starting", cwd: dataDir });
+  active.active_turn_id = active.latest_turn_id;
+  active.turns[0].state = "starting";
+  active.turns[0].completed_at = null;
+  a.persistRecord(active);
   await a.close();
 
-  const b = await openStore({ dataDir });
+  const b = new TaskStore({ dataDir });
+  await b.open();
   try {
-    assert.equal(b.getTask(created.task.task_id).status, "interrupted");
-    const updated = await b.updateTask(created.task.task_id, { last_error: null });
-    assert.equal(updated.task_id, created.task.task_id);
+    const recovered = b.getRecord(taskId);
+    assert.equal(recovered.lifecycle_state, "interrupted");
+    recovered.last_error = null;
+    b.persistRecord(recovered);
+    assert.equal(b.getRecord(taskId).task_id, taskId);
   } finally {
     await b.close();
   }

@@ -122,7 +122,7 @@ for (const cancel of [false, true]) {
   });
 }
 
-test("Codex acp_get_result and startup backfill preserve the selected final answer and diagnostics", async (t) => {
+test("Codex acp_inspect and reopen preserve the selected final answer and diagnostics", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "bunny-codex-result-"));
   const dataDir = join(dir, "data");
   const cli = fileURLToPath(new URL("./fixtures/stdio-codex.mjs", import.meta.url));
@@ -154,13 +154,12 @@ test("Codex acp_get_result and startup backfill preserve the selected final answ
     assert.equal(dispatched.state, item.status, item.mode);
     assert.equal(dispatched.output_text, item.output, item.mode);
     const inspected = await runtime.handlers.acp_inspect({ task_id: dispatched.task_id });
-    const res = await runtime.handlers.acp_get_result({ task_id: dispatched.task_id });
-    assert.equal(res.final, true, item.mode);
-    assert.equal(res.status, item.status, item.mode);
-    assert.equal(res.output_text, item.output, item.mode);
-    assert.equal(res.output_text, inspected.result.output_text, item.mode);
+    assert.equal(inspected.ok, true, item.mode);
+    assert.equal(inspected.result.final, true, item.mode);
+    assert.equal(inspected.result.state, item.status, item.mode);
+    assert.equal(inspected.result.output_text, item.output, item.mode);
     if (item.warnings !== null) {
-      assert.deepEqual(res.diagnostics.warnings, item.warnings, item.mode);
+      assert.deepEqual(inspected.result.diagnostics.warnings, item.warnings, item.mode);
     }
     taskIds.push({ ...item, task_id: dispatched.task_id });
   }
@@ -168,12 +167,13 @@ test("Codex acp_get_result and startup backfill preserve the selected final answ
   await runtime.close();
   reopened = createConductorRuntime({ dataDir });
   for (const item of taskIds) {
-    const res = await reopened.handlers.acp_get_result({ task_id: item.task_id });
-    assert.equal(res.final, true, "reopened " + item.mode);
-    assert.equal(res.status, item.status, "reopened " + item.mode);
-    assert.equal(res.output_text, item.output, "reopened " + item.mode);
+    const inspected = await reopened.handlers.acp_inspect({ task_id: item.task_id });
+    assert.equal(inspected.ok, true, "reopened " + item.mode);
+    assert.equal(inspected.result.final, true, "reopened " + item.mode);
+    assert.equal(inspected.result.state, item.status, "reopened " + item.mode);
+    assert.equal(inspected.result.output_text, item.output, "reopened " + item.mode);
     if (item.warnings !== null) {
-      assert.deepEqual(res.diagnostics.warnings, item.warnings, "reopened " + item.mode);
+      assert.deepEqual(inspected.result.diagnostics.warnings, item.warnings, "reopened " + item.mode);
     }
   }
 });
