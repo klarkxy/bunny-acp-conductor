@@ -54,11 +54,11 @@ node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --require ope
 
 - `--out` 必填，写入结构化 JSON 报告（即使初始化或发现阶段失败仍会落盘报告并清理临时目录）。
 - `--only` 可选，逗号分隔的 `agent_id` 过滤列表；未发现的 ID 会以 `skipped`（`classification: "not_installed"`）写入报告。
-- `--require` 可选，逗号分隔的必选目标列表；任一必选目标未达到 `passed` 即令总体 `failed` 且退出码为 `1`。
+- `--require` 可选，逗号分隔的必选目标列表；无论是否启用 `--strict`，任一必选目标未达到 `passed` 均令总体 `failed` 且退出码为 `1`。
 - `--cwd` 可选，指定临时工作区父目录；脚本为每个目标创建独立的 `targets/<agent_id>/workspace/` 与 `targets/<agent_id>/data/`，互不串库。
 - `--timeout-ms` 可选，默认 `90000`，控制每个任务等待终态或审批的总窗口。
-- `--transport <runtime|stdio>`（或 `--stdio` 简写）：默认 `runtime`（进程内 `createConductorRuntime`）；`stdio` 启动真实 `node server.mjs` 通过 MCP JSON-RPC stdio 调用五工具并记录服务 PID。
-- `--strict`：严格模式；全部跳过、未产生任何 `passed` 目标或缺少必选目标时判定总体 `failed` 并返回退出码 `1`。
+- `--transport <runtime|stdio>`（或 `--stdio` 简写）：默认 `runtime`（进程内 `createConductorRuntime`）；`stdio` 启动真实 `node server.mjs` 通过 MCP JSON-RPC stdio 调用五工具并记录服务 PID；非法值返回退出码 `2`。
+- `--strict`：严格模式；无任何 `passed` 目标（如全部跳过或 `auth_required`）时将总体结果从默认模式的 `unverified`（退出码 `0`）收紧为 `failed`（退出码 `1`）。
 - `--config <config.json>`：可选配置文件路径，会被复制到发现与各目标独立临时数据目录中（用于本地假 CLI 联调验证，报告不保留原始路径）。
 
 ### 分场景判定与执行链路
@@ -68,7 +68,7 @@ node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --require ope
 3. `idempotency`：使用相同 `metadata.idempotency_key` 重放派发，验证命中原 `task_id` 与原 `turn_id`。
 4. `follow_up`：在同任务续派，prompt 只包含新随机 `followNonce`（**不含** `memoryToken`），要求同时满足 `completed`、`same_external_session === true`、`turn_changed === true` 且正文包含 `followNonce` 与首轮 `memoryToken`。
 5. `restore`：关闭当前 runtime / stdio 服务后，仅复用该目标的 `data/` 重新启动新服务实例，记录新服务 PID，再续派并要求回忆首轮 `memoryToken`、保持原 `external_session_id` 且轮次递增。
-6. `cancel`：派发长文本任务后调用 `acp_cancel`，验证 `accepted === true`、未超时且终态确认为 `cancelled`（忽略取消直接完成、提前终态或 `unknown` 均判 `failed`）。
+6. `cancel`：派发长文本任务后调用 `acp_cancel`，验证 `accepted === true`、未超时、终态为 `cancelled` 且非强制回收（`forced_cancel !== true`；忽略取消被强制终止、提前终态或 `unknown` 均判 `failed`）。
 7. `permission`：
    - 标准 ACP Agent：使用 `permission_mode: "on-request"` 派发需要 shell 工具的短任务；若触发审批则响应 `allow_once`（后续 `reject_once`）并验证完成、无残留挂起项与无超时（通过记 `passed`，超时或响应失败记 `failed`）；未触发审批且能力表未强制要求时记 `skipped`（`permission_not_triggered`），与无能力/失败清晰区分。
    - Codex（及无交互审批能力目标）：验证 `on-request` 降级诊断 `permission_mode_fallback`、挂起数为 0，且 `acp_respond_permission` 必须返回 `permission_request_not_found`（预期报错却成功记 `failed`）；降级全部验证通过时记为 **`unsupported`**（`codex_on_request_fallback`），**不计作审批 `passed`**。
@@ -82,7 +82,7 @@ node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --require ope
 | `options` | 本次运行的 `timeoutMs`、`only`、`require`、`strict` 与 `transport`。 |
 | `discovery` | `server_pid`、`discovered_at`、`duration_ms`、`from_cache`、`available_ids` 与脱敏后的 Agent 列表。 |
 | `summary` | `discovered`、`passed`、`failed`、`skipped`、`auth_required`、`unsupported` 计数。 |
-| `overall` | `{ status, exit_code, reason, strict, failed_targets, missing_required_targets, cleanup_failed, duration_ms }`；任一必测场景失败、清理失败、缺必选目标或严格模式下无已验证目标均令 `status: "failed"`、`exit_code: 1`。 |
+| `overall` | `{ status, exit_code, reason, strict, failed_targets, missing_required_targets, cleanup_failed, duration_ms }`；`status` 为 `passed`（退出码 `0`）、`unverified`（非严格模式下无失败且无已通过目标，退出码 `0`）或 `failed`（任一必测场景失败、清理/发现服务关闭失败、缺 `--require` 目标或严格模式下无通过目标，退出码 `1`）。 |
 | `agents[]` | 每个目标的 `id`、`driver`、`capabilities`、`server_pids`、`status`、`classification`、`reason`、`failed_scenarios`、`duration_ms` 与按场景组织的 `scenarios.{discovery,create,idempotency,follow_up,restore,cancel,permission,cleanup}`（含 `status`、`classification`、`phase`、`duration_ms`、`failed_checks`、`diagnostics`）。 |
 | `tracked_processes_after_close`、`residual_processes`、`cleanup` | 全局清理核查结果；报告经路径、凭据脱敏且不包含完整 prompt 或原始环境变量。 |
 

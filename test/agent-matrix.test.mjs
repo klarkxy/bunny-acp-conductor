@@ -21,8 +21,10 @@ import {
   evaluatePermissionScenario,
   evaluateRestoreScenario,
   generateMatrixNonces,
+  resolveCapabilities,
   sanitizeMatrixText
 } from "../scripts/agent-matrix-eval.mjs";
+import { sanitizeDiscoveredArgs } from "../scripts/run-agent-matrix.mjs";
 
 const MATRIX_SCRIPT = fileURLToPath(new URL("../scripts/run-agent-matrix.mjs", import.meta.url));
 const FAKE_CLI = fileURLToPath(new URL("./fixtures/matrix-fake-agent.mjs", import.meta.url));
@@ -100,6 +102,18 @@ test("pure evaluators distinguish not_installed, env_blocked, auth_required, uns
   const envBlocked = evaluateDiscoveryScenario({ installed: true, available: false, reason: "env_blocked", failure_phase: "env_blocked" });
   assert.equal(envBlocked.status, "skipped");
   assert.equal(envBlocked.classification, "env_blocked");
+
+  const discoveryTimeout = evaluateDiscoveryScenario({
+    installed: false,
+    available: false,
+    reason: "probe_failed",
+    failure_phase: "discovery_timeout",
+    error_code: "discovery_timeout",
+    skipped: true
+  });
+  assert.equal(discoveryTimeout.status, "skipped");
+  assert.equal(discoveryTimeout.classification, "env_blocked");
+  assert.equal(discoveryTimeout.reason, "discovery_timeout");
 
   const authReq = evaluateDiscoveryScenario({ installed: true, available: false, auth_status: "auth_required", reason: "auth_required" });
   assert.equal(authReq.status, "auth_required");
@@ -261,6 +275,40 @@ test("pure evaluators reject session swap, empty output, unconfirmed cancel, per
     result_error: { code: "session_resume_unsupported" }
   }, { beforeExternalSessionId: "s1", beforeTurnId: "t2", expectedTokens: ["r1", "mem1"] });
   assert.equal(restoreFail.status, "failed");
+
+  // supports_restore: false excludes restore from required_scenarios so unsupported restore still passes agent.
+  const noRestoreCaps = resolveCapabilities("acp", { supports_restore: false });
+  assert.equal(noRestoreCaps.required_scenarios.includes("restore"), false);
+  const unsupportedRestore = evaluateRestoreScenario({
+    before_external_session_present: true,
+    dispatch_ok: true,
+    terminal_state: "failed",
+    result_final: true,
+    result_error: { code: "session_resume_unsupported" }
+  }, { beforeExternalSessionId: "s1", beforeTurnId: "t2", expectedTokens: ["r1", "mem1"], capabilities: noRestoreCaps });
+  assert.equal(unsupportedRestore.status, "unsupported");
+  const noRestoreAgent = evaluateAgentRecord({
+    discovery: { status: "passed" },
+    create: { status: "passed" },
+    idempotency: { status: "passed" },
+    follow_up: { status: "passed" },
+    restore: unsupportedRestore,
+    cancel: { status: "passed" },
+    permission: { status: "skipped" },
+    cleanup: { status: "passed" }
+  }, { driver: "acp", capabilities: noRestoreCaps });
+  assert.equal(noRestoreAgent.status, "passed");
+
+  // auth_required on a later scenario MUST NOT mask an earlier failed scenario.
+  const failedNotMaskedByAuth = evaluateAgentRecord({
+    discovery: { status: "passed" },
+    create: { status: "passed" },
+    idempotency: { status: "failed", reason: "idempotency_task_id_mismatch" },
+    follow_up: { status: "auth_required", reason: "auth_required" },
+    cleanup: { status: "passed" }
+  }, { driver: "acp" });
+  assert.equal(failedNotMaskedByAuth.status, "failed");
+  assert.deepEqual(failedNotMaskedByAuth.failed_scenarios, ["idempotency"]);
 });
 
 test("evaluateMatrixReport enforces strict mode on all-skipped and missing required targets", () => {
@@ -301,9 +349,20 @@ test("evaluateMatrixReport enforces strict mode on all-skipped and missing requi
   assert.equal(residualGlobal.overall.status, "failed");
   assert.equal(residualGlobal.overall.reason, "residual_processes");
   assert.equal(residualGlobal.overall.exit_code, 1);
+
+  const discoveryCloseFailed = evaluateMatrixReport({
+    discovery: { server_close_failed: true, close_error: "stdio_server_forced_kill" },
+    agents: [{ id: "a", status: "passed" }],
+    cleanup: "removed",
+    tracked_processes_after_close: 0,
+    residual_processes: []
+  });
+  assert.equal(discoveryCloseFailed.overall.status, "failed");
+  assert.equal(discoveryCloseFailed.overall.reason, "stdio_server_forced_kill");
+  assert.equal(discoveryCloseFailed.overall.exit_code, 1);
 });
 
-test("sanitizeMatrixText scrubs private paths and credentials", () => {
+test("sanitizeMatrixText and sanitizeDiscoveredArgs scrub private paths, credentials, and paired flag values", () => {
   const dummyHeader = "Authorization: " + "Bearer " + "demo_secret_value_1234567890";
   const scrubbed = sanitizeMatrixText(
     `Failed at C:\\Users\\alice\\secret-proj\\file.mjs with ${dummyHeader} and "access_token":"TOK_123"`,
@@ -312,6 +371,12 @@ test("sanitizeMatrixText scrubs private paths and credentials", () => {
   assert.equal(scrubbed.includes("alice"), false);
   assert.equal(scrubbed.includes("demo_secret_value_1234567890"), false);
   assert.equal(scrubbed.includes("TOK_123"), false);
+
+  const argsOut = sanitizeDiscoveredArgs(
+    ["--key", "raw-secret-1", "-p", "hunter2", "--auth=user:pass", "--safe", "visible"],
+    { text: (v) => sanitizeMatrixText(v) }
+  );
+  assert.deepEqual(argsOut, ["--key", "[REDACTED]", "-p", "[REDACTED]", "--auth=[REDACTED]", "--safe", "visible"]);
 });
 
 // ---------- End-to-end CLI tests (runtime & real stdio MCP server) ----------
@@ -391,7 +456,7 @@ for (const [label, driver, mode, expectedScenario, expectedReasonPattern] of [
   ["ACP forgot memory token", "acp", "forget-memory", "follow_up", /missing_context_markers/],
   ["ACP restore failure", "acp", "restore-fail", "restore", /restore_failed|session_resume_unsupported|restore_state/],
   ["ACP permission timeout", "acp", "permission-timeout", "permission", /permission_timeout/],
-  ["ACP cancel unconfirmed", "acp", "cancel-unconfirmed", "cancel", /cancel_forced_unconfirmed|cancel_stop_reason|cancel_unconfirmed|cancel_already_terminal/],
+  ["ACP cancel unconfirmed", "acp", "cancel-unconfirmed", "cancel", /^cancel_forced_unconfirmed$/],
   ["ACP initialize failure still writes report", "acp", "init-fail", "discovery", /probe_failed/]
 ]) {
   test(`CLI matrix fails with exit code 1 on counterexample: ${label}`, async (t) => {
@@ -422,8 +487,29 @@ for (const [label, driver, mode, expectedScenario, expectedReasonPattern] of [
     assert.equal(agent.status, "failed");
     assert.equal(agent.scenarios[expectedScenario].status, "failed");
     assert.match(agent.scenarios[expectedScenario].reason ?? "", expectedReasonPattern);
+    if (mode === "cancel-unconfirmed") {
+      assert.equal(agent.scenarios.cancel.forced_cancel, true);
+      assert.notEqual(agent.scenarios.cancel.state_before_cancel, "completed");
+    }
   });
 }
+
+test("CLI matrix rejects invalid --transport with exit 2 and writes report on invalid --cwd", async (t) => {
+  const dir = makeTempDir(t);
+  const badTransport = await runMatrixCli(["--out", path.join(dir, "bad-t.json"), "--transport", "stdio-typo"]);
+  assert.equal(badTransport.code, 2);
+  assert.match(badTransport.stderr, /Invalid --transport/);
+
+  const blockerFile = path.join(dir, "not-a-directory");
+  fs.writeFileSync(blockerFile, "file", "utf8");
+  const badCwdOut = path.join(dir, "bad-cwd.json");
+  const badCwd = await runMatrixCli(["--out", badCwdOut, "--cwd", blockerFile]);
+  assert.equal(badCwd.code, 1);
+  assert.equal(fs.existsSync(badCwdOut), true, "report must be written even when --cwd fails");
+  const report = JSON.parse(fs.readFileSync(badCwdOut, "utf8"));
+  assert.equal(report.overall.status, "failed");
+  assert.ok(report.error);
+});
 
 test("CLI matrix handles auth_required and all-skipped differently in default vs --strict mode", async (t) => {
   const dir = makeTempDir(t);

@@ -74,12 +74,13 @@ export const DEFAULT_CAPABILITIES = Object.freeze({
 export function resolveCapabilities(driver = "acp", overrides = null) {
   const base = driver === "codex" ? DEFAULT_CAPABILITIES.codex : DEFAULT_CAPABILITIES.acp;
   if (!overrides || typeof overrides !== "object") return { ...base, required_scenarios: [...base.required_scenarios] };
+  const merged = { ...base, ...overrides };
+  const required = Array.isArray(overrides.required_scenarios)
+    ? [...overrides.required_scenarios]
+    : base.required_scenarios.filter((name) => !(name === "restore" && merged.supports_restore === false));
   return {
-    ...base,
-    ...overrides,
-    required_scenarios: Array.isArray(overrides.required_scenarios)
-      ? [...overrides.required_scenarios]
-      : [...base.required_scenarios]
+    ...merged,
+    required_scenarios: required
   };
 }
 
@@ -197,8 +198,22 @@ export function evaluateDiscoveryScenario(agent, { durationMs = null } = {}) {
   if (authStatus === "auth_required" || reason === "auth_required" || errorCode === "auth_required") {
     return { ...base, status: "auth_required", classification: "auth_required", reason: "auth_required" };
   }
-  if (reason === "env_blocked" || failurePhase === "env_blocked" || errorCode === "cwd_not_allowed" || errorCode === "invalid_cwd") {
-    return { ...base, status: "skipped", classification: "env_blocked", reason: reason ?? errorCode ?? "env_blocked" };
+  if (
+    reason === "env_blocked" ||
+    reason === "discovery_timeout" ||
+    failurePhase === "env_blocked" ||
+    failurePhase === "discovery_timeout" ||
+    errorCode === "discovery_timeout" ||
+    errorCode === "cwd_not_allowed" ||
+    errorCode === "invalid_cwd" ||
+    agent?.skipped === true
+  ) {
+    return {
+      ...base,
+      status: "skipped",
+      classification: "env_blocked",
+      reason: errorCode ?? failurePhase ?? reason ?? "env_blocked"
+    };
   }
   if (!installed) {
     return {
@@ -456,8 +471,7 @@ export function evaluateCancelScenario(obs = {}) {
     { name: "cancel_no_timeout", pass: obs.timed_out !== true, reason: "cancel_timed_out" },
     { name: "cancel_inspect_ok", pass: !obs.inspect_error, reason: "cancel_inspect_failed" },
     { name: "cancel_confirmed_cancelled", pass: finalState === "cancelled", reason: `cancel_unconfirmed_state_${finalState ?? "unknown"}` },
-    { name: "cancel_not_forced", pass: obs.forced_cancel !== true, reason: "cancel_forced_unconfirmed" },
-    { name: "cancel_stop_reason_cancelled", pass: obs.stop_reason === "cancelled", reason: `cancel_stop_reason_${obs.stop_reason ?? "null"}` }
+    { name: "cancel_not_forced", pass: obs.forced_cancel !== true, reason: "cancel_forced_unconfirmed" }
   ];
   const verdict = evaluateChecks(checks);
   return {
@@ -664,6 +678,20 @@ export function evaluateAgentRecord(scenarios = {}, { driver = "acp", capabiliti
   }
 
   const allEntries = Object.entries(scenarios);
+  const explicitFailed = allEntries
+    .filter(([, entry]) => entry?.status === "failed")
+    .map(([name]) => name);
+  if (explicitFailed.length > 0) {
+    const first = scenarios[explicitFailed[0]];
+    return {
+      status: "failed",
+      classification: "case_failed",
+      reason: first?.reason ?? `${explicitFailed[0]}_failed`,
+      failed_scenarios: explicitFailed,
+      required_scenarios: caps.required_scenarios
+    };
+  }
+
   const authEntry = allEntries.find(([, entry]) => entry?.status === "auth_required");
   if (authEntry) {
     return {
@@ -676,9 +704,6 @@ export function evaluateAgentRecord(scenarios = {}, { driver = "acp", capabiliti
   }
 
   const failedScenarios = [];
-  for (const [name, entry] of allEntries) {
-    if (entry?.status === "failed") failedScenarios.push(name);
-  }
   for (const required of caps.required_scenarios) {
     const entry = scenarios[required];
     if (!entry || entry.status !== "passed") {
@@ -740,7 +765,8 @@ export function evaluateMatrixReport(report = {}, { strict = false, requiredTarg
 
   const residualCount = Array.isArray(report.residual_processes) ? report.residual_processes.length : 0;
   const trackedAfterClose = Number.isInteger(report.tracked_processes_after_close) ? report.tracked_processes_after_close : 0;
-  const cleanupFailed = report.cleanup !== "removed" || trackedAfterClose > 0 || residualCount > 0;
+  const discoveryCloseFailed = report.discovery?.server_close_failed === true;
+  const cleanupFailed = report.cleanup !== "removed" || trackedAfterClose > 0 || residualCount > 0 || discoveryCloseFailed;
 
   let status = "passed";
   let reason = null;
@@ -756,7 +782,9 @@ export function evaluateMatrixReport(report = {}, { strict = false, requiredTarg
     exitCode = 1;
   } else if (cleanupFailed) {
     status = "failed";
-    reason = trackedAfterClose > 0 || residualCount > 0 ? "residual_processes" : "cleanup_failed";
+    reason = discoveryCloseFailed
+      ? (report.discovery?.close_error ?? "discovery_server_close_failed")
+      : (trackedAfterClose > 0 || residualCount > 0 ? "residual_processes" : "cleanup_failed");
     exitCode = 1;
   } else if (missingRequired.length > 0) {
     status = "failed";

@@ -19,6 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createConductorRuntime } from "../src/conductor/runtime.mjs";
 import { createLogger } from "../src/log.mjs";
 import { getTrackedProcessCount } from "../src/acp/index.mjs";
+import { getProcessStartTimeAsync, observeProcessIncarnation } from "../src/store/process-info.mjs";
 import {
   TERMINAL_STATES,
   buildMatrixPrompts,
@@ -72,8 +73,15 @@ function safeSegment(value) {
   return String(value ?? "target").replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 48) || "target";
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function raceWithTimeout(promise, ms, onTimeout) {
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(typeof onTimeout === "function" ? onTimeout() : onTimeout), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== null) clearTimeout(timer);
+  });
 }
 
 function isPidAlive(pid) {
@@ -84,6 +92,48 @@ function isPidAlive(pid) {
   } catch (error) {
     return error?.code === "EPERM";
   }
+}
+
+async function isObservedProcessStillAlive(entry) {
+  if (!entry || !Number.isInteger(entry.pid) || entry.pid <= 1) return false;
+  if (entry.process_started_at) {
+    const status = await observeProcessIncarnation({
+      pid: entry.pid,
+      process_started_at: entry.process_started_at
+    });
+    return status === "matching";
+  }
+  return isPidAlive(entry.pid);
+}
+
+const SENSITIVE_ARG_FLAG_RE = /^--?(?:[a-z0-9_-]*(?:key|token|secret|pass|passwd|password|auth|cred|cookie|bearer)[a-z0-9_-]*|p)$/i;
+
+export function sanitizeDiscoveredArgs(args, san) {
+  if (!Array.isArray(args)) return [];
+  const out = [];
+  let redactNext = false;
+  for (const raw of args) {
+    const str = String(raw);
+    if (redactNext) {
+      out.push("[REDACTED]");
+      redactNext = false;
+      continue;
+    }
+    const eqIndex = str.indexOf("=");
+    if (eqIndex > 0) {
+      const flag = str.slice(0, eqIndex);
+      if (SENSITIVE_ARG_FLAG_RE.test(flag)) {
+        out.push(`${flag}=[REDACTED]`);
+        continue;
+      }
+    } else if (SENSITIVE_ARG_FLAG_RE.test(str)) {
+      out.push(str);
+      redactNext = true;
+      continue;
+    }
+    out.push(san.text(str, 120));
+  }
+  return out;
 }
 
 function makeSanitizer(scrubPaths) {
@@ -212,7 +262,7 @@ function summarizeDiscoveredAgent(agent, san) {
     name: agent?.name ?? "",
     driver: agent?.driver ?? "acp",
     command: san.text(agent?.command ?? "", 160),
-    args: Array.isArray(agent?.args) ? agent.args.map((arg) => san.text(String(arg), 120)) : [],
+    args: sanitizeDiscoveredArgs(agent?.args, san),
     installed: agent?.installed === true,
     available: agent?.available === true,
     probe_level: agent?.probe_level ?? null,
@@ -312,6 +362,10 @@ async function createStdioClient({ dataDir, timeoutMs, env, san }) {
     });
   };
 
+  const serverStartTimePromise = Number.isInteger(child.pid)
+    ? getProcessStartTimeAsync(child.pid).catch(() => null)
+    : Promise.resolve(null);
+
   try {
     await request("initialize", {
       protocolVersion: "2025-06-18",
@@ -321,7 +375,7 @@ async function createStdioClient({ dataDir, timeoutMs, env, san }) {
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
   } catch (error) {
     try { child.kill("SIGKILL"); } catch { /* ignore */ }
-    await Promise.race([closedPromise, sleep(2000)]);
+    await raceWithTimeout(closedPromise, 2000, null);
     throw error;
   }
 
@@ -344,16 +398,18 @@ async function createStdioClient({ dataDir, timeoutMs, env, san }) {
       lines.close();
       let forcedKill = false;
       try { child.stdin.end(); } catch { /* ignore */ }
-      const exitResult = await Promise.race([
-        closedPromise,
-        sleep(5000).then(() => {
-          forcedKill = true;
-          try { child.kill("SIGKILL"); } catch { /* ignore */ }
-          return Promise.race([closedPromise, sleep(1500).then(() => ({ code: null, signal: "SIGKILL" }))]);
-        })
-      ]);
+      const exitResult = await raceWithTimeout(closedPromise, 5000, async () => {
+        forcedKill = true;
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        return raceWithTimeout(closedPromise, 1500, { code: null, signal: "SIGKILL" });
+      });
       const residual = [];
-      if (Number.isInteger(child.pid) && isPidAlive(child.pid)) residual.push(child.pid);
+      if (Number.isInteger(child.pid)) {
+        const startTime = await raceWithTimeout(serverStartTimePromise, 500, null);
+        if (await isObservedProcessStillAlive({ pid: child.pid, process_started_at: startTime })) {
+          residual.push(child.pid);
+        }
+      }
       const exitCode = Number.isInteger(exitResult?.code) ? exitResult.code : (exitResult?.signal ? 1 : null);
       const closeFailed = forcedKill || (exitCode !== 0 && exitCode !== null) || residual.length > 0;
       return {
@@ -407,8 +463,19 @@ async function createMatrixClient({ transport, dataDir, timeoutMs, env, san }) {
 }
 
 function recordObservedChildPid(inspected, observedPids) {
-  const pid = inspected?.task?.active_child?.pid;
-  if (Number.isInteger(pid) && pid > 1) observedPids.add(pid);
+  const child = inspected?.task?.active_child;
+  const pid = child?.pid;
+  if (!Number.isInteger(pid) || pid <= 1 || observedPids.has(pid)) return;
+  const entry = {
+    pid,
+    process_started_at: typeof child.process_started_at === "string" ? child.process_started_at : null
+  };
+  observedPids.set(pid, entry);
+  if (!entry.process_started_at) {
+    getProcessStartTimeAsync(pid).then((started) => {
+      if (started && !entry.process_started_at) entry.process_started_at = started;
+    }).catch(() => {});
+  }
 }
 
 async function inspectTask(client, taskId, options = {}, observedPids = null) {
@@ -1030,15 +1097,16 @@ export async function runMatrix({
 } = {}) {
   const startedMs = Date.now();
   const startedAt = new Date(startedMs).toISOString();
-  const effectiveTransport = transport === "stdio" ? "stdio" : "runtime";
+  if (transport !== "runtime" && transport !== "stdio") {
+    throw new Error(`Invalid transport "${String(transport)}"; expected "runtime" or "stdio".`);
+  }
+  const effectiveTransport = transport;
   const resolvedCwdParent = path.resolve(cwdParent);
   const resolvedConfigPath = configPath ? path.resolve(configPath) : null;
-  fs.mkdirSync(resolvedCwdParent, { recursive: true });
-  const root = fs.mkdtempSync(path.join(resolvedCwdParent, "bac-matrix-"));
-  const discoveryDataDir = path.join(root, "discovery-data");
-  fs.mkdirSync(discoveryDataDir, { recursive: true });
+  let root = null;
+  let discoveryDataDir = null;
 
-  const scrubPaths = [root, discoveryDataDir, resolvedCwdParent, process.cwd()];
+  const scrubPaths = [resolvedCwdParent, process.cwd()];
   if (resolvedConfigPath) scrubPaths.push(resolvedConfigPath, path.dirname(resolvedConfigPath));
   const san = makeSanitizer(scrubPaths);
   const log = (line) => { if (!quiet) process.stdout.write(line + "\n"); };
@@ -1074,6 +1142,11 @@ export async function runMatrix({
   let fatalError = null;
 
   try {
+    fs.mkdirSync(resolvedCwdParent, { recursive: true });
+    root = fs.mkdtempSync(path.join(resolvedCwdParent, "bac-matrix-"));
+    discoveryDataDir = path.join(root, "discovery-data");
+    scrubPaths.push(root, discoveryDataDir);
+    fs.mkdirSync(discoveryDataDir, { recursive: true });
     copyOptionalConfig(resolvedConfigPath, discoveryDataDir);
     log(`discovering agents (transport=${effectiveTransport})...`);
     const discoveryStart = Date.now();
@@ -1122,6 +1195,9 @@ export async function runMatrix({
 
     report.discovery = {
       server_pid: discoveryServerPid,
+      server_exit_code: discoveryClose.server_exit_code ?? 0,
+      server_close_failed: discoveryClose.server_close_failed === true,
+      close_error: discoveryClose.close_error ?? null,
       discovered_at: discoveredAt,
       duration_ms: discoveryDurationMs,
       from_cache: fromCache,
@@ -1205,7 +1281,7 @@ export async function runMatrix({
 
       const nonces = generateMatrixNonces();
       const prompts = buildMatrixPrompts(nonces);
-      const observedPids = new Set();
+      const observedPids = new Map();
       let client = null;
       let targetFatal = null;
       let closeResults = [];
@@ -1282,8 +1358,8 @@ export async function runMatrix({
             globalResidualPids.add(pid);
           }
         }
-        for (const pid of observedPids) {
-          if (pid !== process.pid && isPidAlive(pid)) {
+        for (const [pid, identity] of observedPids.entries()) {
+          if (pid !== process.pid && await isObservedProcessStillAlive(identity)) {
             if (!residualPids.includes(pid)) residualPids.push(pid);
             globalResidualPids.add(pid);
           }
@@ -1344,11 +1420,15 @@ export async function runMatrix({
     }
     report.tracked_processes_after_close = effectiveTransport === "runtime" ? getTrackedProcessCount() : 0;
     report.residual_processes = [...globalResidualPids];
-    try {
-      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
-      report.cleanup = fs.existsSync(root) ? "failed" : "removed";
-    } catch {
-      report.cleanup = "failed";
+    if (root) {
+      try {
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+        report.cleanup = fs.existsSync(root) ? "failed" : "removed";
+      } catch {
+        report.cleanup = "failed";
+      }
+    } else {
+      report.cleanup = "removed";
     }
   }
 
@@ -1383,7 +1463,20 @@ async function main() {
   const timeoutMs = Number.isFinite(Number(args["timeout-ms"])) && Number(args["timeout-ms"]) >= 1000
     ? Math.floor(Number(args["timeout-ms"]))
     : 90000;
-  const transport = args.stdio === true || args.transport === "stdio" ? "stdio" : "runtime";
+  let transport = "runtime";
+  if (args.stdio === true && args.transport !== undefined && args.transport !== "stdio") {
+    process.stderr.write(`Conflicting flags: --stdio cannot be combined with --transport ${String(args.transport)}\n`);
+    process.exit(2);
+  }
+  if (args.stdio === true) {
+    transport = "stdio";
+  } else if (args.transport !== undefined) {
+    if (args.transport !== "runtime" && args.transport !== "stdio") {
+      process.stderr.write(`Invalid --transport value "${String(args.transport)}"; expected "runtime" or "stdio".\n`);
+      process.exit(2);
+    }
+    transport = args.transport;
+  }
   const { exitCode } = await runMatrix({
     outPath: args.out,
     only: parseList(args.only),
