@@ -55,7 +55,7 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 
 黑盒测试通过 stdio 启动 `server.mjs`，完成 MCP 握手后派发本地模拟 Agent。每例独占临时任务库，同一用例中的两个服务共享该库。无需登录或模型账号。
 
-在 main `f2a55f3` 的运行时代码上，Windows Node 26.10.0 实测如下。正常首轮已进入默认套件。当时另七项用 `npm run test:regressions` 执行，两次均为 7 项失败，退出码 1。#45 修复后，同键并发已移入默认套件，独立回归集剩六项。每项断言描述修复后的行为。修复对应问题时，将该用例移入默认套件并更新下表。
+首轮、#45 幂等与 #50 回放回归已进入默认套件。其余五项用 `npm run test:regressions` 执行，表中保留它们在 `f2a55f3` 上的 Windows Node 26.10.0 基线。修复对应问题时，将该用例移入默认套件并更新下表。
 
 | 用例 | 单独运行 | 实测 |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 | Codex 双实例 #43 | `node --test --test-name-pattern=codex-owner test/dispatch.regression.mjs` | 失败，读者返回 interrupted，拥有者返回 failed |
 | 旧快照 #44 | `node --test --test-name-pattern=snapshot test/dispatch.regression.mjs` | 失败，拥有者已完成，读者仍返回 running |
 | 鉴权 #46 | `node --test --test-name-pattern=auth test/dispatch.regression.mjs` | 失败，建会话失败后 prompt_delivered 为 true |
-| 回放 #50 | `node --test --test-name-pattern=history test/dispatch.regression.mjs` | 失败，续派回答包含 replayed 和 ghost |
+| 回放 #50 | `node --test --test-name-pattern=history test/dispatch.test.mjs` | 通过，续派回答只含本轮正文 |
 | 幂等 #45 | `node --test --test-name-pattern=idempotency test/dispatch.test.mjs` | 通过，同键并发仅创建一个任务 |
 | Codex 重试 #49 | `node --test --test-name-pattern=retry test/dispatch.regression.mjs` | 失败，成功事件后仍返回 failed 和 agent_error |
 
@@ -105,6 +105,10 @@ MCP Client 的 stdio 配置与 `bunny-acp-conductor.mcp.json` 相同：`command`
 ```json
 { "task_id": "task_00000000-0000-4000-8000-000000000001", "wait_ms": 30000, "include_events": true }
 ```
+
+ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表示加载会话时收到的历史更新，`late: true` 表示真实 prompt 窗口外的更新，后者的 `turn_id` 为空。两者仅供事件查询。拼接正文时只取本轮且两个标记均为 `false` 的消息。其他会话的更新会被丢弃，窗口外或会话不匹配的审批返回 `cancelled`。
+
+`session/new` 响应行之前（含同一写块内位于响应行前）到达的 `session/update` 会先按序暂存，待响应行同步绑定 `sessionId` 后立即校验归属：匹配本会话的标为 `late: true`、`turn_id: null` 保留在事件流中，外会话帧丢弃并记去重诊断。`session/load` 响应行结束 `replay` 窗口；此后直到写出 `session/prompt`，排空与配置阶段收到的同会话更新都标为 `late: true`、`replay: false`、`turn_id: null`（此时协议没有提供可确认的历史归属）。排空通过事件驱动静默窗口（默认 250 ms，受限于 5 s 及请求超时上限）延迟发送新 prompt，不延长回放标记；排空超时或任意写前准备失败均记录 `prompt_delivered: false`、`retry_safe: true`。写前取消直接跳过 `session/set_mode`、`session/set_config_option`、`session/cancel` 与 `session/prompt`，稳定收敛为 `cancelled` 且 `prompt_delivered: false`、`forced_cancel: false`。`session/prompt` 响应前的有效尾帧仍属于本轮，响应后的更新标为 `late`。ACP 更新缺少 prompt ID，若代理在新 prompt 发出后才通过同一连接发送同会话的无标识旧帧，客户端无法区分，按当前唯一在途 prompt 处理。
 
 4. **同会话续派**：任务达到 `completed`（或可续派的 `cancelled`）后，用 `acp_dispatch` 传 `task_id` 与新 `prompt`。续派省略 `permission_mode` 时沿用任务当前值。
 
@@ -232,7 +236,9 @@ MCP Client 的 stdio 配置与 `bunny-acp-conductor.mcp.json` 相同：`command`
 ```
 
 - `profiles` 条目沿用 `schemaVersion: 1` 校验结构：`profile_id`、`display_name`、`command`、`args`、`env_passthrough` 与 `permission`（`default: "deny"` 与 `allow: []`）为必填；`driver` 取 `acp` 或 `codex`，缺省 `acp`；`env` 只放模型选择等非敏感常量，凭据风格键名或值会被拒绝；`allowed_cwd_roots` 为可选的兼容过滤，不是 v2 授权前提。
-- 如需从宿主环境继承变量（例如代理或网关设置），把变量名放入 `env_passthrough`，值只在内存中使用。
+- 子进程默认继承宿主开发环境，过滤 `BUNNY_ACP_`、`MINIMAX_`、`NODE_TEST_` 前缀，最后应用显式常量。Windows 同名键忽略大小写。`env_passthrough` 保留为兼容声明，空数组仍继承宿主变量。服务只使用当前进程环境，不加载 Shell 配置。
+- 探测在服务目录运行。注册命令和相对 PATH 项以服务目录为基准，直接命令以任务目录为基准。派发返回 `cwd`、`cwd_source` 和 `launch`。省略目录时请核对 `cwd_hint`。环境诊断仅显示来源与存在性，目标变化见 `changed_since_probe`。
+- 自定义注册（含非敏感常量）独立持久化于 `<data-dir>/custom-agents.json`，不因常规发现刷新或缓存过期而丢失。续派按原来源重新解析，配置或目标变化时请重新探测并新建任务。旧任务缺少来源时仅使用已存命令、参数和宿主环境。
 - 凭据由外部 CLI 自己管理，不写入 `config.json`、任务记录或 prompt。
 
 ### 数据目录与恢复

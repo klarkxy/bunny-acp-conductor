@@ -52,7 +52,7 @@
 
 ## acp_discover_agents
 
-探测本机可用的 ACP 与 Codex CLI Agent，写入或读取 `<data-dir>/discovery-cache.json`。内置探针表包含 `opencode`、`claude-agent-acp`、`gemini`、`kimi` 与 `codex`。
+探测本机可用的 ACP 与 Codex CLI Agent，写入或读取 `<data-dir>/discovery-cache.json`；自定义注册另独立持久化于 `<data-dir>/custom-agents.json`。内置探针表包含 `opencode`、`claude-agent-acp`、`gemini`、`kimi` 与 `codex`。
 
 | 参数 | 类型 | 必填 | 默认值 | 说明 |
 | - | - | - | - | - |
@@ -66,7 +66,7 @@
 | `discovered_at` | 本次发现时间（ISO-8601 UTC）。 |
 | `from_cache` | 直接命中未过期缓存时为 `true`。 |
 | `available_ids` | `available === true` 的 Agent ID 列表。 |
-| `agents[]` | 探测快照数组，字段固定为下表。 |
+| `agents[]` | 探测快照数组，基础字段及兼容扩展字段见下表。 |
 
 | `agents[]` 字段 | 说明 |
 | - | - |
@@ -80,6 +80,8 @@
 | `auth_methods` | Agent 声明的登录方式 ID 或名称数组。 |
 | `source` | `builtin`、`config` 或 `custom`。 |
 | `error_message` | 探测失败的限长脱敏说明或 `null`。 |
+| `error_code`（可选） | 探测或校验失败时的细化错误码（如 `invalid_params`、`probe_timeout`）。 |
+| `shim_type`、`signature`、`launch`（可选） | 启动解析扩展诊断：`shim_type` 为可执行包装类型，`signature` 为启动目标指纹，`launch` 含来源、解析路径及非敏感环境来源表 `environment`。 |
 
 **行为要点**
 
@@ -112,7 +114,7 @@
 
 **成功返回**
 
-公共字段固定为：`ok`、`task_id`、`turn_id`、`external_session_id`（新会话尚未建立时可为 `null`）、`state`、`pending_permissions`（无挂起时为 `[]`）与 `next_cursor`（当前内存事件游标整数）。
+公共字段包含：`ok`、`task_id`、`turn_id`、`external_session_id`（新会话尚未建立时可为 `null`）、`state`、`pending_permissions`（无挂起时为 `[]`）与 `next_cursor`（当前内存事件游标整数）；v2.1 兼容扩展附加 `cwd`、`cwd_source`（`explicit`、`service` 或 `stored`）、省略 `cwd` 时的可选 `cwd_hint` 及可选 `launch` 启动诊断摘要（含非敏感环境来源表 `environment` 与可选 `changed_since_probe`）。
 
 | `state` 类别 | 额外返回字段 |
 | - | - |
@@ -171,10 +173,10 @@
 | `timed_out` | 等待到期且未发生目标变化时为 `true`。 |
 | `task` | `TaskSummary`，字段见下表。 |
 | `pending_permissions` | 始终返回；无挂起时为 `[]`。 |
-| `events` | 仅 `include_events: true` 时出现：`{ events: [{ cursor, turn_id, seq, kind, payload, created_at }], next_cursor, has_more }`。 |
+| `events` | 仅 `include_events: true` 时出现：`{ events: [{ cursor, turn_id, seq, kind, replay, late, payload, created_at }], next_cursor, has_more }`。`replay: true` 表示 `session/load` 恢复历史回放，`late: true` 表示真实 `session/prompt` 窗口外的更新（此时 `turn_id` 为 `null`）；正文、工具摘要、usage 与活跃时间戳只统计本轮且 `replay === false && late === false` 的事件。 |
 | `result` | 仅 `include_result: true` 时出现：`{ final, turn_id, state, stop_reason, output_text, result_cursor, next_result_cursor, has_more, truncated, tool_calls_summary, usage, diagnostics, error }`。非终态时 `final: false`，`output_text` 为当前部分输出并按 `max_chars` 分页；终态时 `final: true`，从任务记录的 `output_text` 按 `result_cursor` / `max_chars` 切片。 |
 
-`TaskSummary` 字段：`task_id`、`agent_id`、`profile_id`、`driver`、`launch`（`{ command, args }`）、`cwd`、`external_session_id`、`state`、`permission_mode`、`model`、`mode`、`metadata`（固定含 `bunny_item_id`、`bunny_task_id`）、`active_child`（`{ pid, started_at, command }` 或 `null`）、`active_turn_id`、`latest_turn_id`、`forced_cancel`、`last_error`、`created_at`、`updated_at`、`turns[]`（每项含 `turn_id`、`turn_index`、`state`、`stop_reason`、`error`、`diagnostics`、`forced_cancel`、`started_at`、`completed_at`）。
+`TaskSummary` 字段：`task_id`、`agent_id`、`profile_id`、`driver`、`launch`（基础 `{ command, args }`，v2.1 可选扩展含 `source`、`driver`、`signature`、`cwd_source`、`summary`）、`cwd`、`external_session_id`、`state`、`permission_mode`、`model`、`mode`、`metadata`（固定含 `bunny_item_id`、`bunny_task_id`）、`active_child`（`{ pid, started_at, command }` 或 `null`）、`active_turn_id`、`latest_turn_id`、`forced_cancel`、`last_error`、`created_at`、`updated_at`、`turns[]`（每项含 `turn_id`、`turn_index`、`state`、`stop_reason`、`error`、`diagnostics`、`forced_cancel`、`started_at`、`completed_at`）。
 
 **错误**：任务不存在返回 `task_not_found`；`result_cursor` 非法或参数越界返回 `invalid_params`。
 

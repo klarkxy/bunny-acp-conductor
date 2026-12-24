@@ -68,6 +68,13 @@ export function phaseFromState(state) {
 function normalizeLaunch(launch) {
   if (!isPlainObject(launch)) return { command: "", args: [] };
   return {
+    ...(['direct', 'builtin', 'custom', 'config'].includes(launch.source) ? {
+      source: launch.source,
+      driver: launch.driver,
+      signature: launch.signature,
+      cwd_source: launch.cwd_source
+    } : {}),
+    ...(isPlainObject(launch.summary) ? { summary: launch.summary } : {}),
     command: typeof launch.command === "string" ? launch.command : "",
     args: Array.isArray(launch.args) ? launch.args.map((arg) => String(arg)) : []
   };
@@ -1007,8 +1014,10 @@ export class TaskStore {
     list.push(entry);
     this.#activeEventsByTask.set(task_id, list);
     record.last_event_seq = seq;
-    record.last_event_at = ts;
-    record.updated_at = ts;
+    if (!entry.replay && !entry.late) {
+      record.last_event_at = ts;
+      record.updated_at = ts;
+    }
 
     const taskTerminal = TERMINAL_LIFECYCLE_STATES.has(record.status ?? record.lifecycle_state);
     let maxEvents = Number.isInteger(maxEventsPerTask) && maxEventsPerTask >= 0 ? maxEventsPerTask : DEFAULT_MAX_EVENTS_PER_TASK;

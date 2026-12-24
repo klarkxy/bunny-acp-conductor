@@ -6,8 +6,9 @@ import { randomUUID } from "node:crypto";
 import { ERROR_CODES, createError, invalidParams, isPlainObject } from "../errors.mjs";
 import { TaskStore, TERMINAL_LIFECYCLE_STATES, ACTIVE_LIFECYCLE_STATES, toTaskSummary, phaseFromState } from "../task-store.mjs";
 import { discoverAgents } from "../discovery.mjs";
-import { resolveCommandLaunch } from "../exec-resolve.mjs";
-import { buildSpawnEnvironment, loadOptionalProfilesConfig } from "../profiles.mjs";
+import { resolveAgentLaunchPlan } from '../launch-plan.mjs';
+import { cachedAgent, registeredCustomAgent } from '../discovery.mjs';
+import { loadOptionalProfilesConfig } from "../profiles.mjs";
 import { createAgentDriver } from "../drivers/index.mjs";
 import { resolveDataDir } from "../paths.mjs";
 import { createLogger, redactText } from "../log.mjs";
@@ -3017,7 +3018,11 @@ function v2PublicAgentSnapshot(agent) {
     auth_status: authStatus,
     auth_methods: Array.isArray(agent.auth_methods) ? agent.auth_methods.map(String) : [],
     source,
-    error_message: typeof agent.error_message === "string" ? agent.error_message : null
+    ...(typeof agent.shim_type === "string" ? { shim_type: agent.shim_type } : {}),
+    ...(typeof agent.signature === "string" ? { signature: agent.signature } : {}),
+    launch: agent.launch ?? null,
+    error_message: typeof agent.error_message === "string" ? agent.error_message : null,
+    ...(typeof agent.error_code === "string" ? { error_code: agent.error_code } : {})
   };
 }
 
@@ -3381,6 +3386,10 @@ class ConductorCoreV2 {
       turn_id: turn.turn_id,
       external_session_id: turn.external_session_id ?? (current ? record.external_session_id : null),
       state,
+      cwd: record.cwd,
+      cwd_source: record.launch?.cwd_source ?? 'stored',
+      ...(record.launch?.cwd_source === 'service' ? { cwd_hint: 'Pass cwd explicitly to run in your project workspace.' } : {}),
+      launch: record.launch?.summary,
       pending_permissions: pending,
       next_cursor: record.last_event_seq ?? 0
     };
@@ -3433,7 +3442,7 @@ class ConductorCoreV2 {
       agent_id: resolved.agent_id,
       profile_id: resolved.profile_id,
       driver: driverName,
-      launch: { command: resolved.launchDef.command, args: [...resolved.launchDef.args] },
+      launch: resolved.launchDef,
       cwd,
       external_session_id: resumeSessionId,
       lifecycle_state: "starting",
@@ -3495,25 +3504,10 @@ class ConductorCoreV2 {
         });
       }
       const argList = Array.isArray(args.args) ? [...args.args] : [];
-      const launch = resolveCommandLaunch({
-        command: args.command,
-        args: argList,
-        env: this.#env(),
-        cwd,
-        platform: this.#platform()
-      });
-      const childEnv = buildSpawnEnvironment({ env: {} }, this.#env(), this.#platform());
-      launch.env = childEnv;
       const agentId = typeof args.agent_id === "string" && args.agent_id.length > 0
         ? args.agent_id
         : v2DeriveAgentId(args.command);
-      return {
-        agent_id: agentId,
-        profile_id: agentId,
-        driver: driverName,
-        launchDef: { command: args.command, args: argList },
-        launchPlan: launch
-      };
+      return this.#planAgent({ command: args.command, args: argList, source: 'direct' }, agentId, driverName, cwd, args.cwd);
     }
     const agentId = typeof args.agent_id === "string" && args.agent_id.length > 0 ? args.agent_id : null;
     const dataDir = this.#dataDir();
@@ -3533,23 +3527,7 @@ class ConductorCoreV2 {
           details: { driver: driverName, supported: ["acp", "codex"] }
         });
       }
-      const childEnv = buildSpawnEnvironment(profile, this.#env(), this.#platform());
-      const profileArgs = Array.isArray(profile.args) ? [...profile.args] : [];
-      const launch = resolveCommandLaunch({
-        command: profile.command,
-        args: profileArgs,
-        env: childEnv,
-        cwd,
-        platform: this.#platform()
-      });
-      launch.env = childEnv;
-      return {
-        agent_id: agentId,
-        profile_id: profile.profile_id ?? agentId,
-        driver: driverName,
-        launchDef: { command: profile.command, args: profileArgs },
-        launchPlan: launch
-      };
+      return this.#planAgent({ ...profile, source: 'config' }, agentId, driverName, cwd, args.cwd);
     }
     const discoveryOptions = {
       dataDir,
@@ -3570,13 +3548,18 @@ class ConductorCoreV2 {
       });
     }
     const agent = Array.isArray(discovered.agents) ? discovered.agents.find((entry) => entry && entry.id === agentId) ?? null : null;
+    if (agent?.source === 'config') {
+      throw v2Error('agent_not_available', 'Cached profile is missing. Refresh discovery.', { retryable: false });
+    }
     if (!agent || agent.available !== true) {
       throw v2Error("agent_not_available", "Agent " + agentId + " is not available on this machine.", {
         retryable: false,
         details: {
           agent_id: agentId,
           available_ids: availableIds,
-          reason: agent ? (agent.reason ?? "probe_failed") : "not_found"
+          reason: agent ? (agent.reason ?? "probe_failed") : "not_found",
+          ...(typeof agent?.error_code === "string" ? { error_code: agent.error_code } : {}),
+          ...(typeof agent?.error_message === "string" ? { error_message: agent.error_message } : {})
         }
       });
     }
@@ -3587,54 +3570,63 @@ class ConductorCoreV2 {
         details: { driver: driverName, supported: ["acp", "codex"] }
       });
     }
-    const agentEnv = isPlainObject(agent.env) ? agent.env : {};
-    const childEnv = buildSpawnEnvironment({ env: agentEnv }, this.#env(), this.#platform());
-    const agentArgs = Array.isArray(agent.args) ? [...agent.args] : [];
-    const launch = resolveCommandLaunch({
-      command: agent.command,
-      args: agentArgs,
-      env: childEnv,
-      cwd,
-      platform: this.#platform()
+    return this.#planAgent(agent, agentId, driverName, cwd, args.cwd);
+  }
+
+  #planAgent(spec, id, driver, cwd, rawCwd) {
+    const direct = spec.source === 'direct';
+    const args = Array.isArray(spec.args) ? [...spec.args] : [];
+    const plan = resolveAgentLaunchPlan({ ...spec, args }, {
+      cwd, base: direct ? cwd : process.cwd(), env: this.#env(), platform: this.#platform()
     });
-    launch.env = childEnv;
+    const previous = direct ? null : cachedAgent(this.#dataDir(), id);
+    if (previous?.signature && previous.signature !== plan.signature) {
+      plan.summary.changed_since_probe = true;
+    }
     return {
-      agent_id: agentId,
-      profile_id: agent.id ?? agentId,
-      driver: driverName,
-      launchDef: { command: agent.command, args: agentArgs },
-      launchPlan: launch
+      agent_id: id, profile_id: id, driver, launchPlan: plan,
+      launchDef: { command: spec.command, args, source: spec.source, driver: spec.driver,
+        signature: plan.signature, summary: plan.summary, cwd_source: rawCwd == null ? 'service' : 'explicit' }
     };
   }
 
   #resolveStoredLaunch(record, cwd) {
-    const launchDef = isPlainObject(record.launch) ? record.launch : null;
-    if (!launchDef || typeof launchDef.command !== "string" || launchDef.command.length === 0) {
-      throw v2Error("agent_not_available", "The task record does not contain a runnable launch definition.", {
-        retryable: false,
-        details: { task_id: record.task_id }
-      });
-    }
-    const profileId = record.profile_id ?? record.agent_id ?? null;
-    let profile = null;
-    try {
-      const loaded = loadOptionalProfilesConfig({ configPath: this.#configPath(), env: this.#env(), homedir: this.#options.homedir });
-      if (profileId && loaded.profiles && Object.prototype.hasOwnProperty.call(loaded.profiles, profileId)) {
-        profile = loaded.profiles[profileId];
-      }
-    } catch {
-      profile = null;
-    }
-    const childEnv = buildSpawnEnvironment(profile ?? { env: {} }, this.#env(), this.#platform());
-    const launch = resolveCommandLaunch({
-      command: launchDef.command,
-      args: Array.isArray(launchDef.args) ? [...launchDef.args] : [],
-      env: childEnv,
-      cwd,
-      platform: this.#platform()
+    const saved = record.launch;
+    const id = record.profile_id ?? record.agent_id;
+    const unavailable = reason => v2Error('agent_not_available', 'Cannot restore original launch. ' + reason, {
+      retryable: false, details: { task_id: record.task_id, reason }
     });
-    launch.env = childEnv;
-    return launch;
+    if (!saved?.command) throw unavailable('Missing command.');
+    let spec = saved;
+    if (saved.source === 'config') {
+      const config = loadOptionalProfilesConfig({ configPath: this.#configPath(), env: this.#env(), homedir: this.#options.homedir });
+      spec = config.profiles && Object.prototype.hasOwnProperty.call(config.profiles, id)
+        ? config.profiles[id]
+        : undefined;
+    } else if (saved.source === 'custom') {
+      spec = registeredCustomAgent(this.#dataDir(), id);
+      if (!spec || spec.source !== 'custom') throw unavailable('Custom registration missing.');
+      if (spec.invalid) throw unavailable('Custom registration is invalid or no longer supported.');
+    }
+    if (!spec) throw unavailable('Profile missing.');
+    let plan;
+    const resolvedCwd = v2ValidateCwd(cwd);
+    try {
+      plan = resolveAgentLaunchPlan({ ...spec, source: saved.source ?? 'legacy' }, {
+        cwd: resolvedCwd, base: !saved.source || saved.source === 'direct' ? resolvedCwd : process.cwd(),
+        env: this.#env(), platform: this.#platform()
+      });
+    } catch (error) {
+      if (error?.code === 'invalid_params') {
+        throw unavailable('Launch options are no longer valid.');
+      }
+      if (error?.code === 'executable_not_found' || error?.code === 'invalid_command') {
+        throw unavailable('Executable not found or invalid.');
+      }
+      throw error;
+    }
+    if (saved.signature && saved.signature !== plan.signature) throw unavailable('Launch configuration or target changed.');
+    return plan;
   }
 
   #createRun({ record, turn, driverName, launchPlan, promptRaw, mcpServers, externalSessionId }) {
@@ -3725,45 +3717,40 @@ class ConductorCoreV2 {
   #onDriverUpdate(run, event) {
     if (!run || this.#activeRuns.get(run.taskId) !== run || !isPlainObject(event) || typeof event.type !== "string") return;
     const payload = isPlainObject(event.payload) ? event.payload : {};
-    if ((event.type === "tool_call" || event.type === "tool_call_update") && run.permissions) {
-      const sessionId = run.sessionId ?? run.record.external_session_id ?? "";
-      if (typeof sessionId === "string" && sessionId.length > 0) {
-        try {
-          run.permissions.observeSessionUpdate(sessionId, { sessionUpdate: event.type, ...payload }, { replay: false });
-        } catch {
-          // Cache observation is best effort.
-        }
-      }
-    }
-    const late = run.finalized === true || run.finalizing === true;
+    const replay = event.replay === true;
+    const late = event.late === true || run.finalized === true || run.finalizing === true;
     const entry = {
       type: event.type,
       payload,
-      turn_id: run.turnId,
-      replay: false,
+      turn_id: late ? null : run.turnId,
+      replay,
       late,
       unknown: event.unknown === true
     };
-    run.events.push(entry);
-    if (event.type === "agent_message_chunk") {
-      const text = extractEventText(payload);
-      if (typeof text === "string" && text.length > 0) run.outputChunks.push(text);
-    }
-    if (event.type === "end_turn" && !late) {
-      // Buffer the end_turn event until finalization so waiters observe the terminal state and event together.
-      run.deferredEvents.push(entry);
-      return;
+    if (!replay && !late) {
+      if ((event.type === "tool_call" || event.type === "tool_call_update") && run.permissions) {
+        const sessionId = run.sessionId ?? run.record.external_session_id ?? "";
+        if (typeof sessionId === "string" && sessionId.length > 0) {
+          try {
+            run.permissions.observeSessionUpdate(sessionId, { sessionUpdate: event.type, ...payload }, { replay });
+          } catch {
+            // Cache observation is best effort.
+          }
+        }
+      }
+      run.events.push(entry);
+      if (event.type === "agent_message_chunk") {
+        const text = extractEventText(payload);
+        if (typeof text === "string" && text.length > 0) run.outputChunks.push(text);
+      }
+      if (event.type === "end_turn") {
+        // Buffer the end_turn event until finalization so waiters observe the terminal state and event together.
+        run.deferredEvents.push(entry);
+        return;
+      }
     }
     try {
-      this.#store.appendEvent({
-        task_id: run.taskId,
-        turn_id: late ? null : run.turnId,
-        type: entry.type,
-        payload: entry.payload,
-        unknown: entry.unknown === true,
-        replay: false,
-        late
-      });
+      this.#store.appendEvent({ task_id: run.taskId, ...entry });
     } catch {
       // Streaming events are best effort in the in-memory buffer.
     }
@@ -4135,8 +4122,13 @@ class ConductorCoreV2 {
       } else if (terminalState === "cancelled") {
         stopReason = "cancelled";
       }
+      const confirmedUndelivered =
+        driverResult?.diagnostics?.prompt_delivered === false ||
+        errorPlain?.details?.prompt_delivered === false;
       let promptDelivered;
-      if (terminalState === "completed" || terminalState === "failed") promptDelivered = true;
+      if (terminalState === "completed") promptDelivered = true;
+      else if (confirmedUndelivered) promptDelivered = false;
+      else if (terminalState === "failed") promptDelivered = true;
       else if (terminalState === "cancelled") promptDelivered = forced ? "unknown" : true;
       else promptDelivered = "unknown";
       let reason = null;
@@ -4528,9 +4520,15 @@ class ConductorCoreV2 {
     }
     this.#validatePromptForDriver(prompt, driverName);
     const launchPlan = this.#resolveStoredLaunch(record, record.cwd);
+    const draft = structuredClone(record);
+    draft.cwd = launchPlan.cwd;
+    if (!draft.launch || typeof draft.launch !== "object") {
+      draft.launch = { command: "", args: [] };
+    }
+    draft.launch.summary = launchPlan.summary;
     const now = this.#nowIso();
     let turnIndex = 1;
-    for (const existingTurn of Array.isArray(record.turns) ? record.turns : []) {
+    for (const existingTurn of Array.isArray(draft.turns) ? draft.turns : []) {
       if (Number.isInteger(existingTurn?.turn_index) && existingTurn.turn_index >= turnIndex) {
         turnIndex = existingTurn.turn_index + 1;
       }
@@ -4566,20 +4564,22 @@ class ConductorCoreV2 {
       usage: null,
       diagnostics: null
     };
-    record = { ...record, turns: [...(record.turns ?? []), turn] };
-    record.lifecycle_state = "starting";
-    record.permission_mode = permissionMode;
-    record.model = model;
-    record.mode = mode;
-    record.metadata = metadata;
-    record.forced_cancel = false;
-    record.active_turn_id = turnId;
-    record.latest_turn_id = turnId;
-    record.last_error = null;
-    record.status = "starting";
-    record.current_turn_id = turnId;
-    record.reopened_for_force_resume = false;
-    this.#persist(record);
+    if (!Array.isArray(draft.turns)) draft.turns = [];
+    draft.turns.push(turn);
+    draft.lifecycle_state = "starting";
+    draft.permission_mode = permissionMode;
+    draft.model = model;
+    draft.mode = mode;
+    draft.metadata = metadata;
+    draft.forced_cancel = false;
+    draft.active_turn_id = turnId;
+    draft.latest_turn_id = turnId;
+    draft.last_error = null;
+    draft.status = "starting";
+    draft.current_turn_id = turnId;
+    draft.reopened_for_force_resume = false;
+    this.#persist(draft);
+    record = draft;
     const identity = { taskId, turnId };
     accept?.(identity);
     const run = this.#createRun({
@@ -4683,6 +4683,8 @@ class ConductorCoreV2 {
           turn_id: event.turn_id ?? null,
           seq: event.seq,
           kind: event.type,
+          replay: event.replay === true,
+          late: event.late === true,
           payload: event.payload ?? {},
           created_at: event.ts
         })),
