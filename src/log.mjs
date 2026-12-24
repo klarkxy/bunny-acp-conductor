@@ -8,7 +8,7 @@ export const ALLOWED_LOG_FIELDS = Object.freeze([
   "duration_ms"
 ]);
 
-const SENSITIVE_KEY_PATTERN = "token|secret|passwd|password|api[_-]?key";
+const SENSITIVE_KEY_PATTERN = "(?:access[_-]?|refresh[_-]?|id[_-]?)?token|secret|passwd|password|api[_-]?key";
 
 const REDACTION_PATTERNS = [
   [/Authorization\s*[:=]\s*(?:Bearer\s+)?[^\s,;]+/gi, "Authorization: [REDACTED]"],
@@ -17,7 +17,7 @@ const REDACTION_PATTERNS = [
   [/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[REDACTED]"],
   [new RegExp(`("(?:${SENSITIVE_KEY_PATTERN})"\\s*:\\s*)"(?:[^"\\\\]|\\\\.)*"`, "gi"), '$1"[REDACTED]"'],
   [new RegExp(`('(?:${SENSITIVE_KEY_PATTERN})'\\s*:\\s*)'(?:[^'\\\\]|\\\\.)*'`, "gi"), "$1'[REDACTED]'"],
-  [/(\\"(?:token|secret|passwd|password|api[_-]?key)\\"\s*:\s*)\\"(?:[^"\\\\]|\\\\.)*?\\"/gi, '$1\\"[REDACTED]\\"'],
+  [new RegExp(`(\\\\"(?:${SENSITIVE_KEY_PATTERN})\\\\"\\s*:\\s*)\\\\"(?:[^"\\\\]|\\\\\\\\(?:\\\\"|.)|\\\\(?!"))*\\\\"`, "gi"), '$1\\"[REDACTED]\\"'],
   [new RegExp(`\\b(${SENSITIVE_KEY_PATTERN})\\b(\\s*[:=]\\s*)([^\\s,;]+)`, "gi"), "$1$2[REDACTED]"]
 ];
 
