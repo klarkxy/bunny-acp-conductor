@@ -30,6 +30,16 @@ const VALID_INPUTS = {
         args: ["acp"],
         env: { MY_AGENT_MODE: "test" }
       }
+    },
+    {
+      agent_id: "opencode",
+      session_preflight: true,
+      cwd: "/workspace"
+    },
+    {
+      custom_agent: { command: "echo", args: ["acp"] },
+      session_preflight: true,
+      cwd: "/workspace"
     }
   ],
   acp_dispatch: [
@@ -181,6 +191,10 @@ test("ranges, enums, patterns and types are enforced for all v2 parameters", () 
     ["acp_discover_agents", { refresh: "yes" }, "$.refresh"],
     ["acp_discover_agents", { custom_agent: {} }, "$.custom_agent.command"],
     ["acp_discover_agents", { custom_agent: { command: "x", extra: 1 } }, "$.custom_agent.extra"],
+    ["acp_discover_agents", { agent_id: "opencode", custom_agent: { command: "x" } }, "$.agent_id"],
+    ["acp_discover_agents", { session_preflight: true, cwd: "/workspace" }, "$.session_preflight"],
+    ["acp_discover_agents", { agent_id: "opencode", session_preflight: true }, "$.cwd"],
+    ["acp_discover_agents", { agent_id: "opencode", cwd: "/workspace" }, "$.cwd"],
     ["acp_dispatch", { prompt: "hello", wait_ms: -1 }, "$.wait_ms"],
     ["acp_dispatch", { prompt: "hello", wait_ms: 90001 }, "$.wait_ms"],
     ["acp_dispatch", { prompt: "hello", wait_ms: 1.5 }, "$.wait_ms"],
