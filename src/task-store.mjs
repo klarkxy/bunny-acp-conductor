@@ -9,7 +9,8 @@ import {
   createDefaultProcessProbe,
   isValidProcessStartTime,
   observeProcessIncarnation,
-  ownProcessStartTime
+  ownProcessStartTime,
+  ownProcessStartTimeAsync
 } from "./store/process-info.mjs";
 import {
   FORCE_TERMINATE_CONFIRM_MS,
@@ -392,9 +393,12 @@ function recordClosedLocalInstance(instanceId) {
   closedLocalInstances.add(instanceId);
 }
 
+const OWN_START_SYNC_COOLDOWN_MS = 5000;
+
 export class TaskStore {
   #owner;
   #wroteOwnership = false;
+  #lastOwnStartSyncFailureAt = 0;
   #unknown = new Map();
   #recoveringTasks = new Set();
   #paths;
@@ -424,33 +428,61 @@ export class TaskStore {
     this.#now = typeof now === "function" ? now : nowIso;
     this.#logger = logger;
     this.#probe = processProbe ?? createDefaultProcessProbe();
+    const hasCustomOwnStart = typeof this.#probe?.ownStartTime === "function" &&
+      this.#probe.ownStartTime !== ownProcessStartTime;
     this.#owner = {
       instance_id: randomUUID(),
       pid: process.pid,
-      process_started_at: this.#readOwnStartTime()
+      process_started_at: hasCustomOwnStart ? this.#readOwnStartTime() : null
     };
     this.#stderr = stderr && typeof stderr.write === "function" ? stderr : process.stderr;
     this.#recoverOnOpen = recoverOnOpen !== false;
   }
 
+  #hasCustomOwnStart() {
+    return typeof this.#probe?.ownStartTime === "function" &&
+      this.#probe.ownStartTime !== ownProcessStartTime;
+  }
+
   #readOwnStartTime() {
     let value = null;
-    if (typeof this.#probe?.ownStartTime === "function") {
+    if (this.#hasCustomOwnStart()) {
       try {
         value = this.#probe.ownStartTime();
       } catch {
         value = null;
       }
-    } else {
-      value = ownProcessStartTime();
+      return isValidProcessStartTime(value) ? value : null;
     }
-    return isValidProcessStartTime(value) ? value : null;
+    const nowMs = Date.now();
+    if (this.#lastOwnStartSyncFailureAt > 0 && nowMs - this.#lastOwnStartSyncFailureAt < OWN_START_SYNC_COOLDOWN_MS) {
+      return null;
+    }
+    value = ownProcessStartTime();
+    if (isValidProcessStartTime(value)) {
+      this.#lastOwnStartSyncFailureAt = 0;
+      return value;
+    }
+    this.#lastOwnStartSyncFailureAt = nowMs;
+    return null;
   }
 
   #ensureOwnerIdentity() {
     if (isValidProcessStartTime(this.#owner.process_started_at)) return true;
     const startTime = this.#readOwnStartTime();
     if (startTime) {
+      this.#owner = { ...this.#owner, process_started_at: startTime };
+      return true;
+    }
+    return false;
+  }
+
+  async #ensureOwnerIdentityAsync() {
+    if (isValidProcessStartTime(this.#owner.process_started_at)) return true;
+    if (this.#hasCustomOwnStart()) return this.#ensureOwnerIdentity();
+    const startTime = await ownProcessStartTimeAsync();
+    if (isValidProcessStartTime(startTime)) {
+      this.#lastOwnStartSyncFailureAt = 0;
       this.#owner = { ...this.#owner, process_started_at: startTime };
       return true;
     }
@@ -482,9 +514,14 @@ export class TaskStore {
       this.#tasks.delete(taskId);
       return null;
     }
-    if (this.#isReleasedTerminalDocument(raw) || !matchesTask(raw, snapshot)) {
+    if (this.#isReleasedTerminalDocument(raw) ||
+        (raw.owner && !sameOwner(raw.owner, snapshot.owner))) {
       this.#unknown.delete(taskId);
       return this.#cacheRecord(this.#hydrateRecord(raw));
+    }
+    if (!matchesTask(raw, snapshot)) {
+      this.#unknown.set(taskId, versionOf(raw));
+      if (this.#tasks.has(taskId)) this.#cacheRecord(this.#hydrateRecord(raw));
     }
     return null;
   }
@@ -508,7 +545,7 @@ export class TaskStore {
   async open({ recover = this.#recoverOnOpen } = {}) {
     fs.mkdirSync(this.#paths.tasksDir, { recursive: true });
     closedLocalInstances.delete(this.#owner.instance_id);
-    this.#ensureOwnerIdentity();
+    await this.#ensureOwnerIdentityAsync();
     this.#opened = true;
     if (recover !== false) {
       return this.recoverInterruptedTasks();
@@ -680,8 +717,9 @@ export class TaskStore {
 
   assertOwnership(record) {
     if (this.#unknown.has(record.task_id)) {
-      this.#reconcileUnknown(record.task_id);
+      const refreshed = this.#reconcileUnknown(record.task_id);
       if (this.#unknown.has(record.task_id)) throw ownershipError("identity_unknown");
+      if (refreshed) record = refreshed;
     }
     if (record.recovery_owner || (record.owner && !sameOwner(record.owner, this.#owner))) {
       throw ownershipError("foreign_owner");
@@ -1186,13 +1224,18 @@ export class TaskStore {
     const child = record.active_child;
     if (!child) return record.committed.child ? false : null;
     const { pid } = child;
+    const missingChildStart = child.process_started_at === null || child.process_started_at === undefined;
+    if (pid === process.pid && missingChildStart) {
+      this.#logger?.warn?.("orphan_process_identity_mismatch", { task_id: record.task_id, count: 1 });
+      return { pid, terminated: false, confirmed: true };
+    }
     const state = await observeProcessIncarnation(child, this.#probe);
     if (state === "gone") {
       this.#logger?.warn?.("orphan_process_identity_mismatch", { task_id: record.task_id, count: 1 });
       return { pid, terminated: false, confirmed: true };
     }
     if (state !== "matching" || pid === process.pid) return false;
-    if (!this.#ensureOwnerIdentity()) return false;
+    if (!await this.#ensureOwnerIdentityAsync()) return false;
     if (!sameOwner(record.recovery_owner, this.#owner)) {
       this.#wroteOwnership = true;
       this.#locked(record, (file, current) => {

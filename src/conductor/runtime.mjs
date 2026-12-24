@@ -25,6 +25,7 @@ import { validateToolInput } from "../tools.mjs";
 import { PermissionController, PermissionCoordinator } from "../permissions.mjs";
 import {
   createDefaultProcessProbe,
+  getProcessStartTime,
   getProcessStartTimeAsync,
   isValidProcessStartTime
 } from "../store/process-info.mjs";
@@ -3798,18 +3799,37 @@ class ConductorCoreV2 {
     run.childIdentityPromise = this.#trackBackground(this.#captureChildIdentity(run, child));
   }
 
+  async #raceStartTime(promise, timeoutMs) {
+    let timer = null;
+    try {
+      return await Promise.race([
+        Promise.resolve(promise),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), timeoutMs);
+          if (typeof timer.unref === "function") timer.unref();
+        })
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
   async #queryChildStartTime(pid, { timeoutMs = 4000 } = {}) {
     const capture = this.#options.processStartTimeAsync ?? getProcessStartTimeAsync;
     let lastError = null;
     try {
-      const startedAt = await capture(pid, { platform: this.#platform(), timeoutMs });
+      const startedAt = await this.#raceStartTime(
+        capture(pid, { platform: this.#platform(), timeoutMs }),
+        timeoutMs
+      );
       if (isValidProcessStartTime(startedAt)) return { startedAt, error: null };
     } catch (error) {
       lastError = error;
     }
-    if (typeof this.#options.processProbe?.getStartTime === "function") {
+    const probeGetStart = this.#options.processProbe?.getStartTime;
+    if (typeof probeGetStart === "function" && probeGetStart !== getProcessStartTime) {
       try {
-        const fallback = await this.#options.processProbe.getStartTime(pid);
+        const fallback = await this.#raceStartTime(probeGetStart(pid), timeoutMs);
         if (isValidProcessStartTime(fallback)) return { startedAt: fallback, error: null };
       } catch (error) {
         lastError = error;
@@ -3821,6 +3841,10 @@ class ConductorCoreV2 {
   #applyCapturedChildIdentity(run, child, startedAt) {
     if (!isValidProcessStartTime(startedAt)) return;
     run.capturedChildStartTime = { pid: child.pid, started_at: child.started_at, process_started_at: startedAt };
+    if (run.finalizing && !run.finalized && run.record.active_child === child) {
+      run.record.active_child = { ...child, process_started_at: startedAt };
+      return;
+    }
     if (this.#activeRuns.get(run.taskId) === run && !run.finalizing && !run.finalized &&
         run.record.active_turn_id === run.turnId && run.record.active_child === child) {
       run.record.active_child = { ...child, process_started_at: startedAt };
@@ -3845,7 +3869,7 @@ class ConductorCoreV2 {
       }
       return;
     }
-    if (run.finalized && !this.#closeRequested && this.#store?.isOpen) {
+    if (run.finalized && this.#store?.isOpen) {
       const latest = this.#store.getRecord(run.taskId);
       if (latest?.active_child &&
           latest.active_child.pid === child.pid &&
@@ -4045,7 +4069,7 @@ class ConductorCoreV2 {
           ? run.capturedChildStartTime.process_started_at
           : null;
         const waitMs = Number.isFinite(probe.timeoutMs) && probe.timeoutMs > 0
-          ? Math.min(probe.timeoutMs, 1500)
+          ? Math.min(Math.floor(probe.timeoutMs / 2), 1500)
           : 1500;
         if (!captured && run.childIdentityPromise) {
           let waitTimer = null;
@@ -4064,6 +4088,11 @@ class ConductorCoreV2 {
         if (!captured && !childExited(probe, child.pid)) {
           const retry = await this.#queryChildStartTime(child.pid, { timeoutMs: waitMs });
           captured = retry.startedAt;
+        }
+        if (!captured &&
+            run.capturedChildStartTime?.pid === child.pid &&
+            run.capturedChildStartTime?.started_at === child.started_at) {
+          captured = run.capturedChildStartTime.process_started_at;
         }
         if (childExited(probe, child.pid)) {
           run.record.active_child = null;

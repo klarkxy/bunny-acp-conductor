@@ -1098,6 +1098,11 @@ test("unknown tasks become writable once another instance recovers them to a rel
   // Cached record on B is blocked with task_owner_unknown while disk still has the unrecovered task.
   assert.throws(() => b.clearActiveChild("reconcile_unknown"), { code: "task_owner_unknown" });
 
+  // A failed concurrent recovery attempt that only bumps revision must keep B reporting task_owner_unknown.
+  const bumped = JSON.parse(fs.readFileSync(file, "utf8"));
+  writeJsonAtomic(file, { ...bumped, revision: (bumped.revision ?? 0) + 2 });
+  assert.throws(() => b.clearActiveChild("reconcile_unknown"), { code: "task_owner_unknown" });
+
   // Instance C observes the child gone and recovers the task to released terminal state.
   const c = new TaskStore({
     dataDir,
@@ -1144,26 +1149,28 @@ test("closing and reopening a store in the same process recovers the closed inst
 });
 
 test("self-PID reuse clears stale active_child without signaling self", async (t) => {
-  const dataDir = tempDir(t);
-  const file = getDataPaths(dataDir).taskFile("self_pid_reuse");
-  const doc = makeStoredTaskDocument("self_pid_reuse", { state: "running" });
-  doc.owner = departedOwner;
-  doc.active_child = {
-    pid: process.pid,
-    started_at: "2000-01-01T00:00:00.000Z",
-    process_started_at: "2000-01-01T00:00:00.000Z",
-    command: "old-agent"
-  };
-  writeJsonAtomic(file, doc);
+  for (const childStart of ["2000-01-01T00:00:00.000Z", null]) {
+    const dataDir = tempDir(t);
+    const file = getDataPaths(dataDir).taskFile("self_pid_reuse");
+    const doc = makeStoredTaskDocument("self_pid_reuse", { state: "running" });
+    doc.owner = departedOwner;
+    doc.active_child = {
+      pid: process.pid,
+      started_at: "2000-01-01T00:00:00.000Z",
+      process_started_at: childStart,
+      command: "old-agent"
+    };
+    writeJsonAtomic(file, doc);
 
-  const store = new TaskStore({ dataDir });
-  const report = await store.open();
-  try {
-    assert.equal(report.changed, true);
-    assert.equal(store.requireRecord("self_pid_reuse").lifecycle_state, "interrupted");
-    assert.equal(store.requireRecord("self_pid_reuse").active_child, null);
-  } finally {
-    await store.close();
+    const store = new TaskStore({ dataDir });
+    const report = await store.open();
+    try {
+      assert.equal(report.changed, true);
+      assert.equal(store.requireRecord("self_pid_reuse").lifecycle_state, "interrupted");
+      assert.equal(store.requireRecord("self_pid_reuse").active_child, null);
+    } finally {
+      await store.close();
+    }
   }
 });
 

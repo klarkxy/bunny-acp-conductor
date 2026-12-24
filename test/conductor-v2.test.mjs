@@ -907,7 +907,7 @@ test("v2 child identity capture retries transient null, falls back to probe and 
     logger: silentLogger,
     childIdentityRetryDelayMs: 5,
     processProbe: {
-      timeoutMs: 80,
+      timeoutMs: 600,
       isAlive: () => true,
       getStartTime: () => null
     },
@@ -947,4 +947,69 @@ test("v2 child identity capture retries transient null, falls back to probe and 
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.equal(afterLate.active_child.process_started_at, childBirth);
+});
+
+test("v2 child identity fallback respects timeout and persists in-flight capture during runtime.close()", async (t) => {
+  // 1. A hanging async processProbe.getStartTime fallback must time out cleanly instead of hanging finalize/close.
+  const hangDir = tempDir(t);
+  const hangRuntime = createConductorRuntime({
+    dataDir: hangDir,
+    logger: silentLogger,
+    childIdentityRetryDelayMs: 5,
+    processProbe: {
+      timeoutMs: 40,
+      isAlive: () => true,
+      getStartTime: () => new Promise(() => {})
+    },
+    processStartTimeAsync: async () => null
+  });
+  const hung = await hangRuntime.handlers.acp_dispatch({
+    command: process.execPath,
+    args: [FAKE_AGENT, "--scenario", "normal"],
+    driver: "acp",
+    cwd: hangDir,
+    prompt: "hello",
+    wait_ms: 8000
+  });
+  assert.equal(hung.state, "completed");
+  await hangRuntime.close();
+
+  // 2. An in-flight capture that completes while runtime.close() is draining #background must still persist.
+  const dataDir = tempDir(t);
+  const childBirth = "2026-12-20T02:03:04.567Z";
+  let releaseCapture = null;
+  let calls = 0;
+  const runtime = createConductorRuntime({
+    dataDir,
+    logger: silentLogger,
+    childIdentityRetryDelayMs: 5,
+    processProbe: {
+      timeoutMs: 2000,
+      isAlive: () => true,
+      getStartTime: () => null
+    },
+    processStartTimeAsync: async () => {
+      if (++calls === 1) {
+        return new Promise((resolve) => {
+          releaseCapture = () => resolve(childBirth);
+        });
+      }
+      return null;
+    }
+  });
+  const sent = await runtime.handlers.acp_dispatch({
+    command: process.execPath,
+    args: [FAKE_AGENT, "--scenario", "normal"],
+    driver: "acp",
+    cwd: dataDir,
+    prompt: "hello",
+    wait_ms: 8000
+  });
+  assert.equal(sent.state, "completed");
+  assert.ok(typeof releaseCapture === "function");
+  const closing = runtime.close();
+  releaseCapture();
+  await closing;
+  const saved = JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", sent.task_id + ".json"), "utf8"));
+  assert.equal(saved.active_child?.process_started_at, childBirth);
 });

@@ -60,7 +60,7 @@ function windowsStartTime(pid) {
     const command = `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.StartTime.ToUniversalTime().ToString("o")`;
     const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
       encoding: "utf8",
-      timeout: 8000,
+      timeout: 4000,
       windowsHide: true
     });
     if (result.status !== 0 || !result.stdout) return null;
@@ -85,8 +85,12 @@ function readProcessStartTime(pid) {
 
 export function getProcessStartTimeAsync(pid, { platform = process.platform, timeoutMs = 4000 } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve(null);
-  if (pid === process.pid) return Promise.resolve(ownProcessStartTime());
-  if (platform === "linux") return Promise.resolve(linuxStartTime(pid));
+  if (pid === process.pid && creationTime(ownStartTime)) return Promise.resolve(ownStartTime);
+  if (platform === "linux") {
+    const value = linuxStartTime(pid);
+    if (pid === process.pid && value) ownStartTime = value;
+    return Promise.resolve(value);
+  }
   const command = platform === "darwin" ? "ps" : (platform === "win32" ? "powershell.exe" : null);
   const args = platform === "darwin"
     ? ["-o", "lstart=", "-p", String(pid)]
@@ -101,6 +105,7 @@ export function getProcessStartTimeAsync(pid, { platform = process.platform, tim
       if (settled) return;
       settled = true;
       if (timer !== null) clearTimeout(timer);
+      if (pid === process.pid && creationTime(value)) ownStartTime = value;
       resolve(value);
     };
     try {
@@ -136,6 +141,10 @@ export function getProcessStartTimeAsync(pid, { platform = process.platform, tim
       finish(null);
     }, timeoutMs);
   });
+}
+
+export function ownProcessStartTimeAsync({ timeoutMs = 8000 } = {}) {
+  return getProcessStartTimeAsync(process.pid, { timeoutMs });
 }
 
 export function createDefaultProcessProbe() {
