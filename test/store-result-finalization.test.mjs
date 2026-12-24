@@ -1,3 +1,4 @@
+import { simulateRestart } from "./fixtures/departed-owner.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -390,6 +391,7 @@ test("failed atomic force-resume reopen leaves interrupted state intact and can 
     await store.bindSession({ task_id: taskId, external_session_id: "sess-reopen-fail" });
     await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatching" });
     await store.transitionTurn({ task_id: taskId, turn_id: turnId, to: "dispatched" });
+    simulateRestart(dir, taskId);
     await store.recoverOnStartup();
     const beforeDisk = readDiskTask(store, taskId);
     assert.equal(beforeDisk.lifecycle_state, "interrupted");
