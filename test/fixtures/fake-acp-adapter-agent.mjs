@@ -15,6 +15,9 @@ const failConfig = args.includes("--fail-config");
 const ignoreModelChange = args.includes("--ignore-model-change");
 const legacyModels = args.includes("--legacy-models");
 const modeViaConfigOnly = args.includes("--mode-via-config-only");
+const modeBothLegacyAndConfig = args.includes("--mode-both-legacy-and-config");
+const emptyConfigAck = args.includes("--empty-config-ack");
+const drainStaleModeUpdate = args.includes("--drain-stale-mode-update");
 const requestPermission = args.includes("--request-permission");
 const replayOnLoad = args.includes("--replay-on-load");
 const capabilitiesMode = argValue("--caps", "resume-and-load");
@@ -166,7 +169,7 @@ function initStateForProfile() {
         { value: "custom-v2", name: "Custom v2" }
       ]
     },
-    ...(modeViaConfigOnly
+    ...(modeViaConfigOnly || modeBothLegacyAndConfig
       ? [
           {
             id: "work_mode",
@@ -207,7 +210,7 @@ function buildSessionMeta() {
         { id: "plan", name: "Plan" }
       ]
     };
-  } else if (profile === "generic" && !modeViaConfigOnly) {
+  } else if (profile === "generic" && (!modeViaConfigOnly || modeBothLegacyAndConfig)) {
     meta.modes = {
       currentModeId: currentMode,
       availableModes: [
@@ -284,6 +287,14 @@ async function handle(message) {
       return;
     }
     sendResult(id, buildSessionMeta());
+    if (drainStaleModeUpdate) {
+      setTimeout(() => {
+        notify("session/update", {
+          sessionId: params?.sessionId,
+          update: { sessionUpdate: "current_mode_update", currentModeId: "stale-old-mode" }
+        });
+      }, 15);
+    }
     return;
   }
 
@@ -299,6 +310,14 @@ async function handle(message) {
       });
     }
     sendResult(id, buildSessionMeta());
+    if (drainStaleModeUpdate) {
+      setTimeout(() => {
+        notify("session/update", {
+          sessionId: params?.sessionId,
+          update: { sessionUpdate: "current_mode_update", currentModeId: "stale-old-mode" }
+        });
+      }, 15);
+    }
     return;
   }
 
@@ -307,7 +326,7 @@ async function handle(message) {
       sendError(id, -32000, "Authentication required");
       return;
     }
-    if (modeViaConfigOnly) {
+    if (modeViaConfigOnly || modeBothLegacyAndConfig) {
       sendError(id, -32601, "Method not found");
       return;
     }
@@ -362,6 +381,10 @@ async function handle(message) {
           currentMode = value;
         }
       }
+    }
+    if (emptyConfigAck) {
+      sendResult(id, {});
+      return;
     }
     sendResult(id, { configOptions: structuredClone(configOptions ?? []) });
     return;

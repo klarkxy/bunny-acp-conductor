@@ -901,3 +901,313 @@ test("acp_cancel settles pending permissions, stays cancelling until terminal an
   assert.equal(terminalAgain.accepted, false);
   assert.equal(terminalAgain.already_terminal, true);
 });
+
+for (const stage of ["write", "finalize", "persistent"]) {
+  test("delivery: storage fault at " + stage + " is visible to dispatch and inspect", async (t) => {
+    const root = tempDir(t);
+    const trace = path.join(root, "requests.jsonl");
+    const runtime = createConductorRuntime({ dataDir: path.join(root, "data"), logger: silentLogger });
+    t.after(() => runtime.close());
+    const persist = TaskStore.prototype.persistRecord;
+    let faults = 0;
+    t.mock.method(TaskStore.prototype, "persistRecord", function (record) {
+      const turn = record.turns.at(-1);
+      const block = stage === "write" ? turn.diagnostics?.prompt_delivered === "unknown"
+        : turn.state === "completed" || (stage === "persistent" && turn.state === "failed");
+      if (block) {
+        faults++;
+        throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+      }
+      return persist.call(this, record);
+    });
+    const result = await runtime.handlers.acp_dispatch({
+      command: process.execPath, args: [FAKE_AGENT, "--scenario", "normal", "--trace", trace],
+      cwd: root, prompt: "send once", wait_ms: 8000
+    });
+    assert.equal(faults, stage === "persistent" ? 2 : 1, JSON.stringify(result));
+    assert.equal(result.ok, true);
+    assert.equal(result.state, "failed");
+    assert.equal(result.stop_reason, null);
+    assert.equal(result.error.code, "task_persist_failed");
+    assert.equal(result.error.details.reason, stage === "write" ? "delivery_persist_failed" : "finalization_failed");
+    assert.equal(result.diagnostics.prompt_delivered, stage !== "write");
+    assert.equal(result.diagnostics.retry_safe, stage === "write");
+    assert.equal(result.diagnostics.method, "session/prompt");
+    assert.equal(result.phase, stage === "write" ? "write" : "finalize");
+    const methods = readJsonLines(trace).map(entry => entry.message.method);
+    assert.equal(methods.filter(method => method === "session/prompt").length, stage === "write" ? 0 : 1);
+    const detail = await runtime.handlers.acp_inspect({ task_id: result.task_id });
+    assert.deepEqual(detail.result.diagnostics, result.diagnostics);
+    assert.deepEqual(detail.result.error, result.error);
+    const history = await runtime.handlers.acp_inspect({ list_history: true });
+    assert.equal(history.tasks[0].state, "failed");
+    assert.deepEqual(history.tasks[0].turns[0].diagnostics, result.diagnostics);
+  });
+}
+
+test("delivery: legacy inferred success lacks protocol evidence", async (t) => {
+  const root = tempDir(t);
+  const taskId = "task_legacy_delivery";
+  writeTaskFile(root, taskDocument({
+    taskId, workspace: root, state: "failed", externalSessionId: null,
+    turns: [{ turn_id: "turn_legacy_delivery", state: "failed", turn_index: 1,
+      diagnostics: { phase: "session_new", prompt_delivered: true, retry_safe: false } }]
+  }));
+  writeTaskFile(root, taskDocument({
+    taskId: "task_legacy_null_diag", workspace: root, state: "completed", externalSessionId: "sess_legacy",
+    turns: [{ turn_id: "turn_legacy_null_diag", state: "completed", turn_index: 1, diagnostics: null }]
+  }));
+  writeTaskFile(root, taskDocument({
+    taskId: "task_legacy_false_no_retry", workspace: root, state: "interrupted", externalSessionId: null,
+    turns: [{ turn_id: "turn_legacy_false_no_retry", state: "interrupted", turn_index: 1,
+      diagnostics: { phase: "initialize", prompt_delivered: false } }]
+  }));
+  const runtime = createConductorRuntime({ dataDir: root, logger: silentLogger });
+  t.after(() => runtime.close());
+  const detail = await runtime.handlers.acp_inspect({ task_id: taskId });
+  assert.equal(detail.result.diagnostics.prompt_delivered, "unknown");
+  assert.equal(detail.result.diagnostics.retry_safe, false);
+  const nullDetail = await runtime.handlers.acp_inspect({ task_id: "task_legacy_null_diag" });
+  assert.equal(nullDetail.result.diagnostics.prompt_delivered, "unknown");
+  assert.equal(nullDetail.result.diagnostics.retry_safe, false);
+  assert.equal(nullDetail.task.phase, null);
+  const falseDetail = await runtime.handlers.acp_inspect({ task_id: "task_legacy_false_no_retry" });
+  assert.equal(falseDetail.result.diagnostics.prompt_delivered, false);
+  assert.equal(falseDetail.result.diagnostics.retry_safe, true);
+  assert.equal(falseDetail.result.diagnostics.elapsed_ms, null);
+});
+
+test("delivery: finalize storage fault on unknown turn preserves unknown state and force_resume gate", async (t) => {
+  const root = tempDir(t);
+  const runtime = createConductorRuntime({ dataDir: path.join(root, "data"), logger: silentLogger });
+  t.after(() => runtime.close());
+  const persist = TaskStore.prototype.persistRecord;
+  let blocked = false;
+  t.mock.method(TaskStore.prototype, "persistRecord", function (record) {
+    const turn = record.turns.at(-1);
+    if (!blocked && turn.state === "unknown") {
+      blocked = true;
+      throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    }
+    return persist.call(this, record);
+  });
+  const result = await runtime.handlers.acp_dispatch({
+    command: process.execPath,
+    args: [FAKE_AGENT, "--scenario", "prompt-disconnect"],
+    cwd: root,
+    prompt: "disconnect",
+    wait_ms: 8000
+  });
+  assert.equal(blocked, true);
+  assert.equal(result.ok, true);
+  assert.equal(result.state, "unknown");
+  assert.equal(result.error.code, "task_persist_failed");
+  const followUp = await runtime.handlers.acp_dispatch({ task_id: result.task_id, prompt: "retry", wait_ms: 8000 });
+  assert.equal(followUp.ok, false);
+  assert.equal(followUp.error.code, "task_resume_confirmation_required");
+});
+
+test("delivery: startup recovery on running task with null diagnostics stays consistent across reopen", async (t) => {
+  const root = tempDir(t);
+  const doc = taskDocument({
+    taskId: "task_legacy_running_null",
+    workspace: root,
+    state: "running",
+    externalSessionId: "sess_running",
+    turns: [{
+      turn_id: "turn_legacy_running_null",
+      state: "running",
+      turn_index: 1,
+      diagnostics: null,
+      completed_at: null
+    }]
+  });
+  doc.owner = { instance_id: "dead-owner", pid: 999999, process_started_at: "2026-12-20T00:00:00.000Z" };
+  writeTaskFile(root, doc);
+  const probe = { isAlive: () => false, getStartTime: () => null };
+  const first = createConductorRuntime({ dataDir: root, logger: silentLogger, processProbe: probe });
+  t.after(() => first.close());
+  const recoveredFirst = await first.handlers.acp_inspect({ task_id: "task_legacy_running_null" });
+  assert.equal(recoveredFirst.task.state, "interrupted");
+  assert.equal(recoveredFirst.result.diagnostics.interrupted_reason, "host_restarted");
+  assert.equal(recoveredFirst.result.diagnostics.prompt_delivered, "unknown");
+  assert.equal(recoveredFirst.result.diagnostics.retry_safe, false);
+  const second = createConductorRuntime({ dataDir: root, logger: silentLogger, processProbe: probe });
+  t.after(() => second.close());
+  const recoveredSecond = await second.handlers.acp_inspect({ task_id: "task_legacy_running_null" });
+  assert.deepEqual(recoveredSecond.result.diagnostics, recoveredFirst.result.diagnostics);
+});
+
+test("dispatch and inspect retain local output when both terminal commits fail", async (t) => {
+  const dataDir = tempDir(t);
+  const runtime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(() => runtime.close());
+  const rename = fs.renameSync;
+  const attempts = [];
+  let before;
+  t.mock.method(fs, "renameSync", (src, dest) => {
+    if (path.dirname(dest) === path.join(dataDir, "tasks")) {
+      const doc = JSON.parse(fs.readFileSync(src, "utf8"));
+      if (TERMINAL.has(doc.lifecycle_state)) {
+        attempts.push(doc.lifecycle_state);
+        before ??= fs.readFileSync(dest, "utf8");
+        throw Object.assign(new Error("injected write failure"), { code: "EIO" });
+      }
+    }
+    return rename(src, dest);
+  });
+  const sent = await runtime.handlers.acp_dispatch({
+    command: process.execPath, args: [FAKE_AGENT, "--scenario", "normal"], driver: "acp",
+    cwd: dataDir, prompt: "hello", wait_ms: 8000
+  });
+  assert.deepEqual(attempts, ["completed", "failed"]);
+  assert.equal(sent.state, "failed");
+  assert.equal(sent.error.code, "task_persist_failed");
+  assert.match(sent.output_text, /hello from fake agent/);
+  const detail = await runtime.handlers.acp_inspect({ task_id: sent.task_id, wait_ms: 1000 });
+  assert.equal(detail.task.state, "failed");
+  assert.equal(detail.timed_out, false);
+  assert.equal(detail.result.final, true);
+  assert.equal(detail.result.error.code, "task_persist_failed");
+  assert.equal(detail.result.output_text, sent.output_text);
+  sent.error.code = "mutated";
+  const history = await runtime.handlers.acp_inspect({ list_history: true });
+  assert.equal(history.tasks[0].state, "failed");
+  assert.equal(history.tasks[0].last_error.code, "task_persist_failed");
+  assert.equal(fs.readFileSync(path.join(dataDir, "tasks", sent.task_id + ".json"), "utf8"), before);
+
+  // acp_cancel must recognize the uncommitted local terminal state rather than throwing task_owner_unknown.
+  const cancelled = await runtime.handlers.acp_cancel({ task_id: sent.task_id });
+  assert.equal(cancelled.ok, true);
+  assert.equal(cancelled.accepted, false);
+  assert.equal(cancelled.already_terminal, true);
+  assert.equal(cancelled.state, "failed");
+
+  // Once disk writes recover, follow-up dispatch must not be stuck on task_busy.
+  t.mock.restoreAll();
+  const resumed = await runtime.handlers.acp_dispatch({
+    task_id: sent.task_id,
+    prompt: "follow up after persist recovery",
+    wait_ms: 8000
+  });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.state, "completed");
+  assert.notEqual(resumed.turn_id, sent.turn_id);
+});
+
+test("v2 child identity capture retries transient null, falls back to probe and persists after finalize", async (t) => {
+  const dataDir = tempDir(t);
+  const childBirth = "2026-12-20T01:02:03.456Z";
+  let captureCalls = 0;
+  let releaseLateCapture = null;
+  const runtime = createConductorRuntime({
+    dataDir,
+    logger: silentLogger,
+    childIdentityRetryDelayMs: 5,
+    processProbe: {
+      timeoutMs: 600,
+      isAlive: () => true,
+      getStartTime: () => null
+    },
+    processStartTimeAsync: async () => {
+      captureCalls += 1;
+      if (captureCalls === 1) return null;
+      if (captureCalls === 2) {
+        return new Promise((resolve) => {
+          releaseLateCapture = () => resolve(childBirth);
+        });
+      }
+      return null;
+    }
+  });
+  t.after(() => runtime.close());
+  const sent = await runtime.handlers.acp_dispatch({
+    command: process.execPath,
+    args: [FAKE_AGENT, "--scenario", "normal"],
+    driver: "acp",
+    cwd: dataDir,
+    prompt: "hello",
+    wait_ms: 8000
+  });
+  assert.equal(sent.state, "completed");
+  const taskFile = path.join(dataDir, "tasks", sent.task_id + ".json");
+  const beforeLate = JSON.parse(fs.readFileSync(taskFile, "utf8"));
+  assert.ok(beforeLate.active_child, "unconfirmed child stays tracked on terminal record");
+  assert.equal(beforeLate.active_child.process_started_at, null);
+  assert.ok(typeof releaseLateCapture === "function", "retry capture should be pending");
+  releaseLateCapture();
+
+  const deadline = Date.now() + 2000;
+  let afterLate = beforeLate;
+  while (Date.now() < deadline) {
+    afterLate = JSON.parse(fs.readFileSync(taskFile, "utf8"));
+    if (afterLate.active_child?.process_started_at === childBirth) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(afterLate.active_child.process_started_at, childBirth);
+});
+
+test("v2 child identity fallback respects timeout and persists in-flight capture during runtime.close()", async (t) => {
+  // 1. A hanging async processProbe.getStartTime fallback must time out cleanly instead of hanging finalize/close.
+  const hangDir = tempDir(t);
+  const hangRuntime = createConductorRuntime({
+    dataDir: hangDir,
+    logger: silentLogger,
+    childIdentityRetryDelayMs: 5,
+    processProbe: {
+      timeoutMs: 40,
+      isAlive: () => true,
+      getStartTime: () => new Promise(() => {})
+    },
+    processStartTimeAsync: async () => null
+  });
+  const hung = await hangRuntime.handlers.acp_dispatch({
+    command: process.execPath,
+    args: [FAKE_AGENT, "--scenario", "normal"],
+    driver: "acp",
+    cwd: hangDir,
+    prompt: "hello",
+    wait_ms: 8000
+  });
+  assert.equal(hung.state, "completed");
+  await hangRuntime.close();
+
+  // 2. An in-flight capture that completes while runtime.close() is draining #background must still persist.
+  const dataDir = tempDir(t);
+  const childBirth = "2026-12-20T02:03:04.567Z";
+  let releaseCapture = null;
+  let calls = 0;
+  const runtime = createConductorRuntime({
+    dataDir,
+    logger: silentLogger,
+    childIdentityRetryDelayMs: 5,
+    processProbe: {
+      timeoutMs: 2000,
+      isAlive: () => true,
+      getStartTime: () => null
+    },
+    processStartTimeAsync: async () => {
+      if (++calls === 1) {
+        return new Promise((resolve) => {
+          releaseCapture = () => resolve(childBirth);
+        });
+      }
+      return null;
+    }
+  });
+  const sent = await runtime.handlers.acp_dispatch({
+    command: process.execPath,
+    args: [FAKE_AGENT, "--scenario", "normal"],
+    driver: "acp",
+    cwd: dataDir,
+    prompt: "hello",
+    wait_ms: 8000
+  });
+  assert.equal(sent.state, "completed");
+  assert.ok(typeof releaseCapture === "function");
+  const closing = runtime.close();
+  releaseCapture();
+  await closing;
+  const saved = JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", sent.task_id + ".json"), "utf8"));
+  assert.equal(saved.active_child?.process_started_at, childBirth);
+});

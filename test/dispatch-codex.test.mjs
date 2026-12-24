@@ -79,7 +79,7 @@ for (const [mode, code, message] of [
     const server = await start();
     const task = await server.dispatch(codex(mode));
     const { result } = await server.inspect(task.task_id);
-    assert.equal(task.state, "failed");
+    assert.equal(task.state, mode === "startup" ? "unknown" : "failed");
     assert.equal(task.error.code, code);
     assert.equal(result.final, true);
     assert.equal(result.error.code, code);

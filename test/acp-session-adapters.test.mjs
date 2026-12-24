@@ -500,3 +500,188 @@ caseTest("Generic custom ACP agent uses negotiated configId, detects unapplied m
   assert.equal(ignored.diagnostics.prompt_delivered, false);
   assert.equal((await server.inspect(ignored.task_id)).task.model, null);
 });
+
+test("Gemini version probe handles real resolveAgentLaunchPlan shims, rejects noisy/failed output, enforces hard timeout and supports abort/cancel", async () => {
+  const dir = createTempDir("bac-gemini-shims-");
+  try {
+    // 1. Real resolveAgentLaunchPlan-shaped npm-node-shim (NO top-level command/args).
+    let seenCmd = null;
+    let seenArgs = null;
+    const npmPlan = {
+      spawnCommand: process.execPath,
+      spawnArgs: [path.join(dir, "node_modules", "@google", "gemini-cli", "dist", "index.js"), "--acp"],
+      resolvedPath: path.join(dir, "gemini.cmd"),
+      shimType: "npm-node-shim",
+      summary: { resolved_path: path.join(dir, "gemini.cmd"), shim_type: "npm-node-shim" }
+    };
+    const npmAdapted = await adaptLaunchPlanForAcp(npmPlan, {
+      readVersionOutput: async (cmd, args) => {
+        seenCmd = cmd;
+        seenArgs = args;
+        return "0.32.5\n";
+      }
+    });
+    assert.equal(seenCmd, process.execPath);
+    assert.deepEqual(seenArgs, [npmPlan.spawnArgs[0], "--version"]);
+    assert.deepEqual(npmAdapted.launchPlan.spawnArgs, [npmPlan.spawnArgs[0], "--experimental-acp"]);
+    assert.equal(npmAdapted.adaptation?.acp_flag, "--experimental-acp");
+
+    // 2. ps1-wrapper plan without top-level command/args.
+    const ps1Plan = {
+      spawnCommand: "powershell.exe",
+      spawnArgs: ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path.join(dir, "gemini.ps1"), "--acp"],
+      resolvedPath: path.join(dir, "gemini.ps1"),
+      shimType: "ps1-wrapper"
+    };
+    const ps1Adapted = await adaptLaunchPlanForAcp(ps1Plan, {
+      readVersionOutput: async (cmd, args) => {
+        seenCmd = cmd;
+        seenArgs = args;
+        return "gemini 0.30.1";
+      }
+    });
+    assert.equal(seenCmd, "powershell.exe");
+    assert.equal(seenArgs.at(-1), "--version");
+    assert.equal(ps1Adapted.launchPlan.spawnArgs.at(-1), "--experimental-acp");
+
+    // 3. cmd-wrapper plan without top-level command/args.
+    const cmdPlan = {
+      spawnCommand: "cmd.exe",
+      spawnArgs: ["/d", "/s", "/c", `""${path.join(dir, "gemini.cmd")}" --acp"`],
+      resolvedPath: path.join(dir, "gemini.cmd"),
+      shimType: "cmd-wrapper"
+    };
+    const cmdAdapted = await adaptLaunchPlanForAcp(cmdPlan, {
+      readVersionOutput: async () => "v0.32.0"
+    });
+    assert.match(cmdAdapted.launchPlan.spawnArgs[3], /--experimental-acp/);
+    assert.doesNotMatch(cmdAdapted.launchPlan.spawnArgs[3], /(^|\s)--acp(\s|"|$)/);
+
+    // 4. Noisy error text with unrelated semver must NOT be treated as a valid Gemini version.
+    const noisy = await resolveGeminiCommandArgs("gemini", ["--acp"], {
+      readVersionOutput: async () => "Error: failed loading node v0.10.0 dependency\n"
+    });
+    assert.deepEqual(noisy.args, ["--acp"]);
+    assert.equal(noisy.adapted, false);
+
+    // 5. Real failing or hanging --version subprocess settles within hard timeout and keeps --acp.
+    const hangScript = path.join(dir, "hang-version.mjs");
+    fs.writeFileSync(
+      hangScript,
+      'if (process.argv.includes("--version")) { setInterval(() => {}, 1000); } else { process.exit(0); }\n',
+      "utf8"
+    );
+    const startMs = Date.now();
+    const hung = await adaptLaunchPlanForAcp(
+      {
+        spawnCommand: process.execPath,
+        spawnArgs: [hangScript, "--acp"],
+        resolvedPath: path.join(dir, "gemini.cmd"),
+        shimType: "npm-node-shim"
+      },
+      { timeoutMs: 200 }
+    );
+    assert.ok(Date.now() - startMs < 2000, "hanging version probe must settle within hard deadline");
+    assert.equal(hung.adaptation, null);
+    assert.equal(hung.launchPlan.spawnArgs[1], "--acp");
+
+    // 6. Cancelling AcpDriver during slow version probe aborts immediately without spawning ACP connection.
+    let probeAborted = false;
+    let probeStartedResolve;
+    const probeStarted = new Promise((resolve) => { probeStartedResolve = resolve; });
+    const tracePath = path.join(dir, "never-spawned.jsonl");
+    const driver = new AcpDriver({
+      launchPlan: {
+        spawnCommand: process.execPath,
+        spawnArgs: [fakeAdapterPath, "--profile", "gemini", "--trace", tracePath, "--acp"],
+        resolvedPath: path.join(dir, "gemini.cmd"),
+        shimType: "npm-node-shim",
+        env: process.env
+      },
+      readVersionOutput: (_cmd, _args, _timeout, { signal } = {}) => new Promise((resolve) => {
+        probeStartedResolve();
+        signal?.addEventListener("abort", () => {
+          probeAborted = true;
+          resolve(null);
+        }, { once: true });
+      })
+    });
+    const turnPromise = driver.runTurn({
+      cwd: dir,
+      promptBlocks: normalizePromptBlocks("hello"),
+      agentId: "gemini"
+    });
+    await probeStarted;
+    const cancelRes = await driver.cancel({ reason: "abort_probe", graceMs: 1000 });
+    assert.deepEqual(cancelRes, { cancelled: true, forcedCancel: false });
+    const turnRes = await turnPromise;
+    assert.equal(probeAborted, true);
+    assert.equal(turnRes.stopReason, "cancelled");
+    assert.equal(turnRes.diagnostics.prompt_delivered, false);
+    assert.equal(fs.existsSync(tracePath), false, "ACP child must never be spawned after pre-spawn cancel");
+    await driver.close();
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+caseTest("config option mode fallback syncs legacyModes, empty set_config_option ack rejects unverified model, and draining updates do not corrupt loaded config", async ({ start, dir }) => {
+  const server = await start();
+
+  // 1. Both modes and configOptions mode present; set_mode returns -32601 -> fallback set_config_option confirms "architect".
+  const modeFallback = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "generic", "--mode-both-legacy-and-config"],
+    cwd: dir,
+    prompt: "hello",
+    mode: "architect",
+    wait_ms: 8000
+  });
+  assert.equal(modeFallback.state, "completed", JSON.stringify(modeFallback));
+  assert.equal(modeFallback.diagnostics.applied_mode, "architect");
+  assert.equal((await server.inspect(modeFallback.task_id)).task.mode, "architect");
+
+  // 2. Empty {} ack from session/set_config_option when session advertised model candidates fails with model_not_applied.
+  const emptyAck = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "generic", "--empty-config-ack"],
+    cwd: dir,
+    prompt: "hello",
+    model: "custom-v2",
+    wait_ms: 8000
+  });
+  assert.equal(emptyAck.state, "failed", JSON.stringify(emptyAck));
+  assert.equal(emptyAck.error.code, "session_setup_failed");
+  assert.equal(emptyAck.error.details.reason, "model_not_applied");
+  assert.equal(emptyAck.diagnostics.prompt_delivered, false);
+  assert.equal((await server.inspect(emptyAck.task_id)).task.model, null);
+
+  // 3. Stale current_mode_update arriving during session/load draining must NOT corrupt loaded modes.
+  const loadFirst = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "generic", "--caps", "load-only", "--drain-stale-mode-update"],
+    cwd: dir,
+    prompt: "turn 1",
+    wait_ms: 8000
+  });
+  assert.equal(loadFirst.state, "completed", JSON.stringify(loadFirst));
+  const loadSecond = await server.dispatch({
+    task_id: loadFirst.task_id,
+    prompt: "turn 2",
+    mode: "architect",
+    wait_ms: 8000
+  });
+  assert.equal(loadSecond.state, "completed", JSON.stringify(loadSecond));
+  assert.equal(loadSecond.diagnostics.applied_mode, "architect");
+  assert.equal(loadSecond.diagnostics.mode_not_supported, undefined);
+});
+
+caseTest("Codex tasks retain persisted model and mode even with mode_ignored or auth_required", async ({ start, codex }) => {
+  const server = await start();
+  const completed = await server.dispatch({ ...codex("ok"), model: "gpt-5", mode: "plan" });
+  assert.equal(completed.state, "completed", JSON.stringify(completed));
+  assert.equal(completed.diagnostics.mode_ignored, true);
+  const inspected = await server.inspect(completed.task_id);
+  assert.equal(inspected.task.model, "gpt-5");
+  assert.equal(inspected.task.mode, "plan");
+});

@@ -115,6 +115,8 @@ export class AcpDriver {
     mode = null,
     agentId = null,
     mcpServers,
+    turnId = Symbol("turn"),
+    onProgress,
     onChildSpawned,
     onSessionId,
     onSessionUpdate,
@@ -143,6 +145,17 @@ export class AcpDriver {
     }
     const servers = Array.isArray(mcpServers) ? mcpServers : [];
     const diagnostics = {};
+    let method = null;
+    let lastPhase = null;
+    let writeError;
+    const progress = (phase, nextMethod, extra = {}) => {
+      const change = { ...extra };
+      if (phase !== lastPhase) change.phase = phase;
+      if (nextMethod !== method) change.method = nextMethod;
+      lastPhase = phase;
+      method = nextMethod;
+      onProgress?.(change);
+    };
     const resumed = typeof externalSessionId === "string" && externalSessionId.length > 0;
     const emitUpdate = (event) => {
       if (typeof onSessionUpdate !== "function") return;
@@ -170,16 +183,20 @@ export class AcpDriver {
     };
 
     const run = {
+      turnId,
+      promptOwner: null,
       connection: null,
       sessionId: resumed ? externalSessionId : null,
       phase: "setup",
       promptDispatched: false,
+      probeAbortController: new AbortController(),
       observedUpdates: 0,
       pendingSessionUpdates: [],
       onDrainingUpdate: null,
       wakeDrain: null,
       settled: false,
       cancelRequested: false,
+      cancelledBeforeWrite: false,
       cancelPromise: null,
       cancelOutcome: null,
       cancelFinished: false,
@@ -224,13 +241,17 @@ export class AcpDriver {
       };
     };
     try {
+      progress("spawn", null, { prompt_delivered: false });
       const { launchPlan: effectiveLaunchPlan, adaptation } = await adaptLaunchPlanForAcp(this._launchPlan, {
+        agentId,
         cwd,
         env: isPlainObject(this._launchPlan?.env) ? this._launchPlan.env : process.env,
-        readVersionOutput: this._readVersionOutput
+        platform: process.platform,
+        readVersionOutput: this._readVersionOutput,
+        signal: run.probeAbortController.signal
       });
       if (adaptation) diagnostics.cli_adaptation = adaptation;
-      if (run.cancelRequested) return completePrePromptCancel();
+      if (run.cancelRequested || this._closed) return completePrePromptCancel();
 
       const sessionConfig = createSessionConfigState();
       connection = new AcpConnection({
@@ -263,6 +284,8 @@ export class AcpDriver {
       this._connection = connection;
       run.connection = connection;
 
+      const ownsPrompt = (sessionId) => this._activeRun === run && !run.settled &&
+        run.promptOwner !== null && run.promptOwner.sessionId === sessionId && run.promptOwner.turnId === run.turnId;
       // Each turn owns a fresh connection. ACP updates have no prompt id, so
       // classify them on receipt, before the next line can close the prompt.
       const ownsSession = (params) => {
@@ -283,7 +306,7 @@ export class AcpDriver {
           run.onDrainingUpdate();
         }
         const normalized = normalizeSessionUpdate(params.update);
-        if (run.phase !== "load") {
+        if (run.phase === "setup" || run.phase === "prompt") {
           applySessionConfigUpdate(sessionConfig, normalized);
         }
         if (!promptActive()) {
@@ -302,6 +325,7 @@ export class AcpDriver {
             run.activeToolCalls.delete(id);
           }
         }
+        if (!normalized.unknown && ownsPrompt(params?.sessionId)) onProgress?.({ activity: true });
         emitUpdate(normalized);
       };
 
@@ -425,6 +449,7 @@ export class AcpDriver {
         });
       };
 
+      progress("initialize", "initialize");
       const initializeResult = await connection.request("initialize", buildInitializeParams(), {
         phase: "initialize",
         ...(this._requestTimeoutMs !== undefined ? { timeoutMs: this._requestTimeoutMs } : {})
@@ -438,14 +463,16 @@ export class AcpDriver {
         agentId,
         profileId: effectiveLaunchPlan?.profile_id ?? effectiveLaunchPlan?.profileId ?? null,
         command: effectiveLaunchPlan?.command ?? effectiveLaunchPlan?.spawnCommand ?? null,
+        resolvedPath: effectiveLaunchPlan?.resolvedPath ?? effectiveLaunchPlan?.summary?.resolved_path ?? null,
         agentInfo
       });
       diagnostics.acp_adapter = adapter.id;
-      if (run.cancelRequested) return completePrePromptCancel();
+      if (run.cancelRequested || this._closed) return completePrePromptCancel();
 
       const blocks = normalizePromptBlocks(promptBlocks, capabilities?.promptCapabilities ?? {});
 
       if (!resumed) {
+        progress("session_new", "session/new");
         run.phase = "session_new";
         let createdResult = null;
         try {
@@ -482,6 +509,7 @@ export class AcpDriver {
       } else {
         const restorePlan = planSessionRestore(capabilities);
         if (!restorePlan.primary) {
+          progress("session_resume", "session/resume");
           throw driverError(
             "session_resume_unsupported",
             `External agent declares neither sessionCapabilities.resume nor loadSession for restoring session ${externalSessionId}.`,
@@ -495,6 +523,7 @@ export class AcpDriver {
           );
         }
         const runLoadRestore = async () => {
+          progress("session_load", "session/load");
           run.phase = "load";
           try {
             const loadedResult = await connection.loadSession({
@@ -517,6 +546,7 @@ export class AcpDriver {
           }
         };
         if (restorePlan.primary === "session/resume") {
+          progress("session_resume", "session/resume");
           try {
             const resumedResult = await connection.resumeSession({
               sessionId: externalSessionId, cwd, mcpServers: servers
@@ -526,7 +556,7 @@ export class AcpDriver {
           } catch (error) {
             if (shouldFallbackFromResumeToLoad(error, restorePlan)) {
               diagnostics.session_resume_fallback = "method_not_found";
-              if (run.cancelRequested) return completePrePromptCancel();
+              if (run.cancelRequested || this._closed) return completePrePromptCancel();
               await runLoadRestore();
             } else {
               throw mapSessionRestoreError(error, {
@@ -539,11 +569,11 @@ export class AcpDriver {
         } else {
           await runLoadRestore();
         }
-        if (run.cancelRequested) return completePrePromptCancel();
+        if (run.cancelRequested || this._closed) return completePrePromptCancel();
       }
 
       if (typeof mode === "string" && mode.length > 0) {
-        if (run.cancelRequested) return completePrePromptCancel();
+        if (run.cancelRequested || this._closed) return completePrePromptCancel();
         const modeMeta = getModeConfigMeta(sessionConfig);
         if (modeMeta.advertised && modeMeta.currentModeId === mode) {
           sessionConfig.appliedMode = mode;
@@ -566,6 +596,7 @@ export class AcpDriver {
           let modeResp = null;
           let modeMethod = "session/set_mode";
           try {
+            progress("configure", "session/set_mode");
             modeResp = await connection.setSessionMode({ sessionId: run.sessionId, mode });
             modeApplied = true;
           } catch (error) {
@@ -574,6 +605,7 @@ export class AcpDriver {
             if (isMethodNotFoundError(acpError) && modeMeta.configId) {
               modeMethod = "session/set_config_option";
               try {
+                progress("configure", "session/set_config_option");
                 modeResp = await connection.setSessionConfigOption({
                   sessionId: run.sessionId,
                   configId: modeMeta.configId,
@@ -634,17 +666,18 @@ export class AcpDriver {
             }
           }
         }
-        if (run.cancelRequested) return completePrePromptCancel();
+        if (run.cancelRequested || this._closed) return completePrePromptCancel();
       }
 
       if (typeof model === "string" && model.length > 0) {
-        if (run.cancelRequested) return completePrePromptCancel();
+        if (run.cancelRequested || this._closed) return completePrePromptCancel();
         const modelMeta = getModelConfigMeta(sessionConfig);
         const resolution = adapter.resolveRequestedModel(model, modelMeta);
         const primaryMethod = modelMeta.transport === "legacy_set_model"
           ? "session/set_model"
           : "session/set_config_option";
         if (!resolution.ok) {
+          progress("configure", primaryMethod);
           throw driverError(
             ERROR_CODES.SESSION_SETUP_FAILED,
             resolution.hint ?? `Model "${model}" is not supported by this session.`,
@@ -670,6 +703,7 @@ export class AcpDriver {
           let modelResp = null;
           let usedMethod = primaryMethod;
           try {
+            progress("configure", usedMethod);
             if (modelMeta.transport === "legacy_set_model") {
               modelResp = await connection.setSessionModel({
                 sessionId: run.sessionId,
@@ -694,6 +728,7 @@ export class AcpDriver {
             ) {
               usedMethod = "session/set_model";
               try {
+                progress("configure", usedMethod);
                 modelResp = await connection.setSessionModel({
                   sessionId: run.sessionId,
                   model: resolvedModel,
@@ -748,12 +783,12 @@ export class AcpDriver {
               }
               const refreshedMeta = getModelConfigMeta(sessionConfig);
               if (
-                refreshedMeta.currentModelId !== null &&
+                !refreshedMeta.advertised ||
                 refreshedMeta.currentModelId !== resolvedModel
               ) {
                 throw driverError(
                   ERROR_CODES.SESSION_SETUP_FAILED,
-                  `External agent confirmed model "${refreshedMeta.currentModelId}" instead of requested "${resolvedModel}".`,
+                  `External agent confirmed model "${refreshedMeta.currentModelId ?? "none"}" instead of requested "${resolvedModel}".`,
                   {
                     phase: "session_setup",
                     method: usedMethod,
@@ -766,14 +801,29 @@ export class AcpDriver {
                   }
                 );
               }
-              sessionConfig.appliedModel = refreshedMeta.currentModelId ?? resolvedModel;
+              sessionConfig.appliedModel = refreshedMeta.currentModelId;
+            } else if (usedMethod === "session/set_config_option" && modelMeta.advertised) {
+              throw driverError(
+                ERROR_CODES.SESSION_SETUP_FAILED,
+                `External agent returned no configOptions confirmation for requested model "${resolvedModel}".`,
+                {
+                  phase: "session_setup",
+                  method: usedMethod,
+                  session_id: run.sessionId,
+                  reason: "model_not_applied",
+                  requested_model: model,
+                  resolved_model: resolvedModel,
+                  applied_model: modelMeta.currentModelId,
+                  available_models: modelMeta.availableModelIds
+                }
+              );
             } else {
               sessionConfig.appliedModel = resolvedModel;
             }
             diagnostics.applied_model = sessionConfig.appliedModel;
           }
         }
-        if (run.cancelRequested) return completePrePromptCancel();
+        if (run.cancelRequested || this._closed) return completePrePromptCancel();
       }
 
       const configSummary = summarizeConfigOptions(sessionConfig);
@@ -789,14 +839,40 @@ export class AcpDriver {
         });
       }
       run.activeToolCalls.clear();
-      run.promptDispatched = true;
-      run.phase = "prompt";
-      const prompt = connection.request(
-        "session/prompt",
-        { sessionId: run.sessionId, prompt: blocks },
-        { phase: "turn_running", timeoutMs: null, onSyncResult: finishPrompt }
-      );
-      prompt.then((result) => {
+      // Adapted from acpx observeAcpStream / promptRequestOwner, see ../acp/acpx-LICENSE.txt.
+      const sessionId = run.sessionId;
+      connection.startRequest("session/prompt", { sessionId, prompt: blocks }, {
+        phase: "turn_running",
+        timeoutMs: null,
+        onSyncResult: finishPrompt,
+        beforeWrite: ({ requestId, method: requestMethod }) => {
+          if (run.cancelRequested || this._activeRun !== run) {
+            run.cancelledBeforeWrite = true;
+            throw driverError(ERROR_CODES.PROCESS_EXITED, "Prompt cancelled before write.", {
+              reason: "cancelled_before_write"
+            });
+          }
+          try {
+            progress("write", requestMethod, { prompt_delivered: "unknown" });
+          } catch (error) {
+            if (error?.details?.reason === "cancelled_before_write") {
+              run.cancelledBeforeWrite = true;
+            } else {
+              writeError = error;
+            }
+            throw error;
+          }
+          run.promptDispatched = true;
+          run.phase = "prompt";
+          run.promptOwner = { requestId, sessionId, turnId };
+        }
+      }).then(({ requestId, response }) => {
+        if (!ownsPrompt(sessionId) || run.promptOwner.requestId !== requestId) {
+          throw driverError(ERROR_CODES.PROTOCOL_ERROR, "Prompt request owner changed.");
+        }
+        progress("execute", "session/prompt");
+        return response;
+      }).then((result) => {
         if (run.promptOutcome === null) {
           run.promptOutcome = { ok: true, result };
           run.promptSettledResolve(run.promptOutcome);
@@ -810,6 +886,13 @@ export class AcpDriver {
 
       const outcome = await run.promptSettled;
       if (!outcome.ok) {
+        if (writeError) throw writeError;
+        if (outcome.error?.details?.write_threw) {
+          run.promptDispatched = false;
+          run.phase = "setup";
+          run.promptOwner = null;
+          onProgress?.({ prompt_delivered: false });
+        }
         if (run.cancelRequested && (run.cancelOutcome === null || run.cancelOutcome.cancelled === true)) {
           const forcedCancel = run.cancelOutcome ? run.cancelOutcome.forcedCancel === true : run.forcedCancel === true;
           emitUpdate({ type: "end_turn", payload: { stopReason: "cancelled" }, unknown: false });
@@ -820,11 +903,14 @@ export class AcpDriver {
             capabilities,
             diagnostics: {
               ...diagnostics,
+              ...await connection.collectDiagnostics({ structured: true }),
+              method,
+              cause: "cancelled",
               ...(forcedCancel ? { forced_cancel: true } : {})
             }
           };
         }
-        throw asAcpError(outcome.error);
+        throw outcome.error;
       }
 
       const result = outcome.result;
@@ -834,6 +920,7 @@ export class AcpDriver {
           reason: "invalid_stop_reason"
         });
       }
+      if (ownsPrompt(sessionId)) onProgress?.({ prompt_delivered: true, activity: true });
       emitUpdate({
         type: "end_turn",
         payload: { stopReason: result.stopReason },
@@ -850,6 +937,16 @@ export class AcpDriver {
         }
       };
     } catch (error) {
+      const isWriteError = writeError !== undefined && error === writeError;
+      const failure = asAcpError(error);
+      if (failure.code === ERROR_CODES.SPAWN_FAILED && method !== null) progress("spawn", null);
+      failure.diagnostics = {
+        ...diagnostics,
+        ...(connection ? await connection.collectDiagnostics({ structured: true }) : { exit_code: null, signal: null, stderr_summary: null }),
+        method,
+        cause: isWriteError ? "delivery_persist_failed" :
+          failure.details?.cause_code ?? failure.details?.reason ?? failure.code
+      };
       if (connection) {
         try {
           await connection.close({ gracefulMs: 0, killTimeoutMs: 500 });
@@ -857,15 +954,15 @@ export class AcpDriver {
           // The primary failure is reported to the caller.
         }
       }
-      const acpError = asAcpError(error);
       const finalError = !run.promptDispatched
-        ? new AcpError(createError(acpError.code, acpError.message, {
-          retryable: acpError.retryable,
-          details: isPlainObject(acpError.details)
-            ? { ...acpError.details, prompt_delivered: false }
+        ? new AcpError(createError(failure.code, failure.message, {
+          retryable: failure.retryable,
+          details: isPlainObject(failure.details)
+            ? { ...failure.details, prompt_delivered: false }
             : { prompt_delivered: false }
         }))
-        : acpError;
+        : failure;
+      finalError.diagnostics = failure.diagnostics;
       if (run.promptOutcome === null) {
         run.promptOutcome = { ok: false, error: finalError };
         run.promptSettledResolve(run.promptOutcome);
@@ -891,10 +988,15 @@ export class AcpDriver {
 
   async cancel({ reason = null, graceMs = 3000 } = {}) {
     const run = this._activeRun;
-    if (!run || !run.connection) return { cancelled: false, forcedCancel: false };
+    if (!run) return { cancelled: false, forcedCancel: false };
     if (run.cancelPromise) return run.cancelPromise;
     run.cancelRequested = true;
     run.cancelReason = typeof reason === "string" ? reason : null;
+    try {
+      run.probeAbortController?.abort();
+    } catch {
+      // Aborting version probe is best effort.
+    }
     if (typeof run.wakeDrain === "function") {
       try {
         run.wakeDrain();
@@ -903,7 +1005,6 @@ export class AcpDriver {
       }
     }
     run.cancelPromise = (async () => {
-      const connection = run.connection;
       for (const pending of [...run.pendingPermissions]) {
         try {
           pending.cancel();
@@ -911,6 +1012,24 @@ export class AcpDriver {
           // Pending permission cancellation is best effort.
         }
       }
+      if (!run.connection) {
+        const preSpawnGraceMs = Math.min(Math.max(graceMs, 200), 2000);
+        const settledOutcome = await raceWithTimeout(run.promptSettled, preSpawnGraceMs);
+        if (settledOutcome !== null && settledOutcome.ok) {
+          const stopReason = isPlainObject(settledOutcome.result) ? settledOutcome.result.stopReason : null;
+          if (stopReason === "cancelled") {
+            run.cancelOutcome = { cancelled: true, forcedCancel: false };
+            run.cancelFinished = true;
+            return run.cancelOutcome;
+          }
+        }
+        if (!run.connection) {
+          run.cancelOutcome = { cancelled: true, forcedCancel: false };
+          run.cancelFinished = true;
+          return run.cancelOutcome;
+        }
+      }
+      const connection = run.connection;
       if (!run.promptDispatched) {
         const prePromptGraceMs = Math.min(graceMs, 50);
         const settledOutcome = prePromptGraceMs > 0
@@ -949,6 +1068,17 @@ export class AcpDriver {
         }
       }
       const settledOutcome = await raceWithTimeout(run.promptSettled, graceMs);
+      if (run.cancelledBeforeWrite) {
+        try {
+          await connection.close({ gracefulMs: 100, killTimeoutMs: 500 });
+        } catch {
+          // Best effort shutdown after confirmed pre-write cancellation.
+        }
+        const confirmed = connection.exitInfo?.kind !== "forced_close";
+        run.cancelOutcome = { cancelled: confirmed, forcedCancel: false };
+        run.cancelFinished = true;
+        return run.cancelOutcome;
+      }
       if (settledOutcome !== null && settledOutcome.ok) {
         const stopReason = isPlainObject(settledOutcome.result) ? settledOutcome.result.stopReason : null;
         if (stopReason === "cancelled") {
@@ -978,6 +1108,21 @@ export class AcpDriver {
 
   async close() {
     this._closed = true;
+    if (this._activeRun) {
+      this._activeRun.cancelRequested = true;
+      try {
+        this._activeRun.probeAbortController?.abort();
+      } catch {
+        // Best effort abort of any pre-connection probe.
+      }
+      if (typeof this._activeRun.wakeDrain === "function") {
+        try {
+          this._activeRun.wakeDrain();
+        } catch {
+          // Best effort wake of any drain wait.
+        }
+      }
+    }
     const connection = this._connection;
     if (!connection) return;
     try {

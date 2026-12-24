@@ -16,7 +16,7 @@
 | - | - | - | - | - | - | - |
 | `opencode` | `acp` | `opencode acp` | ACP `session/new` | 按能力优先 `session/resume`，仅 `-32601` 且支持 `loadSession` 时回退 `session/load` | `text`、`resource_link` 始终允许；`image`、`resource` 按 Agent 协商能力 | `provider/model` 解析（支持唯一无前缀名匹配）；ACP `session/request_permission` 按四档 `permission_mode` 判定，不自动放行 |
 | `claude-agent-acp` | `acp` | `claude-agent-acp` | ACP `session/new` | 同上 | 同上 | 经 `configOptions` 或 `session/set_model` 设置模型、经 `session/set_mode` 设置模式；不发送 `bypassPermissions`；遵守四档 `permission_mode` |
-| `gemini` | `acp` | `gemini --acp`（版本 `< 0.33.0` 时自动改写 `--experimental-acp`） | ACP `session/new` | 同上 | 同上 | 仅在版本证据明确 `< 0.33.0` 时适配参数；会话与配置鉴权失败如实映射 `auth_required`；遵守四档 `permission_mode` |
+| `gemini` | `acp` | `gemini --acp` | ACP `session/new` | 同上 | 同上 | 运行期在版本明确 `< 0.33.0` 时将 `--acp` 适配为 `--experimental-acp`；会话与配置鉴权失败如实映射 `auth_required`；遵守四档 `permission_mode` |
 | `kimi` | `acp` | `kimi acp` | ACP `session/new` | 同上 | 同上 | 选模型后按回执刷新 `configOptions`（含每模型 `thinking` 选项）；不强制切 `yolo`；遵守四档 `permission_mode` |
 | `codex` | `codex` | `codex --version`（版本探测，不验证登录） | `codex exec --json` 并从 `thread.started` 读取 `thread_id` | `codex exec ... resume <thread_id> -` | 仅 `text` 与 `resource_link`；`image`、`resource` 返回 `unsupported_prompt_block` | 映射到 `--sandbox`：`readonly` → `read-only`，`workspace-write` → `workspace-write`，`full-auto` → `danger-full-access`；`on-request` 非交互回退为 `workspace-write` 并写 `diagnostics.permission_mode_fallback` |
 

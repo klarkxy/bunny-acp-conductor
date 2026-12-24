@@ -1,12 +1,19 @@
+import { randomUUID } from "node:crypto";
+import { withTaskLock } from "./store/lock-file.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { ERROR_CODES, isPlainObject } from "./errors.mjs";
 import { STORE_ERROR_CODES, StoreError, validationError } from "./store/errors.mjs";
 import { getDataPaths, TASK_ID_PATTERN } from "./paths.mjs";
-import { createDefaultProcessProbe, getProcessStartTimeAsync } from "./store/process-info.mjs";
+import {
+  createDefaultProcessProbe,
+  isValidProcessStartTime,
+  observeProcessIncarnation,
+  ownProcessStartTime,
+  ownProcessStartTimeAsync
+} from "./store/process-info.mjs";
 import {
   FORCE_TERMINATE_CONFIRM_MS,
-  PROCESS_START_TIME_TOLERANCE_MS,
   terminateProcessTree
 } from "./acp/process-tree.mjs";
 
@@ -81,6 +88,7 @@ export function normalizeActiveChild(raw) {
   return {
     pid: raw.pid,
     started_at: raw.started_at,
+    process_started_at: raw.process_started_at ?? null,
     command: raw.command
   };
 }
@@ -119,12 +127,36 @@ function deriveHydratedReason(state, diagnostics) {
   return null;
 }
 
-function hydrateTurn(raw, index, taskId, externalSessionId) {
+function hydrateTurn(raw, index, taskId, externalSessionId, requireDeliveryEvidence) {
   const state = typeof raw.state === "string" ? raw.state : "starting";
   const phase = phaseFromState(state);
-  const diagnostics = isPlainObject(raw.diagnostics) ? clone(raw.diagnostics) : null;
+  let diagnostics = isPlainObject(raw.diagnostics) ? clone(raw.diagnostics) : null;
   const forcedCancelFlag = raw.forced_cancel === true;
-  const promptDelivered = deriveHydratedPromptDelivered(state, forcedCancelFlag, diagnostics);
+  // Legacy tools freeze their own results. The five-tool runtime used to infer delivery from state.
+  if (requireDeliveryEvidence) {
+    if (diagnostics) {
+      if (diagnostics.prompt_delivered !== false &&
+          !(diagnostics.prompt_delivered === true && ["turn.started", "session/prompt.result"].includes(diagnostics.delivery_evidence))) {
+        diagnostics.prompt_delivered = "unknown";
+      }
+      diagnostics.retry_safe = diagnostics.prompt_delivered === false;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "phase")) diagnostics.phase = null;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "last_activity_at")) diagnostics.last_activity_at = null;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "silent_for_ms")) diagnostics.silent_for_ms = null;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "elapsed_ms")) diagnostics.elapsed_ms = null;
+    } else {
+      diagnostics = {
+        phase: null,
+        last_activity_at: null,
+        silent_for_ms: null,
+        elapsed_ms: null,
+        prompt_delivered: "unknown",
+        retry_safe: false
+      };
+    }
+  }
+  const promptDelivered = requireDeliveryEvidence ? diagnostics?.prompt_delivered ?? "unknown"
+    : deriveHydratedPromptDelivered(state, forcedCancelFlag, diagnostics);
   const turnIndex = Number.isInteger(raw.turn_index) ? raw.turn_index : index + 1;
   return {
     turn_id: raw.turn_id,
@@ -223,6 +255,9 @@ export function toTaskDocument(record) {
   return {
     schema_version: TASK_SCHEMA_VERSION,
     task_id: record.task_id,
+    revision: record.revision ?? 0,
+    owner: record.owner ?? null,
+    ...(record.recovery_owner ? { recovery_owner: record.recovery_owner } : {}),
     agent_id: record.agent_id ?? record.agent_profile_id ?? record.profile_id ?? null,
     profile_id: record.profile_id ?? record.agent_id ?? record.agent_profile_id ?? null,
     driver: record.driver ?? "acp",
@@ -241,6 +276,7 @@ export function toTaskDocument(record) {
     active_child: record.active_child ? {
       pid: record.active_child.pid,
       started_at: record.active_child.started_at,
+      process_started_at: record.active_child.process_started_at ?? null,
       command: record.active_child.command
     } : null,
     active_turn_id: activeTurnIdForRecord(record),
@@ -291,7 +327,7 @@ export function toTaskSummary(record) {
 export function writeJsonAtomic(filePath, data) {
   const directory = path.dirname(filePath);
   fs.mkdirSync(directory, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   const serialized = `${JSON.stringify(data, null, 2)}\n`;
   try {
     fs.writeFileSync(tmpPath, serialized, { encoding: "utf8" });
@@ -340,13 +376,69 @@ function toV1Event(entry) {
   };
 }
 
+// Adapted from acpx matchesQueueOwner / runningOwner and Agent-Bridge
+// _stamp_owner / _foreign_live. See THIRD_PARTY_NOTICES for pinned revisions.
+function versionOf(doc) {
+  return {
+    revision: doc.revision ?? 0,
+    owner: clone(doc.owner ?? null),
+    recovery_owner: clone(doc.recovery_owner ?? null),
+    committed: {
+      task_id: doc.task_id,
+      turn_id: doc.latest_turn_id ?? null,
+      active_turn_id: doc.active_turn_id ?? null,
+      state: doc.lifecycle_state,
+      child: clone(doc.active_child ?? null)
+    }
+  };
+}
+
+function sameOwner(a, b) {
+  return a?.instance_id === b?.instance_id && a?.pid === b?.pid &&
+    a?.process_started_at === b?.process_started_at;
+}
+
+function matchesTask(current, expected) {
+  if (!current) return !expected.committed && expected.revision === undefined;
+  const saved = expected.committed;
+  return saved?.task_id === current.task_id && (current.revision ?? 0) === expected.revision &&
+    sameOwner(current.owner, expected.owner) && sameOwner(current.recovery_owner, expected.recovery_owner) &&
+    saved.turn_id === (current.latest_turn_id ?? null) && saved.active_turn_id === (current.active_turn_id ?? null) &&
+    saved.state === current.lifecycle_state && JSON.stringify(saved.child) === JSON.stringify(current.active_child ?? null);
+}
+
+function ownershipError(reason) {
+  const code = reason === "identity_unknown" ? "task_owner_unknown" : "task_owner_conflict";
+  return new StoreError(code, "Task ownership could not be acquired.", { retryable: true, details: { reason } });
+}
+
+const MAX_CLOSED_LOCAL_INSTANCES = 1024;
+const closedLocalInstances = new Set();
+
+function recordClosedLocalInstance(instanceId) {
+  if (typeof instanceId !== "string" || instanceId.length === 0) return;
+  if (closedLocalInstances.size >= MAX_CLOSED_LOCAL_INSTANCES) {
+    const oldest = closedLocalInstances.values().next().value;
+    if (oldest !== undefined) closedLocalInstances.delete(oldest);
+  }
+  closedLocalInstances.add(instanceId);
+}
+
+const OWN_START_SYNC_COOLDOWN_MS = 5000;
+
 export class TaskStore {
+  #owner;
+  #wroteOwnership = false;
+  #lastOwnStartSyncFailureAt = 0;
+  #unknown = new Map();
+  #recoveringTasks = new Set();
   #paths;
   #now;
   #logger;
   #probe;
   #stderr;
   #recoverOnOpen;
+  #requireDeliveryEvidence;
   #tasks = new Map();
   #turnIndex = new Map();
   #activeEventsByTask = new Map();
@@ -362,14 +454,110 @@ export class TaskStore {
     logger = null,
     processProbe = null,
     stderr = process.stderr,
+    requireDeliveryEvidence = false,
     recoverOnOpen = true
   } = {}) {
     this.#paths = paths ?? getDataPaths(dataDir);
     this.#now = typeof now === "function" ? now : nowIso;
     this.#logger = logger;
     this.#probe = processProbe ?? createDefaultProcessProbe();
+    const hasCustomOwnStart = typeof this.#probe?.ownStartTime === "function" &&
+      this.#probe.ownStartTime !== ownProcessStartTime;
+    this.#owner = {
+      instance_id: randomUUID(),
+      pid: process.pid,
+      process_started_at: hasCustomOwnStart ? this.#readOwnStartTime() : null
+    };
     this.#stderr = stderr && typeof stderr.write === "function" ? stderr : process.stderr;
+    this.#requireDeliveryEvidence = requireDeliveryEvidence;
     this.#recoverOnOpen = recoverOnOpen !== false;
+  }
+
+  #hasCustomOwnStart() {
+    return typeof this.#probe?.ownStartTime === "function" &&
+      this.#probe.ownStartTime !== ownProcessStartTime;
+  }
+
+  #readOwnStartTime() {
+    let value = null;
+    if (this.#hasCustomOwnStart()) {
+      try {
+        value = this.#probe.ownStartTime();
+      } catch {
+        value = null;
+      }
+      return isValidProcessStartTime(value) ? value : null;
+    }
+    const nowMs = Date.now();
+    if (this.#lastOwnStartSyncFailureAt > 0 && nowMs - this.#lastOwnStartSyncFailureAt < OWN_START_SYNC_COOLDOWN_MS) {
+      return null;
+    }
+    value = ownProcessStartTime();
+    if (isValidProcessStartTime(value)) {
+      this.#lastOwnStartSyncFailureAt = 0;
+      return value;
+    }
+    this.#lastOwnStartSyncFailureAt = nowMs;
+    return null;
+  }
+
+  #ensureOwnerIdentity() {
+    if (isValidProcessStartTime(this.#owner.process_started_at)) return true;
+    const startTime = this.#readOwnStartTime();
+    if (startTime) {
+      this.#owner = { ...this.#owner, process_started_at: startTime };
+      return true;
+    }
+    return false;
+  }
+
+  async #ensureOwnerIdentityAsync() {
+    if (isValidProcessStartTime(this.#owner.process_started_at)) return true;
+    if (this.#hasCustomOwnStart()) return this.#ensureOwnerIdentity();
+    const startTime = await ownProcessStartTimeAsync();
+    if (isValidProcessStartTime(startTime)) {
+      this.#lastOwnStartSyncFailureAt = 0;
+      this.#owner = { ...this.#owner, process_started_at: startTime };
+      return true;
+    }
+    return false;
+  }
+
+  async #observeOwner(owner) {
+    if (!owner?.instance_id) return "unknown";
+    if (owner.pid === process.pid && closedLocalInstances.has(owner.instance_id)) return "gone";
+    return observeProcessIncarnation(owner, this.#probe);
+  }
+
+  #isReleasedTerminalDocument(raw) {
+    return Boolean(
+      raw &&
+      !raw.owner &&
+      !raw.recovery_owner &&
+      !raw.active_child &&
+      TERMINAL_LIFECYCLE_STATES.has(raw.lifecycle_state)
+    );
+  }
+
+  #reconcileUnknown(taskId) {
+    const snapshot = this.#unknown.get(taskId);
+    if (!snapshot) return null;
+    const raw = this.#readTaskDocument(taskId);
+    if (!raw) {
+      this.#unknown.delete(taskId);
+      this.#tasks.delete(taskId);
+      return null;
+    }
+    if (this.#isReleasedTerminalDocument(raw) ||
+        (raw.owner && !sameOwner(raw.owner, snapshot.owner))) {
+      this.#unknown.delete(taskId);
+      return this.#cacheRecord(this.#hydrateRecord(raw));
+    }
+    if (!matchesTask(raw, snapshot)) {
+      this.#unknown.set(taskId, versionOf(raw));
+      if (this.#tasks.has(taskId)) this.#cacheRecord(this.#hydrateRecord(raw));
+    }
+    return null;
   }
 
   get paths() {
@@ -390,6 +578,8 @@ export class TaskStore {
 
   async open({ recover = this.#recoverOnOpen } = {}) {
     fs.mkdirSync(this.#paths.tasksDir, { recursive: true });
+    closedLocalInstances.delete(this.#owner.instance_id);
+    await this.#ensureOwnerIdentityAsync();
     this.#opened = true;
     if (recover !== false) {
       return this.recoverInterruptedTasks();
@@ -398,7 +588,10 @@ export class TaskStore {
   }
 
   async close() {
+    if (this.#wroteOwnership) recordClosedLocalInstance(this.#owner.instance_id);
     this.#opened = false;
+    this.#unknown.clear();
+    this.#recoveringTasks.clear();
     this.#tasks.clear();
     this.#turnIndex.clear();
     this.#activeEventsByTask.clear();
@@ -465,7 +658,7 @@ export class TaskStore {
     const externalSessionId = normalizeOptionalText(raw.external_session_id);
     const turns = raw.turns
       .filter((turn) => isPlainObject(turn) && typeof turn.turn_id === "string")
-      .map((turn, index) => hydrateTurn(turn, index, raw.task_id, externalSessionId));
+      .map((turn, index) => hydrateTurn(turn, index, raw.task_id, externalSessionId, this.#requireDeliveryEvidence));
     const latest = turns.length > 0 ? turns[turns.length - 1] : null;
     const lifecycle = typeof raw.lifecycle_state === "string" && (
       TERMINAL_LIFECYCLE_STATES.has(raw.lifecycle_state) || ACTIVE_LIFECYCLE_STATES.has(raw.lifecycle_state)
@@ -478,6 +671,7 @@ export class TaskStore {
     const record = {
       schema_version: TASK_SCHEMA_VERSION,
       task_id: raw.task_id,
+      ...versionOf(raw),
       agent_id: raw.agent_id ?? raw.profile_id ?? null,
       profile_id: raw.profile_id ?? raw.agent_id ?? null,
       driver: raw.driver ?? "acp",
@@ -515,6 +709,12 @@ export class TaskStore {
   }
 
   #cacheRecord(record) {
+    const cached = this.#tasks.get(record.task_id);
+    if (cached && cached.last_event_seq > (record.last_event_seq ?? 0)) {
+      record.last_event_seq = cached.last_event_seq;
+      record.last_event_at = cached.last_event_at;
+      record.earliest_available_seq = cached.earliest_available_seq;
+    }
     this.#tasks.set(record.task_id, record);
     for (const turn of record.turns ?? []) {
       if (turn && typeof turn.turn_id === "string") this.#turnIndex.set(turn.turn_id, record.task_id);
@@ -524,6 +724,10 @@ export class TaskStore {
 
   getRecord(taskId) {
     if (typeof taskId !== "string" || !TASK_ID_PATTERN.test(taskId)) return null;
+    if (this.#unknown.has(taskId)) {
+      const refreshed = this.#reconcileUnknown(taskId);
+      if (refreshed) return refreshed;
+    }
     if (this.#tasks.has(taskId)) return this.#tasks.get(taskId);
     const raw = this.#readTaskDocument(taskId);
     if (!raw) return null;
@@ -545,10 +749,53 @@ export class TaskStore {
     return this.#cacheRecord(record);
   }
 
-  persistRecord(record) {
-    const document = toTaskDocument(record);
-    writeJsonAtomic(this.#paths.taskFile(document.task_id), document);
+  assertOwnership(record) {
+    if (this.#unknown.has(record.task_id)) {
+      const refreshed = this.#reconcileUnknown(record.task_id);
+      if (this.#unknown.has(record.task_id)) throw ownershipError("identity_unknown");
+      if (refreshed) record = refreshed;
+    }
+    if (record.recovery_owner || (record.owner && !sameOwner(record.owner, this.#owner))) {
+      throw ownershipError("foreign_owner");
+    }
+    if (!record.owner && record.committed &&
+        (record.committed.child || !TERMINAL_LIFECYCLE_STATES.has(record.committed.state))) {
+      throw ownershipError("identity_unknown");
+    }
+  }
+
+  #locked(record, callback) {
+    const file = this.#paths.taskFile(record.task_id);
+    return withTaskLock(file, this.#owner, () => {
+      const current = this.#readTaskDocument(record.task_id);
+      if ((!current && fs.existsSync(file)) || !matchesTask(current, record)) throw ownershipError("stale_revision");
+      return callback(file, current);
+    });
+  }
+
+  #commit(file, document, record) {
+    document.revision ??= 0;
+    if (!Number.isSafeInteger(document.revision) || document.revision < 0 || document.revision === Number.MAX_SAFE_INTEGER) {
+      throw ownershipError("stale_revision");
+    }
+    document.revision++;
+    writeJsonAtomic(file, document);
+    Object.assign(record, versionOf(document));
     return document;
+  }
+
+  persistRecord(record) {
+    const needsOwner = !(TERMINAL_LIFECYCLE_STATES.has(lifecycleForRecord(record)) && !record.active_child);
+    if (needsOwner && !this.#ensureOwnerIdentity()) throw ownershipError("identity_unknown");
+    return this.#locked(record, (file) => {
+      this.assertOwnership(record);
+      const document = toTaskDocument(record);
+      const docNeedsOwner = !(TERMINAL_LIFECYCLE_STATES.has(document.lifecycle_state) && !document.active_child);
+      if (docNeedsOwner && !this.#ensureOwnerIdentity()) throw ownershipError("identity_unknown");
+      document.owner = docNeedsOwner ? { ...this.#owner } : null;
+      if (docNeedsOwner) this.#wroteOwnership = true;
+      return this.#commit(file, document, record);
+    });
   }
 
   findTurnRecord(turnId) {
@@ -674,6 +921,7 @@ export class TaskStore {
     draft.active_child = {
       pid: child.pid,
       started_at: child.started_at,
+      process_started_at: child.process_started_at ?? null,
       command: child.command
     };
     draft.updated_at = this.#now();
@@ -965,8 +1213,9 @@ export class TaskStore {
       );
     }
     const draft = structuredClone(record);
+    this.assertOwnership(record);
+    if (record.active_child) throw ownershipError("identity_unknown");
     draft.last_error = null;
-    draft.active_child = null;
     draft.active_turn_id = null;
     draft.forced_cancel = false;
     draft.reopened_for_force_resume = true;
@@ -976,47 +1225,102 @@ export class TaskStore {
     return toTaskSummary(draft);
   }
 
-  async #cleanupOrphanChild(activeChild, taskId) {
-    if (!activeChild || !Number.isInteger(activeChild.pid) || activeChild.pid <= 0) return null;
-    const pid = activeChild.pid;
-    if (pid === process.pid) {
-      return { pid, terminated: false, reason: "self_pid_refused" };
-    }
-    let actualStart = null;
+  async releaseExitedChild(record) {
+    this.assertOwnership(record);
+    const state = await observeProcessIncarnation(record.active_child, this.#probe);
+    if (state !== "gone") throw ownershipError("identity_unknown");
+    const draft = { ...record, active_child: null };
+    this.persistRecord(draft);
+    return this.putRecord(draft);
+  }
+
+  #releaseRecoveryClaim(record) {
+    if (!record.recovery_owner || !sameOwner(record.recovery_owner, this.#owner)) return;
     try {
-      actualStart = await getProcessStartTimeAsync(pid);
-    } catch {
-      actualStart = null;
-    }
-    const recordedMs = typeof activeChild.started_at === "string" ? Date.parse(activeChild.started_at) : NaN;
-    const actualMs = typeof actualStart === "string" ? Date.parse(actualStart) : NaN;
-    if (
-      !Number.isFinite(recordedMs) ||
-      !Number.isFinite(actualMs) ||
-      Math.abs(actualMs - recordedMs) > PROCESS_START_TIME_TOLERANCE_MS
-    ) {
-      if (this.#logger && typeof this.#logger.warn === "function") {
-        try {
-          this.#logger.warn("orphan_process_identity_mismatch", { task_id: taskId, count: 1 });
-        } catch {
-          // Best effort.
-        }
+      let updated = null;
+      this.#locked(record, (file, current) => {
+        if (!sameOwner(current.recovery_owner, this.#owner)) return;
+        delete current.recovery_owner;
+        updated = this.#commit(file, current, record);
+      });
+      if (updated && this.#tasks.has(record.task_id)) {
+        this.#cacheRecord(this.#hydrateRecord(updated));
       }
-      return { pid, terminated: false, reason: "identity_mismatch_or_unavailable" };
+    } catch (error) {
+      this.#logger?.warn?.("task_recovery_release_failed", {
+        task_id: record.task_id,
+        error_code: error?.code ?? null,
+        reason: error?.details?.reason ?? null,
+        count: 1
+      });
     }
-    const termination = await terminateProcessTree(pid, {
-      platform: process.platform,
-      probe: this.#probe,
-      processGroup: process.platform !== "win32",
-      confirmTimeoutMs: FORCE_TERMINATE_CONFIRM_MS,
-      logger: this.#logger
+  }
+
+  async #recoverChild(record) {
+    const child = record.active_child;
+    if (!child) return record.committed.child ? false : null;
+    const { pid } = child;
+    const missingChildStart = child.process_started_at === null || child.process_started_at === undefined;
+    if (pid === process.pid && missingChildStart) {
+      this.#logger?.warn?.("orphan_process_identity_mismatch", { task_id: record.task_id, count: 1 });
+      return { pid, terminated: false, confirmed: true };
+    }
+    const state = await observeProcessIncarnation(child, this.#probe);
+    if (state === "gone") {
+      this.#logger?.warn?.("orphan_process_identity_mismatch", { task_id: record.task_id, count: 1 });
+      return { pid, terminated: false, confirmed: true };
+    }
+    if (state !== "matching" || pid === process.pid) return false;
+    if (!await this.#ensureOwnerIdentityAsync()) return false;
+    if (!sameOwner(record.recovery_owner, this.#owner)) {
+      this.#wroteOwnership = true;
+      this.#locked(record, (file, current) => {
+        current.recovery_owner = { ...this.#owner };
+        this.#commit(file, current, record);
+      });
+    }
+    let confirmed = false;
+    try {
+      const result = await this.#terminateClaimedChild(record);
+      confirmed = result !== false;
+      return result;
+    } finally {
+      if (record.recovery_owner && sameOwner(record.recovery_owner, this.#owner) && !confirmed) {
+        this.#releaseRecoveryClaim(record);
+      }
+    }
+  }
+
+  async #terminateClaimedChild(record) {
+    const child = record.active_child;
+    const pid = child.pid;
+    const checked = await observeProcessIncarnation(child, this.#probe);
+    this.#locked(record, () => {});
+    if (checked === "gone") return { pid, terminated: false, confirmed: true };
+    if (checked !== "matching") return false;
+    const result = await terminateProcessTree(pid, {
+      platform: process.platform, processGroup: process.platform !== "win32",
+      confirmPidFallback: async () => {
+        if (await observeProcessIncarnation(child, this.#probe) !== "matching") return false;
+        this.#locked(record, () => {});
+        return true;
+      },
+      confirmTimeoutMs: FORCE_TERMINATE_CONFIRM_MS, logger: this.#logger
     });
-    return {
-      pid,
-      terminated: termination.confirmed !== false,
-      confirmed: termination.confirmed !== false,
-      method: termination.method ?? null
-    };
+    if (result.confirmed !== true || await observeProcessIncarnation(child, this.#probe) !== "gone") return false;
+    return { pid, terminated: true, confirmed: true, method: result.method ?? null };
+  }
+
+  #finishRecovery(draft) {
+    this.#locked(draft, (file) => {
+      const document = toTaskDocument(draft);
+      document.owner = null;
+      delete document.recovery_owner;
+      this.#commit(file, document, draft);
+    });
+    this.#unknown.delete(draft.task_id);
+    this.putRecord(draft);
+    this.retainTerminalEvents(draft.task_id);
   }
 
   async recoverInterruptedTasks({ now } = {}) {
@@ -1037,79 +1341,136 @@ export class TaskStore {
 
     const recovered = [];
     for (const taskId of taskIds) {
-      const record = this.getRecord(taskId);
-      if (!record) continue;
+      const raw = this.#readTaskDocument(taskId);
+      if (!raw) continue;
+      const record = this.#hydrateRecord(raw);
       const lifecycle = lifecycleForRecord(record);
       const latest = record.turns.length > 0 ? record.turns[record.turns.length - 1] : null;
       const latestState = latest ? (latest.state ?? stateFromPhase(latest.phase)) : null;
       const taskInProgress = !TERMINAL_LIFECYCLE_STATES.has(lifecycle);
       const latestInProgress = latest !== null && !TERMINAL_TURN_STATES.has(latestState);
-      const hasActiveChild = record.active_child !== null && record.active_child !== undefined;
-      if (!taskInProgress && !latestInProgress && !hasActiveChild) continue;
-
-      const orphanProcess = await this.#cleanupOrphanChild(record.active_child, taskId);
-      if (!taskInProgress && !latestInProgress) {
-        // A terminal task can still carry active_child when forced termination was unconfirmed.
-        // Clean the orphan and clear the record without rewriting the finalized task state.
-        const draft = structuredClone(record);
-        draft.active_child = null;
-        draft.updated_at = timestamp;
-        this.persistRecord(draft);
-        this.putRecord(draft);
-        this.retainTerminalEvents(taskId);
-        recovered.push({
-          task_id: taskId,
-          turn_id: latest?.turn_id ?? null,
-          action: "cleared_orphan_child",
-          status: lifecycle,
-          reason: "orphan_child_cleanup",
-          diagnostics: null,
-          orphan_process: orphanProcess
-        });
+      const hasActiveChild = raw.active_child != null;
+      if (!taskInProgress && !latestInProgress && !hasActiveChild) {
+        if (!record.owner && !record.recovery_owner) {
+          this.#unknown.delete(taskId);
+          if (this.#tasks.has(taskId)) this.#cacheRecord(record);
+        }
         continue;
       }
-      const draft = structuredClone(record);
-      const interruptedTurnIds = [];
-      let lastTurnReason = "conductor_restarted_while_running";
-      for (const turn of draft.turns) {
-        const phase = turn.phase ?? phaseFromState(turn.state);
-        const state = turn.state ?? stateFromPhase(phase);
-        if (TERMINAL_TURN_STATES.has(phase) || TERMINAL_TURN_STATES.has(state)) continue;
-        const legacyReason = "conductor_restarted_while_running";
-        turn.phase = "interrupted";
-        turn.state = "interrupted";
-        turn.outcome = "interrupted";
-        turn.prompt_delivered = "unknown";
-        turn.forced_cancel = null;
-        turn.reason = legacyReason;
-        turn.finished_at = timestamp;
-        turn.completed_at = timestamp;
-        turn.diagnostics = {
-          ...(isPlainObject(turn.diagnostics) ? turn.diagnostics : {}),
-          interrupted_reason: "host_restarted"
-        };
-        interruptedTurnIds.push(turn.turn_id);
-        lastTurnReason = legacyReason;
+      if (this.#recoveringTasks.has(taskId)) continue;
+      this.#recoveringTasks.add(taskId);
+      let recoveryFinished = false;
+      try {
+        if (record.recovery_owner && !sameOwner(record.recovery_owner, this.#owner) &&
+            await this.#observeOwner(record.recovery_owner) !== "gone") {
+          continue;
+        }
+        const owner = record.owner;
+        const state = await this.#observeOwner(owner);
+        if (state === "matching") {
+          this.#unknown.delete(taskId);
+          continue;
+        }
+        const orphanProcess = state === "gone" ? await this.#recoverChild(record) : false;
+        if (orphanProcess === false) {
+          this.#unknown.set(taskId, {
+            revision: record.revision,
+            owner: clone(record.owner),
+            recovery_owner: clone(record.recovery_owner),
+            committed: clone(record.committed)
+          });
+          this.#logger?.warn?.("task_owner_unknown", { task_id: taskId, count: 1 });
+          continue;
+        }
+        if (!taskInProgress && !latestInProgress) {
+          // A terminal task can still carry active_child when forced termination was unconfirmed.
+          // Clean the orphan and clear the record without rewriting the finalized task state.
+          const draft = structuredClone(record);
+          draft.active_child = null;
+          draft.updated_at = timestamp;
+          this.#finishRecovery(draft);
+          recoveryFinished = true;
+          recovered.push({
+            task_id: taskId,
+            turn_id: latest?.turn_id ?? null,
+            action: "cleared_orphan_child",
+            status: lifecycle,
+            reason: "orphan_child_cleanup",
+            diagnostics: null,
+            orphan_process: orphanProcess
+          });
+          continue;
+        }
+        const draft = structuredClone(record);
+        const interruptedTurnIds = [];
+        let lastTurnReason = "conductor_restarted_while_running";
+        for (const turn of draft.turns) {
+          const phase = turn.phase ?? phaseFromState(turn.state);
+          const state = turn.state ?? stateFromPhase(phase);
+          if (TERMINAL_TURN_STATES.has(phase) || TERMINAL_TURN_STATES.has(state)) continue;
+          const legacyReason = "conductor_restarted_while_running";
+          turn.phase = "interrupted";
+          turn.state = "interrupted";
+          turn.outcome = "interrupted";
+          turn.prompt_delivered = "unknown";
+          turn.forced_cancel = null;
+          turn.reason = legacyReason;
+          turn.finished_at = timestamp;
+          turn.completed_at = timestamp;
+          turn.diagnostics = {
+            ...(isPlainObject(turn.diagnostics) ? turn.diagnostics : {}),
+            interrupted_reason: "host_restarted",
+            ...(this.#requireDeliveryEvidence
+              ? {
+                  prompt_delivered: turn.diagnostics?.prompt_delivered === false
+                    ? false
+                    : (turn.diagnostics?.prompt_delivered === true &&
+                        ["turn.started", "session/prompt.result"].includes(turn.diagnostics?.delivery_evidence)
+                      ? true
+                      : "unknown"),
+                  retry_safe: turn.diagnostics?.prompt_delivered === false
+                }
+              : {})
+          };
+          if (this.#requireDeliveryEvidence) {
+            turn.prompt_delivered = turn.diagnostics.prompt_delivered;
+          }
+          interruptedTurnIds.push(turn.turn_id);
+          lastTurnReason = legacyReason;
+        }
+        draft.status = "interrupted";
+        draft.lifecycle_state = "interrupted";
+        draft.prompt_delivered = "unknown";
+        draft.active_child = null;
+        draft.active_turn_id = null;
+        draft.reopened_for_force_resume = false;
+        draft.updated_at = timestamp;
+        this.#finishRecovery(draft);
+        recoveryFinished = true;
+        recovered.push({
+          task_id: taskId,
+          turn_id: interruptedTurnIds[interruptedTurnIds.length - 1] ?? null,
+          action: "recovered_interrupted",
+          status: "interrupted",
+          reason: lastTurnReason,
+          diagnostics: { interrupted_reason: "host_restarted" },
+          orphan_process: orphanProcess
+        });
+      } catch (error) {
+        if (error.code !== "task_owner_conflict") throw error;
+        this.#logger?.warn?.("task_recovery_conflict", {
+          task_id: taskId,
+          reason: error.details?.reason ?? null,
+          count: 1
+        });
+        const latestDoc = this.#readTaskDocument(taskId);
+        if (latestDoc) this.#cacheRecord(this.#hydrateRecord(latestDoc));
+      } finally {
+        if (!recoveryFinished && record.recovery_owner && sameOwner(record.recovery_owner, this.#owner)) {
+          this.#releaseRecoveryClaim(record);
+        }
+        this.#recoveringTasks.delete(taskId);
       }
-      draft.status = "interrupted";
-      draft.lifecycle_state = "interrupted";
-      draft.prompt_delivered = "unknown";
-      draft.active_child = null;
-      draft.active_turn_id = null;
-      draft.reopened_for_force_resume = false;
-      draft.updated_at = timestamp;
-      this.persistRecord(draft);
-      this.putRecord(draft);
-      this.retainTerminalEvents(taskId);
-      recovered.push({
-        task_id: taskId,
-        turn_id: interruptedTurnIds[interruptedTurnIds.length - 1] ?? null,
-        action: "recovered_interrupted",
-        status: "interrupted",
-        reason: lastTurnReason,
-        diagnostics: { interrupted_reason: "host_restarted" },
-        orphan_process: orphanProcess
-      });
     }
     return { changed: recovered.length > 0, recovered };
   }

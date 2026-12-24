@@ -28,12 +28,17 @@
  */
 
 import path from "node:path";
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
+import { Buffer } from "node:buffer";
 import { createError, ERROR_CODES, isPlainObject } from "../errors.mjs";
 import { AcpError, asAcpError } from "./errors.mjs";
+import { terminateProcessTree } from "./process-tree.mjs";
 
 export const GEMINI_ACP_FLAG_VERSION = Object.freeze([0, 33, 0]);
 const DEFAULT_GEMINI_VERSION_TIMEOUT_MS = 2000;
+const MAX_VERSION_OUTPUT_BYTES = 64 * 1024;
+const GEMINI_VERSION_LINE_PATTERN = /^(?:(?:@google\/)?gemini(?:-cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?$/i;
+const CMD_ACP_TOKEN_PATTERN = /(^|[\s"'])--acp(?=$|[\s"'])/g;
 
 export function basenameToken(command) {
   if (typeof command !== "string" || command.trim() === "") return "";
@@ -47,17 +52,19 @@ export function isGeminiCommand(command) {
 
 export function parseGeminiVersion(output) {
   if (typeof output !== "string" || output.trim() === "") return null;
-  const line = output
+  const lines = output
     .split(/\r?\n/)
     .map((entry) => entry.trim())
-    .find((entry) => /\d+\.\d+\.\d+/.test(entry));
-  if (!line) return null;
-  const match = /(\d+)\.(\d+)\.(\d+)/.exec(line);
-  if (!match) return null;
-  return {
-    raw: `${match[1]}.${match[2]}.${match[3]}`,
-    parts: [Number(match[1]), Number(match[2]), Number(match[3])]
-  };
+    .filter((entry) => entry.length > 0);
+  for (const line of lines) {
+    const match = GEMINI_VERSION_LINE_PATTERN.exec(line);
+    if (!match) continue;
+    return {
+      raw: `${match[1]}.${match[2]}.${match[3]}`,
+      parts: [Number(match[1]), Number(match[2]), Number(match[3])]
+    };
+  }
+  return null;
 }
 
 export function compareVersionParts(left, right) {
@@ -70,33 +77,138 @@ export function compareVersionParts(left, right) {
   return 0;
 }
 
-function defaultReadCommandOutput(command, args, { env, cwd, timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS } = {}) {
+function defaultReadCommandOutput(
+  command,
+  args,
+  { env = process.env, cwd = process.cwd(), platform = process.platform, timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS, signal = null } = {}
+) {
+  if (signal?.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
-    try {
-      execFile(
-        command,
-        args,
-        {
-          cwd,
-          env,
-          shell: false,
-          windowsHide: true,
-          timeout: timeoutMs,
-          maxBuffer: 64 * 1024
-        },
-        (error, stdout, stderr) => {
-          if (error) {
-            const combined = `${typeof stdout === "string" ? stdout : ""}\n${typeof stderr === "string" ? stderr : ""}`.trim();
-            resolve(combined || null);
-            return;
-          }
-          const combined = `${typeof stdout === "string" ? stdout : ""}\n${typeof stderr === "string" ? stderr : ""}`.trim();
-          resolve(combined || null);
+    let settled = false;
+    let timedOut = false;
+    let aborted = false;
+    let overflowed = false;
+    let child = null;
+    let timer = null;
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+
+    const cleanupStreams = () => {
+      for (const stream of [child?.stdout, child?.stderr]) {
+        try {
+          if (stream && !stream.destroyed) stream.destroy();
+        } catch {
+          // Stream teardown is best effort.
         }
-      );
+      }
+    };
+
+    const killTree = () => {
+      if (!child || !Number.isInteger(child.pid) || child.pid <= 0) return;
+      void terminateProcessTree(child.pid, {
+        platform,
+        child,
+        processGroup: platform !== "win32",
+        confirmTimeoutMs: 500
+      }).catch(() => {});
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killTree();
+      cleanupStreams();
+      finish(null);
+    };
+
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      child = spawn(command, args, {
+        cwd,
+        env,
+        shell: false,
+        detached: platform !== "win32",
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true
+      });
     } catch {
-      resolve(null);
+      finish(null);
+      return;
     }
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      killTree();
+      cleanupStreams();
+      finish(null);
+    }, Math.max(1, timeoutMs));
+
+    const appendChunk = (target, chunk, currentBytes) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      if (currentBytes + buf.length > MAX_VERSION_OUTPUT_BYTES) {
+        overflowed = true;
+        killTree();
+        cleanupStreams();
+        finish(null);
+        return currentBytes;
+      }
+      target.push(buf);
+      return currentBytes + buf.length;
+    };
+
+    child.stdout?.on("data", (chunk) => {
+      stdoutBytes = appendChunk(stdoutChunks, chunk, stdoutBytes);
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderrBytes = appendChunk(stderrChunks, chunk, stderrBytes);
+    });
+    child.stdout?.on("error", () => {});
+    child.stderr?.on("error", () => {});
+    child.once("error", () => {
+      cleanupStreams();
+      finish(null);
+    });
+    child.once("close", (code, exitSignal) => {
+      if (timedOut || aborted || overflowed || code !== 0 || exitSignal !== null) {
+        finish(null);
+        return;
+      }
+      const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
+      const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+      finish(stdoutText || stderrText || null);
+    });
+  });
+}
+
+function raceOutputWithDeadline(promise, { timeoutMs, signal }) {
+  if (signal?.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    const onAbort = () => finish(null);
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => finish(null), Math.max(1, timeoutMs) + 250);
+    Promise.resolve(promise).then(
+      (value) => finish(typeof value === "string" ? value : null),
+      () => finish(null)
+    );
   });
 }
 
@@ -107,22 +219,30 @@ export async function resolveGeminiCommandArgs(
     readVersionOutput = null,
     versionCommand = command,
     versionPrefixArgs = [],
+    versionArgs = null,
     env = process.env,
     cwd = process.cwd(),
-    timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS
+    platform = process.platform,
+    timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS,
+    signal = null
   } = {}
 ) {
   const original = Array.isArray(args) ? [...args] : [];
-  if (!isGeminiCommand(command) || !original.includes("--acp")) {
+  if (!isGeminiCommand(command) || !original.includes("--acp") || signal?.aborted) {
     return { args: original, adapted: false, version: null, flag: null };
   }
+  const probeArgs = Array.isArray(versionArgs) ? [...versionArgs] : [...versionPrefixArgs, "--version"];
   let output = null;
   try {
-    output = typeof readVersionOutput === "function"
-      ? await readVersionOutput(versionCommand, [...versionPrefixArgs, "--version"], timeoutMs)
-      : await defaultReadCommandOutput(versionCommand, [...versionPrefixArgs, "--version"], { env, cwd, timeoutMs });
+    const rawPromise = typeof readVersionOutput === "function"
+      ? readVersionOutput(versionCommand, probeArgs, timeoutMs, { signal })
+      : defaultReadCommandOutput(versionCommand, probeArgs, { env, cwd, platform, timeoutMs, signal });
+    output = await raceOutputWithDeadline(rawPromise, { timeoutMs, signal });
   } catch {
     output = null;
+  }
+  if (signal?.aborted) {
+    return { args: original, adapted: false, version: null, flag: null };
   }
   const version = parseGeminiVersion(output);
   if (version && compareVersionParts(version.parts, GEMINI_ACP_FLAG_VERSION) < 0) {
@@ -141,31 +261,114 @@ export async function resolveGeminiCommandArgs(
   };
 }
 
-export async function adaptLaunchPlanForAcp(launchPlan, { cwd, env, readVersionOutput } = {}) {
-  if (!isPlainObject(launchPlan)) return { launchPlan, adaptation: null };
-  const logicalCommand = typeof launchPlan.command === "string" && launchPlan.command.length > 0
-    ? launchPlan.command
-    : (typeof launchPlan.spawnCommand === "string" ? launchPlan.spawnCommand : "");
+function resolveLogicalGeminiIdentity(launchPlan, agentId) {
+  const candidates = [
+    launchPlan?.command,
+    launchPlan?.resolvedPath,
+    launchPlan?.summary?.resolved_path,
+    agentId,
+    launchPlan?.spawnCommand
+  ];
+  for (const candidate of candidates) {
+    if (isGeminiCommand(candidate)) return candidate;
+  }
+  return null;
+}
+
+export async function adaptLaunchPlanForAcp(
+  launchPlan,
+  { agentId = null, cwd, env, platform = process.platform, readVersionOutput, signal = null, timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS } = {}
+) {
+  if (!isPlainObject(launchPlan) || signal?.aborted) return { launchPlan, adaptation: null };
+  const geminiIdentity = resolveLogicalGeminiIdentity(launchPlan, agentId);
+  if (!geminiIdentity) return { launchPlan, adaptation: null };
+
+  const shimType = typeof launchPlan.shimType === "string"
+    ? launchPlan.shimType
+    : (typeof launchPlan.summary?.shim_type === "string" ? launchPlan.summary.shim_type : "native");
   const hasSpawnArgs = Array.isArray(launchPlan.spawnArgs);
   const targetArgs = hasSpawnArgs
     ? launchPlan.spawnArgs
     : (Array.isArray(launchPlan.args) ? launchPlan.args : []);
-  if (!isGeminiCommand(logicalCommand) || !targetArgs.includes("--acp")) {
-    return { launchPlan, adaptation: null };
-  }
   const spawnCommand = typeof launchPlan.spawnCommand === "string" && launchPlan.spawnCommand.length > 0
     ? launchPlan.spawnCommand
-    : logicalCommand;
-  const versionPrefixArgs = launchPlan.shimType === "npm-node-shim" && hasSpawnArgs && launchPlan.spawnArgs.length > 0
-    ? [launchPlan.spawnArgs[0]]
-    : [];
+    : (typeof launchPlan.command === "string" ? launchPlan.command : "");
   const effectiveEnv = isPlainObject(launchPlan.env) ? launchPlan.env : (isPlainObject(env) ? env : process.env);
-  const resolved = await resolveGeminiCommandArgs(logicalCommand, targetArgs, {
+  const effectiveCwd = typeof launchPlan.cwd === "string" && launchPlan.cwd.length > 0 ? launchPlan.cwd : cwd;
+
+  if (shimType === "cmd-wrapper") {
+    const cmdIndex = hasSpawnArgs ? launchPlan.spawnArgs.length - 1 : -1;
+    const cmdLine = cmdIndex >= 0 && typeof launchPlan.spawnArgs[cmdIndex] === "string"
+      ? launchPlan.spawnArgs[cmdIndex]
+      : null;
+    if (!cmdLine || !CMD_ACP_TOKEN_PATTERN.test(cmdLine)) {
+      CMD_ACP_TOKEN_PATTERN.lastIndex = 0;
+      return { launchPlan, adaptation: null };
+    }
+    CMD_ACP_TOKEN_PATTERN.lastIndex = 0;
+    const resolvedExe = launchPlan.resolvedPath ?? launchPlan.summary?.resolved_path ?? geminiIdentity;
+    const versionCmdLine = `"\"${resolvedExe}\" --version"`;
+    const versionArgs = [...launchPlan.spawnArgs.slice(0, cmdIndex), versionCmdLine];
+    const resolved = await resolveGeminiCommandArgs(geminiIdentity, ["--acp"], {
+      readVersionOutput,
+      versionCommand: spawnCommand,
+      versionArgs,
+      env: effectiveEnv,
+      cwd: effectiveCwd,
+      platform,
+      timeoutMs,
+      signal
+    });
+    if (!resolved.adapted) {
+      return {
+        launchPlan,
+        adaptation: resolved.version ? { cli: "gemini", version: resolved.version, acp_flag: resolved.flag } : null
+      };
+    }
+    const rewrittenCmdLine = cmdLine.replace(CMD_ACP_TOKEN_PATTERN, "$1--experimental-acp");
+    const nextSpawnArgs = [...launchPlan.spawnArgs];
+    nextSpawnArgs[cmdIndex] = rewrittenCmdLine;
+    const nextPlan = {
+      ...launchPlan,
+      spawnArgs: nextSpawnArgs
+    };
+    if (Array.isArray(launchPlan.args)) {
+      nextPlan.args = launchPlan.args.map((arg) => (arg === "--acp" ? "--experimental-acp" : arg));
+    }
+    return {
+      launchPlan: nextPlan,
+      adaptation: {
+        cli: "gemini",
+        version: resolved.version,
+        acp_flag: resolved.flag,
+        rewritten_from: "--acp"
+      }
+    };
+  }
+
+  let prefixCount = 0;
+  if (shimType === "npm-node-shim" && hasSpawnArgs && launchPlan.spawnArgs.length > 0) {
+    prefixCount = 1;
+  } else if (shimType === "ps1-wrapper" && hasSpawnArgs) {
+    const fileIndex = launchPlan.spawnArgs.indexOf("-File");
+    if (fileIndex >= 0 && fileIndex + 1 < launchPlan.spawnArgs.length) {
+      prefixCount = fileIndex + 2;
+    }
+  }
+  const userArgs = targetArgs.slice(prefixCount);
+  if (!userArgs.includes("--acp")) {
+    return { launchPlan, adaptation: null };
+  }
+  const versionPrefixArgs = targetArgs.slice(0, prefixCount);
+  const resolved = await resolveGeminiCommandArgs(geminiIdentity, userArgs, {
     readVersionOutput,
     versionCommand: spawnCommand,
     versionPrefixArgs,
     env: effectiveEnv,
-    cwd: typeof launchPlan.cwd === "string" && launchPlan.cwd.length > 0 ? launchPlan.cwd : cwd
+    cwd: effectiveCwd,
+    platform,
+    timeoutMs,
+    signal
   });
   if (!resolved.adapted) {
     return {
@@ -173,9 +376,10 @@ export async function adaptLaunchPlanForAcp(launchPlan, { cwd, env, readVersionO
       adaptation: resolved.version ? { cli: "gemini", version: resolved.version, acp_flag: resolved.flag } : null
     };
   }
+  const combinedArgs = [...versionPrefixArgs, ...resolved.args];
   const nextPlan = {
     ...launchPlan,
-    ...(hasSpawnArgs ? { spawnArgs: resolved.args } : { args: resolved.args })
+    ...(hasSpawnArgs ? { spawnArgs: combinedArgs } : { args: combinedArgs })
   };
   if (Array.isArray(launchPlan.args)) {
     nextPlan.args = launchPlan.args.map((arg) => (arg === "--acp" ? "--experimental-acp" : arg));
@@ -422,7 +626,19 @@ export function createSessionConfigState() {
 export function applySessionConfigResponse(state, response) {
   if (!state || !isPlainObject(response)) return state;
   const configOptions = normalizeConfigOptions(response.configOptions ?? response.config_options);
-  if (configOptions !== null) state.configOptions = configOptions;
+  if (configOptions !== null) {
+    state.configOptions = configOptions;
+    // Keep legacyModes synchronized when a response refreshes configOptions without a modes block.
+    if (!isPlainObject(response.modes) && state.legacyModes) {
+      const modeOpt = findConfigOption(state, { category: "mode", id: "mode" });
+      if (modeOpt?.currentValue) {
+        state.legacyModes.currentModeId = modeOpt.currentValue;
+        if (!state.legacyModes.availableModeIds.includes(modeOpt.currentValue)) {
+          state.legacyModes.availableModeIds.unshift(modeOpt.currentValue);
+        }
+      }
+    }
+  }
   const legacyModes = normalizeLegacyModes(response.modes);
   if (legacyModes !== null) state.legacyModes = legacyModes;
   const legacyModels = normalizeLegacyModels(response.models);
@@ -436,7 +652,13 @@ export function applySessionConfigUpdate(state, normalizedEvent) {
     const configOptions = normalizeConfigOptions(
       normalizedEvent.payload.configOptions ?? normalizedEvent.payload.config_options
     );
-    if (configOptions !== null) state.configOptions = configOptions;
+    if (configOptions !== null) {
+      state.configOptions = configOptions;
+      if (state.legacyModes) {
+        const modeOpt = findConfigOption(state, { category: "mode", id: "mode" });
+        if (modeOpt?.currentValue) state.legacyModes.currentModeId = modeOpt.currentValue;
+      }
+    }
   } else if (normalizedEvent.type === "current_mode_update") {
     const currentModeId = normalizeNonEmptyString(
       normalizedEvent.payload.currentModeId ?? normalizedEvent.payload.modeId ?? normalizedEvent.payload.current_mode_id
@@ -445,6 +667,8 @@ export function applySessionConfigUpdate(state, normalizedEvent) {
       const existing = state.legacyModes?.availableModeIds ?? [];
       const availableModeIds = existing.includes(currentModeId) ? [...existing] : [currentModeId, ...existing];
       state.legacyModes = { currentModeId, availableModeIds };
+      const modeOpt = findConfigOption(state, { category: "mode", id: "mode" });
+      if (modeOpt) modeOpt.currentValue = currentModeId;
     }
   }
   return state;
@@ -504,13 +728,13 @@ export function getModeConfigMeta(state) {
     seen.add(id);
     available.push(id);
   };
-  if (legacy) {
-    for (const id of legacy.availableModeIds) add(id);
-  }
   if (option) {
     for (const id of option.values) add(id);
   }
-  const currentModeId = legacy?.currentModeId ?? option?.currentValue ?? null;
+  if (legacy) {
+    for (const id of legacy.availableModeIds) add(id);
+  }
+  const currentModeId = option?.currentValue ?? legacy?.currentModeId ?? null;
   const advertised = Boolean(legacy || option);
   return {
     advertised,
@@ -626,8 +850,8 @@ function matchBuiltinAdapterId(value) {
   return null;
 }
 
-export function resolveAcpAgentAdapter({ agentId = null, profileId = null, command = null, agentInfo = null } = {}) {
-  for (const candidate of [agentId, profileId, command, agentInfo?.name]) {
+export function resolveAcpAgentAdapter({ agentId = null, profileId = null, command = null, resolvedPath = null, agentInfo = null } = {}) {
+  for (const candidate of [agentId, profileId, command, resolvedPath, agentInfo?.name]) {
     const matched = matchBuiltinAdapterId(candidate);
     if (matched) return ADAPTERS[matched];
   }

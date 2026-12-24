@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { createError, ERROR_CODES, isPlainObject } from "../errors.mjs";
 import { createLogger, redactText } from "../log.mjs";
+import { collectEnvSecrets, watchProcess } from "./process-diagnostics.mjs";
 import { AcpError } from "../acp/errors.mjs";
 import { terminateProcessTree } from "../acp/process-tree.mjs";
 import { resolveCommandLaunch } from "../exec-resolve.mjs";
@@ -16,6 +17,16 @@ import { CodexTurnState } from "./codex-turn.mjs";
 
 const MAX_STDERR_CHARS = 8192;
 const MAX_STDERR_SUMMARY_CHARS = 2048;
+const CODEX_ACTIVITY_EVENTS = new Set([
+  "thread.started",
+  "turn.started",
+  "turn.completed",
+  "turn.failed",
+  "error",
+  "item.started",
+  "item.updated",
+  "item.completed"
+]);
 function driverError(code, message, details = {}) {
   return new AcpError(createError(code, message, { retryable: false, details }));
 }
@@ -123,9 +134,9 @@ function quoteCmdArgument(value) {
   return '"' + text + '"';
 }
 
-function stderrSummary(run) {
+function stderrSummary(run, secrets = []) {
   if (!run.stderrBuffer) return "";
-  return clipChars(redactText(run.stderrBuffer).trim(), MAX_STDERR_SUMMARY_CHARS);
+  return clipChars(redactText(run.stderrBuffer, secrets).trim(), MAX_STDERR_SUMMARY_CHARS);
 }
 
 function waitForExit(child, timeoutMs) {
@@ -239,7 +250,34 @@ export class CodexDriver {
     this._closed = false;
   }
 
-  async runTurn({
+  async runTurn(options = {}) {
+    const diagnostics = { phase: "spawn", method: "codex exec", prompt_delivered: false };
+    const context = { diagnostics, collectSummary: null };
+    try {
+      options.onProgress?.({ ...diagnostics });
+      return await this._runTurn(options, context);
+    } catch (error) {
+      if (context.collectSummary) {
+        const summaryInfo = await context.collectSummary();
+        Object.assign(diagnostics, summaryInfo);
+        if (error instanceof AcpError) {
+          if (error.details.exit_code === undefined || error.details.exit_code === null) {
+            error.details.exit_code = summaryInfo.exit_code;
+          }
+          if (error.details.signal === undefined || error.details.signal === null) {
+            error.details.signal = summaryInfo.signal;
+          }
+          if (typeof error.details.stderr_summary !== "string" || error.details.stderr_summary.length === 0) {
+            error.details.stderr_summary = summaryInfo.stderr_summary?.text ?? "";
+          }
+        }
+      }
+      error.diagnostics = diagnostics;
+      throw error;
+    }
+  }
+
+  async _runTurn({
     cwd,
     promptBlocks,
     externalSessionId = null,
@@ -250,8 +288,9 @@ export class CodexDriver {
     onChildSpawned,
     onSessionId,
     onSessionUpdate,
+    onProgress,
     onPermissionRequest
-  } = {}) {
+  }, context) {
     void mcpServers;
     void onPermissionRequest;
     if (this._closed) {
@@ -281,7 +320,7 @@ export class CodexDriver {
     }
     const blocks = normalizePromptBlocks(promptBlocks, { image: false, embeddedContext: false });
     const promptText = flattenPromptBlocksToText(blocks);
-    const diagnostics = {};
+    const { diagnostics } = context;
     if (normalizedMode === "on-request") {
       diagnostics.permission_mode_fallback = CODEX_ON_REQUEST_FALLBACK_DIAGNOSTIC;
     }
@@ -320,6 +359,10 @@ export class CodexDriver {
         os_error: typeof error?.code === "string" ? error.code : null
       });
     }
+    // Write observation adapted from acpx src/acp/observed-stream.ts (see ../acp/acpx-LICENSE.txt).
+    const envSecrets = collectEnvSecrets(env);
+    const watcher = watchProcess(child, { secrets: envSecrets });
+    context.collectSummary = () => watcher.collectSummary();
     if (!child || !child.stdin || !child.stdout || !child.stderr) {
       try {
         if (child && typeof child.kill === "function") child.kill();
@@ -366,6 +409,11 @@ export class CodexDriver {
       }
     };
     run.emitUpdate = emitUpdate;
+    const settleReject = (error) => {
+      if (run.settled) return;
+      run.settled = true;
+      run.rejectResult(error);
+    };
     run.turn = new CodexTurnState(resumed ? externalSessionId : null, emitUpdate, (id) => {
       try {
         onSessionId?.(id);
@@ -374,15 +422,26 @@ export class CodexDriver {
           error_code: typeof error?.code === "string" ? error.code : null
         });
       }
-    });
+    }, envSecrets);
     diagnostics.warnings = run.turn.warnings;
     const lines = new CodexLines((line) => {
-      if (run.settled || run.cancelRequested) return;
+      if (run.settled || run.cancelRequested || diagnostics.phase !== "execute") return;
       let event;
       try {
         event = JSON.parse(line);
       } catch {
         return;
+      }
+      if (!isPlainObject(event) || typeof event.type !== "string") return;
+      if (CODEX_ACTIVITY_EVENTS.has(event.type)) {
+        const confirmed = event.type === "turn.started" && diagnostics.prompt_delivered !== true;
+        if (confirmed) diagnostics.prompt_delivered = true;
+        try {
+          onProgress?.(confirmed ? { activity: true, prompt_delivered: true } : { activity: true });
+        } catch (error) {
+          settleReject(error);
+          return;
+        }
       }
       run.turn.apply(event);
       if (run.turn.failure || run.turn.completed) startDrainTimer();
@@ -398,7 +457,7 @@ export class CodexDriver {
       run.settled = true;
       const message = reason === "message_too_large" ? error.message : "Failed to read Codex output.";
       run.rejectResult(driverError(ERROR_CODES.AGENT_ERROR, message, {
-        phase: "turn_running", reason, stderr_summary: stderrSummary(run)
+        phase: "turn_running", reason, stderr_summary: stderrSummary(run, envSecrets)
       }));
       void this.close();
     };
@@ -460,7 +519,7 @@ export class CodexDriver {
           timeout_ms: this._drainTimeoutMs,
           exit_code: code,
           signal,
-          stderr_summary: stderrSummary(run),
+          stderr_summary: stderrSummary(run, envSecrets),
           warnings: run.turn.warnings
         }));
       }, this._drainTimeoutMs);
@@ -479,7 +538,7 @@ export class CodexDriver {
     });
     const finishTurn = (code, signal) => {
       if (run.settled || run.cancelRequested) return;
-      const summary = stderrSummary(run);
+      const summary = stderrSummary(run, envSecrets);
       const outcome = run.turn.finalize(code, signal, summary, run.stderrBuffer);
       if (run.settled || run.cancelRequested) return;
       run.settled = true;
@@ -494,9 +553,13 @@ export class CodexDriver {
         });
         return;
       }
-      const { message, auth, processExit } = outcome;
+      const { message, rawMessage, auth, processExit } = outcome;
       const errorCode = auth ? ERROR_CODES.AUTH_REQUIRED : processExit ? "agent_process_exited" : ERROR_CODES.AGENT_ERROR;
-      emitUpdate({ type: auth ? "auth_required" : "agent_error", payload: { message }, unknown: false });
+      emitUpdate({
+        type: auth ? "auth_required" : "agent_error",
+        payload: { message: auth ? message : (rawMessage ?? message) },
+        unknown: false
+      });
       run.rejectResult(driverError(errorCode, message, {
         phase: "turn_running",
         reason: auth ? "auth_required" : processExit ? "process_exited" :
@@ -527,10 +590,30 @@ export class CodexDriver {
         }
       }
     }
-    try {
-      child.stdin.end(promptText, "utf8");
-    } catch {
-      // Exit handling reports a structured failure if the process cannot receive stdin.
+    if (run.pid !== null && !run.cancelRequested && !this._closed) {
+      diagnostics.phase = "write";
+      try {
+        onProgress?.({ phase: "write", prompt_delivered: "unknown" });
+        if (run.cancelRequested || this._closed || !child.stdin.writable) {
+          onProgress?.({ prompt_delivered: false });
+          if (!run.cancelRequested && !this._closed) {
+            settleReject(driverError("agent_process_exited", "Codex stdin closed before writing.", {
+              phase: "write", reason: "stdin_closed"
+            }));
+          }
+        } else {
+          diagnostics.prompt_delivered = "unknown";
+          child.stdin.end(promptText, "utf8");
+          diagnostics.phase = "execute";
+          onProgress?.({ phase: "execute" });
+        }
+      } catch (error) {
+        if (diagnostics.phase === "write" && diagnostics.prompt_delivered === "unknown") {
+          diagnostics.prompt_delivered = false;
+          onProgress?.({ prompt_delivered: false });
+        }
+        settleReject(error);
+      }
     }
     return resultPromise.finally(() => {
       clearTimeout(drainTimer);
@@ -601,8 +684,7 @@ export class CodexDriver {
             phase: "cancelling",
             reason: "termination_unconfirmed",
             exit_code: run.exitInfo?.code ?? null,
-            signal: run.exitInfo?.signal ?? null,
-            stderr_summary: stderrSummary(run)
+            signal: run.exitInfo?.signal ?? null
           }
         ));
       }
@@ -653,8 +735,7 @@ export class CodexDriver {
             phase: "closing",
             reason: "driver_closed",
             exit_code: run.exitInfo?.code ?? null,
-            signal: run.exitInfo?.signal ?? null,
-            stderr_summary: stderrSummary(run)
+            signal: run.exitInfo?.signal ?? null
           }
         ));
       }
