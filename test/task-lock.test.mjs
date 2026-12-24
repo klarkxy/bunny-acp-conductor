@@ -79,3 +79,72 @@ test("concurrent processes recover a crashed holder and serialize increments", a
   assert.equal(fs.readFileSync(file, "utf8"), "4");
   assert.deepEqual(fs.readdirSync(path.dirname(file)), ["task.json"]);
 });
+
+test("crashed reclaim markers with dead owners are recovered while corrupt markers stay busy", (t) => {
+  const file = taskFile(t);
+  const lock = file + ".lock";
+  const deadHolder = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+  const deadReclaimer = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+  assert.ok(Number.isInteger(deadHolder.pid) && deadHolder.pid > 0);
+  assert.ok(Number.isInteger(deadReclaimer.pid) && deadReclaimer.pid > 0);
+  const lockToken = randomUUID();
+  fs.writeFileSync(lock, JSON.stringify({
+    instance_id: randomUUID(),
+    pid: deadHolder.pid,
+    process_started_at: null,
+    token: lockToken,
+    created_at: new Date().toISOString()
+  }));
+  const marker = `${lock}.reclaim.${lockToken}`;
+  fs.writeFileSync(marker, JSON.stringify({
+    instance_id: randomUUID(),
+    pid: deadReclaimer.pid,
+    process_started_at: null,
+    token: randomUUID(),
+    created_at: new Date().toISOString()
+  }));
+
+  assert.equal(withTaskLock(file, owner, () => "recovered"), "recovered");
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), []);
+
+  // An unreadable or empty reclaim marker cannot prove its creator exited and must keep writes blocked.
+  const lockToken2 = randomUUID();
+  fs.writeFileSync(lock, JSON.stringify({
+    instance_id: randomUUID(),
+    pid: deadHolder.pid,
+    process_started_at: null,
+    token: lockToken2,
+    created_at: new Date().toISOString()
+  }));
+  fs.writeFileSync(`${lock}.reclaim.${lockToken2}`, "");
+  assert.throws(() => withTaskLock(file, owner, assert.fail), (e) =>
+    e instanceof StoreError && e.code === "task_owner_conflict" && e.details.reason === "lock_busy");
+});
+
+test("release I/O errors retry transient unlink failures and never mask callback results or errors", (t) => {
+  const file = taskFile(t);
+  const lock = file + ".lock";
+  const origUnlink = fs.unlinkSync;
+  let releaseAttempts = 0;
+  t.mock.method(fs, "unlinkSync", (target) => {
+    if (target === lock && releaseAttempts++ === 0) {
+      throw Object.assign(new Error("transient EPERM"), { code: "EPERM" });
+    }
+    return origUnlink(target);
+  });
+  assert.equal(withTaskLock(file, owner, () => "ok-after-retry"), "ok-after-retry");
+  assert.equal(releaseAttempts, 2);
+  assert.equal(fs.existsSync(lock), false);
+
+  // Persistent release failure must preserve both callback return values and callback errors.
+  t.mock.restoreAll();
+  const persistentFailure = new Error("callback boom");
+  t.mock.method(fs, "unlinkSync", (target) => {
+    if (target === lock) throw Object.assign(new Error("permanent EPERM"), { code: "EPERM" });
+    return origUnlink(target);
+  });
+  assert.equal(withTaskLock(file, owner, () => "committed"), "committed");
+  origUnlink(lock);
+  assert.throws(() => withTaskLock(file, owner, () => { throw persistentFailure; }), (e) => e === persistentFailure);
+  origUnlink(lock);
+});

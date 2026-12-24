@@ -39,6 +39,15 @@ test("missing and malformed creation times preserve uncertain custody", async ()
   }
 });
 
+test("missing creation time still confirms absence on ESRCH while malformed values stay unknown", async () => {
+  const dead = { isAlive: () => false, getStartTime: () => assert.fail("must not query dead pid") };
+  assert.equal(await observeProcessIncarnation({ ...identity, process_started_at: null }, dead), "gone");
+  assert.equal(await observeProcessIncarnation({ ...identity, process_started_at: undefined }, dead), "gone");
+  for (const malformed of ["", "invalid", "2026-02-30T10:00:01Z"]) {
+    assert.equal(await observeProcessIncarnation({ ...identity, process_started_at: malformed }, dead), "unknown");
+  }
+});
+
 test("invalid PID input launches no helper", async (t) => {
   const isAlive = t.mock.fn(() => false);
   for (const pid of [0, -1, Number.NaN, Infinity, 1.5]) {

@@ -995,7 +995,10 @@ test("legacy, EPERM, timeout and incomplete child identity leave tracking intact
     writeJsonAtomic(file, doc);
     const processProbe = {
       timeoutMs: 15,
-      isAlive(pid) { assert.equal(pid, process.pid); return true; },
+      isAlive(pid) {
+        assert.ok(pid === process.pid || (reason === "missing child time" && pid === 123));
+        return true;
+      },
       getStartTime() {
         if (reason === "denied") throw Object.assign(new Error(), { code: "EPERM" });
         if (reason === "timeout") return new Promise(() => {});
@@ -1073,4 +1076,203 @@ test("an exited local child releases terminal ownership without losing event cur
   const released = await store.releaseExitedChild(doc);
   assert.equal(released.active_child, null);
   assert.equal(released.owner, null);
+});
+
+test("unknown tasks become writable once another instance recovers them to a released terminal state", async (t) => {
+  const dataDir = tempDir(t);
+  const file = getDataPaths(dataDir).taskFile("reconcile_unknown");
+  const doc = makeStoredTaskDocument("reconcile_unknown", { state: "running" });
+  doc.owner = departedOwner;
+  doc.active_child = { pid: 2123456789, started_at: doc.created_at, process_started_at: doc.created_at, command: "agent" };
+  writeJsonAtomic(file, doc);
+
+  const b = new TaskStore({
+    dataDir,
+    processProbe: {
+      timeoutMs: 15,
+      isAlive: () => true,
+      getStartTime: (pid) => pid === departedOwner.pid ? doc.created_at : new Promise(() => {})
+    }
+  });
+  assert.equal((await b.open()).changed, false);
+  // Cached record on B is blocked with task_owner_unknown while disk still has the unrecovered task.
+  assert.throws(() => b.clearActiveChild("reconcile_unknown"), { code: "task_owner_unknown" });
+
+  // Instance C observes the child gone and recovers the task to released terminal state.
+  const c = new TaskStore({
+    dataDir,
+    processProbe: {
+      isAlive: (pid) => pid === departedOwner.pid,
+      getStartTime: () => doc.created_at
+    }
+  });
+  assert.equal((await c.open()).changed, true);
+  assert.equal(c.requireRecord("reconcile_unknown").lifecycle_state, "interrupted");
+  assert.equal(c.requireRecord("reconcile_unknown").owner, null);
+
+  // B now reconciles against disk without needing a restart.
+  const refreshed = b.requireRecord("reconcile_unknown");
+  assert.equal(refreshed.lifecycle_state, "interrupted");
+  assert.equal(refreshed.owner, null);
+  const reopened = b.reopenTaskForForceResume("reconcile_unknown");
+  assert.equal(reopened.task_id, "reconcile_unknown");
+  await b.close();
+  await c.close();
+});
+
+test("closing and reopening a store in the same process recovers the closed instance's active tasks", async (t) => {
+  const dataDir = tempDir(t);
+  const a = await openStore({ dataDir });
+  const created = await a.createTask({
+    agent_profile_id: "opencode",
+    cwd: dataDir,
+    prompt_sha256: sha("f"),
+    prompt_bytes: 4,
+    prompt_summary: "work"
+  });
+  await a.transitionTask({ task_id: created.task.task_id, to: "starting" });
+  await a.close();
+
+  const b = await openStore({ dataDir });
+  try {
+    assert.equal(b.getTask(created.task.task_id).status, "interrupted");
+    const updated = await b.updateTask(created.task.task_id, { last_error: null });
+    assert.equal(updated.task_id, created.task.task_id);
+  } finally {
+    await b.close();
+  }
+});
+
+test("self-PID reuse clears stale active_child without signaling self", async (t) => {
+  const dataDir = tempDir(t);
+  const file = getDataPaths(dataDir).taskFile("self_pid_reuse");
+  const doc = makeStoredTaskDocument("self_pid_reuse", { state: "running" });
+  doc.owner = departedOwner;
+  doc.active_child = {
+    pid: process.pid,
+    started_at: "2000-01-01T00:00:00.000Z",
+    process_started_at: "2000-01-01T00:00:00.000Z",
+    command: "old-agent"
+  };
+  writeJsonAtomic(file, doc);
+
+  const store = new TaskStore({ dataDir });
+  const report = await store.open();
+  try {
+    assert.equal(report.changed, true);
+    assert.equal(store.requireRecord("self_pid_reuse").lifecycle_state, "interrupted");
+    assert.equal(store.requireRecord("self_pid_reuse").active_child, null);
+  } finally {
+    await store.close();
+  }
+});
+
+test("TaskStore retries missing own start time, refuses unverifiable owner stamps and recovers dead null-time recovery_owner", async (t) => {
+  const dataDir = tempDir(t);
+  const realStart = "2026-12-20T00:00:00.000Z";
+  let ownCalls = 0;
+  const retryStore = new TaskStore({
+    dataDir,
+    processProbe: {
+      isAlive: () => true,
+      getStartTime: () => realStart,
+      ownStartTime: () => (++ownCalls === 1 ? null : realStart)
+    }
+  });
+  await retryStore.open();
+  const doc = makeStoredTaskDocument("retry_own", { state: "running" });
+  retryStore.persistRecord(doc);
+  assert.equal(doc.owner.process_started_at, realStart);
+  await retryStore.close();
+
+  const brokenStore = new TaskStore({
+    dataDir,
+    processProbe: {
+      isAlive: () => true,
+      getStartTime: () => null,
+      ownStartTime: () => null
+    }
+  });
+  await brokenStore.open({ recover: false });
+  assert.throws(
+    () => brokenStore.persistRecord(makeStoredTaskDocument("no_own_time", { state: "running" })),
+    { code: "task_owner_unknown" }
+  );
+  await brokenStore.close();
+
+  // A historical recovery_owner missing process_started_at is still recoverable once its PID is gone (ESRCH).
+  const file = getDataPaths(dataDir).taskFile("dead_null_claim");
+  const stuck = makeStoredTaskDocument("dead_null_claim", { state: "running" });
+  stuck.owner = departedOwner;
+  stuck.recovery_owner = { instance_id: "crashed-null-claimer", pid: 2123456789, process_started_at: null };
+  writeJsonAtomic(file, stuck);
+  const cleaner = new TaskStore({
+    dataDir,
+    processProbe: {
+      isAlive: (pid) => pid === departedOwner.pid,
+      getStartTime: () => realStart,
+      ownStartTime: () => realStart
+    }
+  });
+  const report = await cleaner.open();
+  assert.equal(report.changed, true);
+  assert.equal(cleaner.requireRecord("dead_null_claim").lifecycle_state, "interrupted");
+  assert.equal(cleaner.requireRecord("dead_null_claim").recovery_owner, null);
+  await cleaner.close();
+});
+
+test("finishRecovery lock contention releases or self-heals leaked recovery_owner in the same process", async (t) => {
+  const dataDir = tempDir(t);
+  const file = getDataPaths(dataDir).taskFile("finish_conflict");
+  const lockFile = file + ".lock";
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+  t.after(() => {
+    if (Number.isInteger(child.pid) && isProcessAlive(child.pid)) {
+      try { process.kill(child.pid, "SIGKILL"); } catch { /* ignore */ }
+    }
+  });
+  const pid = await waitFor(() => (Number.isInteger(child.pid) && isProcessAlive(child.pid) ? child.pid : null), {
+    description: "child pid"
+  });
+  const childStart = await waitFor(() => getProcessStartTimeAsync(pid), {
+    timeoutMs: 6000,
+    description: "child start time"
+  });
+  const doc = makeStoredTaskDocument("finish_conflict", { state: "running" });
+  doc.owner = departedOwner;
+  doc.active_child = { pid, started_at: childStart, process_started_at: childStart, command: process.execPath };
+  writeJsonAtomic(file, doc);
+
+  const logs = [];
+  const logger = createLogger({ stream: { write(chunk) { logs.push(String(chunk)); return true; } } });
+  let childChecks = 0;
+  const store = new TaskStore({
+    dataDir,
+    logger,
+    processProbe: {
+      isAlive: (targetPid) => {
+        const aliveNow = isProcessAlive(targetPid);
+        // Once termination is confirmed, inject an unreadable lock file to force finishRecovery to hit lock_busy.
+        if (targetPid === pid && !aliveNow && childChecks++ === 0) {
+          fs.writeFileSync(lockFile, "{");
+        }
+        return aliveNow;
+      },
+      getStartTime: async (targetPid) => {
+        if (targetPid === departedOwner.pid) return "2026-12-20T00:00:00.000Z";
+        return getProcessStartTimeAsync(targetPid);
+      }
+    }
+  });
+  // First recovery kills child, then hits lock_busy on #finishRecovery (and on rollback while the corrupt lock exists).
+  assert.equal((await store.open()).changed, false);
+  assert.ok(logs.join("").includes("task_recovery_conflict"), logs.join(""));
+  // Even with our own recovery_owner left on disk, clearing the bad lock lets the same instance self-heal without restart.
+  fs.unlinkSync(lockFile);
+  const retry = await store.recoverInterruptedTasks();
+  assert.equal(retry.changed, true);
+  assert.equal(store.requireRecord("finish_conflict").lifecycle_state, "interrupted");
+  assert.equal(store.requireRecord("finish_conflict").recovery_owner, null);
+  assert.equal(store.requireRecord("finish_conflict").owner, null);
+  await store.close();
 });

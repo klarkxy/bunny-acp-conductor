@@ -673,4 +673,74 @@ test("dispatch and inspect retain local output when both terminal commits fail",
   assert.equal(history.tasks[0].state, "failed");
   assert.equal(history.tasks[0].last_error.code, "task_persist_failed");
   assert.equal(fs.readFileSync(path.join(dataDir, "tasks", sent.task_id + ".json"), "utf8"), before);
+
+  // acp_cancel must recognize the uncommitted local terminal state rather than throwing task_owner_unknown.
+  const cancelled = await runtime.handlers.acp_cancel({ task_id: sent.task_id });
+  assert.equal(cancelled.ok, true);
+  assert.equal(cancelled.accepted, false);
+  assert.equal(cancelled.already_terminal, true);
+  assert.equal(cancelled.state, "failed");
+
+  // Once disk writes recover, follow-up dispatch must not be stuck on task_busy.
+  t.mock.restoreAll();
+  const resumed = await runtime.handlers.acp_dispatch({
+    task_id: sent.task_id,
+    prompt: "follow up after persist recovery",
+    wait_ms: 8000
+  });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.state, "completed");
+  assert.notEqual(resumed.turn_id, sent.turn_id);
+});
+
+test("v2 child identity capture retries transient null, falls back to probe and persists after finalize", async (t) => {
+  const dataDir = tempDir(t);
+  const childBirth = "2026-12-20T01:02:03.456Z";
+  let captureCalls = 0;
+  let releaseLateCapture = null;
+  const runtime = createConductorRuntime({
+    dataDir,
+    logger: silentLogger,
+    childIdentityRetryDelayMs: 5,
+    processProbe: {
+      timeoutMs: 80,
+      isAlive: () => true,
+      getStartTime: () => null
+    },
+    processStartTimeAsync: async () => {
+      captureCalls += 1;
+      if (captureCalls === 1) return null;
+      if (captureCalls === 2) {
+        return new Promise((resolve) => {
+          releaseLateCapture = () => resolve(childBirth);
+        });
+      }
+      return null;
+    }
+  });
+  t.after(() => runtime.close());
+  const sent = await runtime.handlers.acp_dispatch({
+    command: process.execPath,
+    args: [FAKE_AGENT, "--scenario", "normal"],
+    driver: "acp",
+    cwd: dataDir,
+    prompt: "hello",
+    wait_ms: 8000
+  });
+  assert.equal(sent.state, "completed");
+  const taskFile = path.join(dataDir, "tasks", sent.task_id + ".json");
+  const beforeLate = JSON.parse(fs.readFileSync(taskFile, "utf8"));
+  assert.ok(beforeLate.active_child, "unconfirmed child stays tracked on terminal record");
+  assert.equal(beforeLate.active_child.process_started_at, null);
+  assert.ok(typeof releaseLateCapture === "function", "retry capture should be pending");
+  releaseLateCapture();
+
+  const deadline = Date.now() + 2000;
+  let afterLate = beforeLate;
+  while (Date.now() < deadline) {
+    afterLate = JSON.parse(fs.readFileSync(taskFile, "utf8"));
+    if (afterLate.active_child?.process_started_at === childBirth) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(afterLate.active_child.process_started_at, childBirth);
 });

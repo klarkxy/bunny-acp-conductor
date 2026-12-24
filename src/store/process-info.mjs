@@ -60,7 +60,7 @@ function windowsStartTime(pid) {
     const command = `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.StartTime.ToUniversalTime().ToString("o")`;
     const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
       encoding: "utf8",
-      timeout: 4000,
+      timeout: 8000,
       windowsHide: true
     });
     if (result.status !== 0 || !result.stdout) return null;
@@ -153,12 +153,17 @@ function creationTime(value) {
   return value.slice(0, 19) + value.slice(20, -1).padEnd(9, "0");
 }
 
+export function isValidProcessStartTime(value) {
+  return creationTime(value) !== null;
+}
+
 // Adapted from openclaw/acpx src/process-identity.ts @ efc2088abc49b0cb4fb867b4df9707b5ce90f72e.
 export async function observeProcessIncarnation(identity, probe = createDefaultProcessProbe()) {
   const pid = identity?.pid;
   if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return "unknown";
-  const expected = creationTime(identity.process_started_at);
-  if (!expected) return "unknown";
+  const hasStartTime = identity.process_started_at !== null && identity.process_started_at !== undefined;
+  const expected = hasStartTime ? creationTime(identity.process_started_at) : null;
+  if (hasStartTime && !expected) return "unknown";
 
   const timeoutMs = Number.isFinite(probe.timeoutMs) && probe.timeoutMs > 0 ? probe.timeoutMs : 4000;
   let timer;
@@ -169,7 +174,7 @@ export async function observeProcessIncarnation(identity, probe = createDefaultP
     // The legacy boolean API treats EPERM as alive. Here only ESRCH proves absence.
     const alive = await Promise.race([probe.isAlive === isProcessAlive ? probeLiveness(pid) : probe.isAlive(pid), timeout]);
     if (alive === false) return "gone";
-    if (alive !== true) return "unknown";
+    if (alive !== true || !expected) return "unknown";
     const query = probe.getStartTime === getProcessStartTime
       ? getProcessStartTimeAsync(pid, { timeoutMs })
       : probe.getStartTime(pid);

@@ -76,26 +76,91 @@ function linkExclusive(source, target) {
   }
 }
 
-function reclaimTaskLock(lockPath, candidate) {
-  const observed = readTaskLock(lockPath);
-  if (typeof observed?.token !== "string" || !/^[a-f0-9-]{36}$/.test(observed.token) ||
-      !Number.isInteger(observed.pid) || observed.pid <= 0 || observed.pid > 0x7fffffff ||
-      typeof observed.instance_id !== "string" || !observed.instance_id) return;
+const TRANSIENT_FS_ERRORS = new Set(["EPERM", "EACCES", "EBUSY"]);
+const MAX_RECLAIM_DEPTH = 4;
+
+function isValidTaskLockOwner(observed) {
+  return Boolean(
+    observed &&
+    typeof observed.token === "string" &&
+    /^[a-f0-9-]{36}$/.test(observed.token) &&
+    Number.isInteger(observed.pid) && observed.pid > 0 && observed.pid <= 0x7fffffff &&
+    typeof observed.instance_id === "string" && observed.instance_id.length > 0
+  );
+}
+
+function isConfirmedDeadPid(pid) {
   try {
-    process.kill(observed.pid, 0);
-    return;
+    process.kill(pid, 0);
+    return false;
   } catch (error) {
-    if (error.code !== "ESRCH") return;
+    return error?.code === "ESRCH";
   }
+}
+
+function unlinkOwnedLockBestEffort(filePath, expectedToken, wait) {
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      if (readTaskLock(filePath)?.token !== expectedToken) return true;
+      fs.unlinkSync(filePath);
+      return true;
+    } catch (error) {
+      if (error?.code === "ENOENT") return true;
+      if (!TRANSIENT_FS_ERRORS.has(error?.code) || attempt === 3) return false;
+      Atomics.wait(wait, 0, 0, 2 << attempt);
+    }
+  }
+  return false;
+}
+
+function reclaimTaskLock(targetPath, lockPath, candidate, candidateToken, wait, depth = 0) {
+  if (depth > MAX_RECLAIM_DEPTH) return false;
+  let observed;
+  try {
+    observed = readTaskLock(targetPath);
+  } catch (error) {
+    if (TRANSIENT_FS_ERRORS.has(error?.code)) return false;
+    throw error;
+  }
+  if (!isValidTaskLockOwner(observed) || !isConfirmedDeadPid(observed.pid)) return false;
 
   // Only one reclaimer can act on this token. A late contender must recheck
   // after taking the marker, even if the previous reclaimer already left.
   const marker = `${lockPath}.reclaim.${observed.token}`;
-  if (!linkExclusive(candidate, marker)) return;
+  let acquiredMarker = false;
   try {
-    if (readTaskLock(lockPath)?.token === observed.token) fs.unlinkSync(lockPath);
+    acquiredMarker = linkExclusive(candidate, marker);
+  } catch (error) {
+    if (TRANSIENT_FS_ERRORS.has(error?.code)) return false;
+    throw error;
+  }
+  if (!acquiredMarker) {
+    // If a previous reclaimer crashed while holding the marker, reclaim that marker first.
+    if (!reclaimTaskLock(marker, lockPath, candidate, candidateToken, wait, depth + 1)) return false;
+    try {
+      if (!linkExclusive(candidate, marker)) return false;
+    } catch (error) {
+      if (TRANSIENT_FS_ERRORS.has(error?.code)) return false;
+      throw error;
+    }
+  }
+  try {
+    if (readTaskLock(targetPath)?.token === observed.token) {
+      try {
+        fs.unlinkSync(targetPath);
+        return true;
+      } catch (error) {
+        if (error?.code === "ENOENT") return true;
+        if (TRANSIENT_FS_ERRORS.has(error?.code)) return false;
+        throw error;
+      }
+    }
+    return false;
+  } catch (error) {
+    if (TRANSIENT_FS_ERRORS.has(error?.code)) return false;
+    throw error;
   } finally {
-    fs.unlinkSync(marker);
+    unlinkOwnedLockBestEffort(marker, candidateToken, wait);
   }
 }
 
@@ -104,18 +169,18 @@ export function withTaskLock(filePath, owner, callback) {
   const token = randomUUID();
   const candidate = lockPath + "." + token + ".tmp";
   const payload = { ...owner, token, created_at: new Date().toISOString() };
+  const wait = new Int32Array(new SharedArrayBuffer(4));
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     try {
       fs.writeFileSync(candidate, JSON.stringify(payload) + "\n", { flag: "wx", flush: true });
-      const wait = new Int32Array(new SharedArrayBuffer(4));
       for (let delay = 2; !linkExclusive(candidate, lockPath); delay *= 2) {
         if (delay > 64) {
           throw new StoreError("task_owner_conflict", "Task lock is busy.", {
             retryable: true, details: { reason: "lock_busy" }
           });
         }
-        reclaimTaskLock(lockPath, candidate);
+        reclaimTaskLock(lockPath, lockPath, candidate, token, wait);
         Atomics.wait(wait, 0, 0, delay);
       }
     } finally {
@@ -134,7 +199,7 @@ export function withTaskLock(filePath, owner, callback) {
   try {
     return callback();
   } finally {
-    if (readTaskLock(lockPath)?.token === token) fs.unlinkSync(lockPath);
+    unlinkOwnedLockBestEffort(lockPath, token, wait);
   }
 }
 
