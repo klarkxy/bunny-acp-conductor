@@ -318,7 +318,7 @@ export class ConductorRuntime {
     this.#assertOpen();
     if (this.#store) return this.#store;
     if (!this.#opening) {
-      this.#opening = (async () => {
+      const opening = (async () => {
         const storeOptions = {
           dataDir: this.#dataDir(),
           env: this.#env(),
@@ -334,7 +334,16 @@ export class ConductorRuntime {
           ? this.#options.createTaskStore
           : (opts) => new TaskStore(opts);
         const store = factory(storeOptions);
-        await store.open();
+        try {
+          await store.open();
+        } catch (error) {
+          try {
+            await store.close();
+          } catch {
+            // Best effort cleanup if store.open() failed after marking itself open.
+          }
+          throw error;
+        }
         if (this.#closeRequested) {
           try {
             await store.close();
@@ -348,10 +357,9 @@ export class ConductorRuntime {
         }
         this.#store = store;
         return store;
-      })().catch((error) => {
-        this.#opening = null;
-        throw error;
-      });
+      })();
+      opening.catch(() => {});
+      this.#opening = opening;
     }
     return this.#opening;
   }
@@ -376,9 +384,8 @@ export class ConductorRuntime {
       ? this.#options.closeTimeoutMs
       : 1500;
     const deadline = Date.now() + closeBudgetMs;
-    const raceBounded = (promise, capMs) => {
-      const remaining = Math.max(0, Math.min(capMs, deadline - Date.now()));
-      if (remaining === 0) return Promise.resolve(null);
+    const raceCap = (promise, capMs) => {
+      if (!(capMs > 0)) return Promise.resolve(null);
       return new Promise((resolve) => {
         let done = false;
         const finish = (value = null) => {
@@ -387,9 +394,13 @@ export class ConductorRuntime {
           clearTimeout(timer);
           resolve(value);
         };
-        const timer = setTimeout(() => finish(null), remaining);
+        const timer = setTimeout(() => finish(null), capMs);
         Promise.resolve(promise).then(finish, () => finish(null));
       });
+    };
+    const raceBounded = (promise, capMs) => {
+      const remaining = Math.max(0, Math.min(capMs, deadline - Date.now()));
+      return raceCap(promise, remaining);
     };
     this.#reservations.clear(v2Error(ERROR_CODES.INTERNAL_ERROR, "Conductor runtime is closing.", {
       details: { reason: "runtime_closing" }
@@ -429,7 +440,7 @@ export class ConductorRuntime {
       } else {
         await Promise.allSettled([
           this.#idlePool.closeAll({ timeoutMs: 250 }),
-          ...(inFlightOpen ? [inFlightOpen] : [])
+          ...(inFlightOpen ? [raceCap(inFlightOpen, 250)] : [])
         ]);
       }
       for (const run of runs) {

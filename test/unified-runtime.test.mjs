@@ -273,6 +273,86 @@ test("runtime.close during an in-flight open() waits for the barrier, closes the
   assert.equal(stats.closeCalls, 1);
 });
 
+test("partial store.open() failure closes the store and does not instantiate a second TaskStore on retry", async (t) => {
+  const { dataDir } = setupTempDir(t, "bac-unified-open-fail-");
+  const stats = { constructed: 0, recoverCalls: 0, closeCalls: 0, store: null };
+
+  const runtime = createConductorRuntime({
+    dataDir,
+    logger: silentLogger,
+    createTaskStore(opts) {
+      stats.constructed += 1;
+      const store = new TaskStore(opts);
+      const origClose = store.close.bind(store);
+      store.recoverInterruptedTasks = async () => {
+        stats.recoverCalls += 1;
+        throw new Error("simulated recovery disk failure");
+      };
+      store.close = async (...args) => {
+        stats.closeCalls += 1;
+        return origClose(...args);
+      };
+      stats.store = store;
+      return store;
+    }
+  });
+  t.after(async () => {
+    await runtime.close();
+  });
+
+  const first = await runtime.handlers.acp_inspect({ list_history: true });
+  assert.equal(first.ok, false);
+  assert.match(first.error.message, /simulated recovery disk failure/);
+  assert.equal(stats.constructed, 1);
+  assert.equal(stats.recoverCalls, 1);
+  assert.equal(stats.closeCalls, 1);
+  assert.equal(stats.store.isOpen, false);
+  assert.equal(runtime.store, null);
+
+  // Subsequent tool call or open() must reuse the rejected open attempt without constructing a second store.
+  const second = await runtime.handlers.acp_inspect({ list_history: true });
+  assert.equal(second.ok, false);
+  assert.match(second.error.message, /simulated recovery disk failure/);
+  await assert.rejects(() => runtime.open(), /simulated recovery disk failure/);
+  assert.equal(stats.constructed, 1);
+  assert.equal(stats.recoverCalls, 1);
+  assert.equal(stats.closeCalls, 1);
+});
+
+test("runtime.close() stays bounded even when deadline is already exhausted and open() never settles", async (t) => {
+  const { dataDir } = setupTempDir(t, "bac-unified-close-bounded-");
+  const runtime = new ConductorRuntime({
+    dataDir,
+    logger: silentLogger,
+    closeTimeoutMs: 20,
+    createTaskStore() {
+      return {
+        isOpen: false,
+        open() {
+          queueMicrotask(() => {
+            const until = Date.now() + 35;
+            while (Date.now() < until) {
+              // Simulate busy microtask exhausting closeTimeoutMs before close continuation runs.
+            }
+          });
+          return new Promise(() => {});
+        },
+        close() {
+          return Promise.resolve();
+        }
+      };
+    }
+  });
+
+  const openPromise = runtime.open();
+  openPromise.catch(() => {});
+  const started = Date.now();
+  await runtime.close();
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 1500, "close() hung instead of staying bounded: " + elapsed + "ms");
+  assert.equal(runtime.store, null);
+});
+
 test("server.mjs exposes strictly the 5 v2 tools over stdio and rejects removed legacy tool names", async (t) => {
   const { dataDir } = setupTempDir(t, "bac-unified-stdio-");
   const client = createStdioMcpClient(t, dataDir);
@@ -299,12 +379,13 @@ test("server.mjs exposes strictly the 5 v2 tools over stdio and rejects removed 
   }
 });
 
-test("ADR 0003 §7 upgrade and rollback drill: reads legacy/extended v2 records without bulk rewrites, isolates corrupt/unsupported files and preserves rollback", async (t) => {
+test("ADR 0003 §7 upgrade and rollback drill: reads legacy/extended v2 records without bulk rewrites, enforces force_resume on interrupted legacy task, isolates corrupt/unsupported files and preserves rollback", async (t) => {
   const { root, workspace, dataDir } = setupTempDir(t, "bac-unified-upgrade-");
   const tasksDir = path.join(dataDir, "tasks");
   fs.mkdirSync(tasksDir, { recursive: true });
 
-  // Exact ADR 0003 §7 legacy schema v2 terminal record (missing revision, owner, launch.source).
+  // Adapted from ADR 0003 §7 legacy schema v2 interrupted terminal record (missing revision, owner, launch.source),
+  // wired to fake-acp so the follow-up + force_resume upgrade step executes end-to-end.
   const legacyRecord = {
     schema_version: 2,
     task_id: "task_c",
@@ -314,7 +395,7 @@ test("ADR 0003 §7 upgrade and rollback drill: reads legacy/extended v2 records 
     launch: { command: process.execPath, args: [FAKE_AGENT, "--scenario", "resume-session-supported"] },
     cwd: workspace,
     external_session_id: "sess_c",
-    lifecycle_state: "completed",
+    lifecycle_state: "interrupted",
     permission_mode: "workspace-write",
     model: null,
     mode: null,
@@ -331,9 +412,9 @@ test("ADR 0003 §7 upgrade and rollback drill: reads legacy/extended v2 records 
         turn_id: "turn_c1",
         turn_index: 1,
         prompt: "检查构建",
-        state: "completed",
-        stop_reason: "end_turn",
-        output_text: "legacy v2 build ok",
+        state: "interrupted",
+        stop_reason: null,
+        output_text: "legacy v2 partial build",
         tool_calls_summary: [],
         usage: { input_tokens: 5, output_tokens: 8 },
         error: null,
@@ -345,7 +426,7 @@ test("ADR 0003 §7 upgrade and rollback drill: reads legacy/extended v2 records 
     ]
   };
 
-  // Extended schema v2 terminal record (with revision and owner: null).
+  // Extended schema v2 terminal record (with revision, owner: null, launch.source).
   const extendedRecord = {
     schema_version: 2,
     task_id: "task_ext",
@@ -424,10 +505,11 @@ test("ADR 0003 §7 upgrade and rollback drill: reads legacy/extended v2 records 
     // Inspect legacy record on demand and verify zero bulk rewrites on disk.
     const legacyDetail = await runtime.handlers.acp_inspect({ task_id: "task_c" });
     assert.equal(legacyDetail.ok, true, JSON.stringify(legacyDetail));
+    assert.equal(legacyDetail.task.state, "interrupted");
     assert.equal(legacyDetail.task.external_session_id, "sess_c");
     assert.deepEqual(legacyDetail.task.metadata, { bunny_item_id: "item-legacy", bunny_task_id: "task-legacy" });
     assert.equal(legacyDetail.result.final, true);
-    assert.equal(legacyDetail.result.output_text, "legacy v2 build ok");
+    assert.equal(legacyDetail.result.output_text, "legacy v2 partial build");
     assert.deepEqual(legacyDetail.result.usage, { input_tokens: 5, output_tokens: 8 });
 
     assert.equal(fs.readFileSync(legacyPath, "utf8"), legacyRaw, "read-only inspect must not rewrite legacy file");
@@ -435,10 +517,21 @@ test("ADR 0003 §7 upgrade and rollback drill: reads legacy/extended v2 records 
     assert.equal(fs.readFileSync(unsupportedPath, "utf8"), unsupportedRaw, "unsupported schema file must never be overwritten");
     assert.equal(fs.readFileSync(corruptPath, "utf8"), corruptRaw, "corrupt JSON file must never be overwritten");
 
-    // First valid write: follow-up on the legacy v2 record enriches revision while preserving history & session.
-    const followed = await runtime.handlers.acp_dispatch({
+    // Interrupted legacy record must enforce force_resume gate before reusing its external session.
+    const blocked = await runtime.handlers.acp_dispatch({
       task_id: "task_c",
       prompt: "继续检查",
+      wait_ms: 8000
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.error.code, "task_resume_confirmation_required");
+    assert.equal(fs.readFileSync(legacyPath, "utf8"), legacyRaw, "rejected dispatch must not rewrite legacy file");
+
+    // First valid write with force_resume: true enriches revision while preserving history & session.
+    const followed = await runtime.handlers.acp_dispatch({
+      task_id: "task_c",
+      force_resume: true,
+      prompt: "仅汇报现有改动",
       wait_ms: 8000
     });
     assert.equal(followed.ok, true, JSON.stringify(followed));
@@ -448,7 +541,7 @@ test("ADR 0003 §7 upgrade and rollback drill: reads legacy/extended v2 records 
     const upgradedDisk = JSON.parse(fs.readFileSync(legacyPath, "utf8"));
     assert.equal(upgradedDisk.schema_version, 2);
     assert.equal(upgradedDisk.turns.length, 2);
-    assert.equal(upgradedDisk.turns[0].output_text, "legacy v2 build ok");
+    assert.equal(upgradedDisk.turns[0].output_text, "legacy v2 partial build");
     assert.equal(upgradedDisk.turns[1].state, "completed");
     assert.ok(Number.isInteger(upgradedDisk.revision) && upgradedDisk.revision >= 1);
 
@@ -466,9 +559,10 @@ test("ADR 0003 §7 upgrade and rollback drill: reads legacy/extended v2 records 
   try {
     const rolledBack = await rollbackRuntime.handlers.acp_inspect({ task_id: "task_c" });
     assert.equal(rolledBack.ok, true, JSON.stringify(rolledBack));
+    assert.equal(rolledBack.task.state, "interrupted");
     assert.equal(rolledBack.task.turns.length, 1);
     assert.equal(rolledBack.task.external_session_id, "sess_c");
-    assert.equal(rolledBack.result.output_text, "legacy v2 build ok");
+    assert.equal(rolledBack.result.output_text, "legacy v2 partial build");
     assert.equal(fs.readFileSync(path.join(rollbackDataDir, "tasks", "task_c.json"), "utf8"), legacyRaw);
   } finally {
     await rollbackRuntime.close();
