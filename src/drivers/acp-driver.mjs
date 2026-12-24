@@ -783,7 +783,7 @@ export class AcpDriver {
             if (
               isMethodNotFoundError(acpError) &&
               modelMeta.transport === "config_option" &&
-              (sessionConfig.legacyModels !== null || !modelMeta.advertised)
+              (sessionConfig.legacyModels !== null || (resumed && !modelMeta.advertised))
             ) {
               usedMethod = "session/set_model";
               try {
