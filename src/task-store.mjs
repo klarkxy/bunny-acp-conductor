@@ -409,7 +409,16 @@ function matchesTask(current, expected) {
 
 function ownershipError(reason) {
   const code = reason === "identity_unknown" ? "task_owner_unknown" : "task_owner_conflict";
-  return new StoreError(code, "Task ownership could not be acquired.", { retryable: true, details: { reason } });
+  const messages = {
+    foreign_owner: "Task is owned by another conductor instance; inspect read-only or operate from the owning instance.",
+    stale_revision: "Task state changed on disk; re-read the latest snapshot before retrying.",
+    lock_busy: "Task lock or recovery claim is busy; retry shortly.",
+    identity_unknown: "Task ownership or child process exit could not be verified; inspect read-only and verify offline before resuming."
+  };
+  return new StoreError(code, messages[reason] ?? "Task ownership could not be acquired.", {
+    retryable: reason !== "identity_unknown",
+    details: { reason }
+  });
 }
 
 const MAX_CLOSED_LOCAL_INSTANCES = 1024;
@@ -441,6 +450,9 @@ export class TaskStore {
   #requireDeliveryEvidence;
   #tasks = new Map();
   #turnIndex = new Map();
+  #eventMeta = new Map();
+  #taskLocalMeta = new Map();
+  #turnLocalMeta = new Map();
   #activeEventsByTask = new Map();
   #activeRuntimeByTask = new Map();
   #createIdempotency = new Map();
@@ -523,10 +535,134 @@ export class TaskStore {
     return false;
   }
 
-  async #observeOwner(owner) {
+  async #observeOwner(owner, { timeoutMs } = {}) {
     if (!owner?.instance_id) return "unknown";
     if (owner.pid === process.pid && closedLocalInstances.has(owner.instance_id)) return "gone";
-    return observeProcessIncarnation(owner, this.#probe);
+    const probe = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? { ...this.#probe, timeoutMs: Math.min(this.#probe.timeoutMs ?? timeoutMs, timeoutMs) }
+      : this.#probe;
+    return observeProcessIncarnation(owner, probe);
+  }
+
+  async observeOwner(owner, options = {}) {
+    return this.#observeOwner(owner, options);
+  }
+
+  isOwnedBySelf(record) {
+    return Boolean(record?.owner && sameOwner(record.owner, this.#owner) && !record.recovery_owner);
+  }
+
+  #isEventBufferApplicable(record) {
+    if (!record) return false;
+    if (this.isOwnedBySelf(record)) return true;
+    if (record.owner || record.recovery_owner) return false;
+    const meta = this.#eventMeta.get(record.task_id);
+    if (!meta) return false;
+    return meta.latest_turn_id === (record.latest_turn_id ?? null);
+  }
+
+  #captureLocalMeta(record) {
+    if (!record || typeof record.task_id !== "string") return;
+    const existing = this.#taskLocalMeta.get(record.task_id);
+    const next = {
+      latest_turn_id: record.latest_turn_id ?? null,
+      reopened_for_force_resume: record.reopened_for_force_resume === true,
+      superseded_by_task_id: record.superseded_by_task_id ?? existing?.superseded_by_task_id ?? null,
+      superseded_updated_at: record.superseded_by_task_id
+        ? (record.updated_at ?? existing?.superseded_updated_at ?? null)
+        : (existing?.superseded_updated_at ?? null),
+      cancel_requested_at: record.cancel_requested_at ?? null,
+      idempotency_key: record.idempotency_key ?? existing?.idempotency_key ?? null,
+      request_fingerprint: record.request_fingerprint ?? existing?.request_fingerprint ?? null
+    };
+    if (next.reopened_for_force_resume || next.superseded_by_task_id || next.cancel_requested_at ||
+        next.idempotency_key || next.request_fingerprint) {
+      this.#taskLocalMeta.set(record.task_id, next);
+    } else {
+      this.#taskLocalMeta.delete(record.task_id);
+    }
+    for (const turn of record.turns ?? []) {
+      if (!turn || typeof turn.turn_id !== "string") continue;
+      const existingTurn = this.#turnLocalMeta.get(turn.turn_id);
+      this.#turnLocalMeta.set(turn.turn_id, {
+        prompt_sha256: turn.prompt_sha256 ?? existingTurn?.prompt_sha256 ?? null,
+        prompt_bytes: turn.prompt_bytes ?? existingTurn?.prompt_bytes ?? null,
+        prompt_summary: turn.prompt_summary ?? existingTurn?.prompt_summary ?? null,
+        idempotency_key: turn.idempotency_key ?? existingTurn?.idempotency_key ?? null,
+        jsonrpc_request_id: turn.jsonrpc_request_id ?? existingTurn?.jsonrpc_request_id ?? null,
+        dispatching_at: turn.dispatching_at ?? existingTurn?.dispatching_at ?? null,
+        dispatched_at: turn.dispatched_at ?? existingTurn?.dispatched_at ?? null,
+        result: turn.result ? clone(turn.result) : (existingTurn?.result ?? null),
+        prompt_delivered: turn.prompt_delivered !== undefined ? turn.prompt_delivered : existingTurn?.prompt_delivered,
+        outcome: turn.outcome ?? existingTurn?.outcome ?? null,
+        reason: turn.reason ?? existingTurn?.reason ?? null
+      });
+    }
+  }
+
+  #applyLocalMeta(record) {
+    if (!record) return record;
+    if (this.#isEventBufferApplicable(record)) {
+      const meta = this.#eventMeta.get(record.task_id);
+      if (meta) {
+        if (meta.last_event_seq > (record.last_event_seq ?? 0)) {
+          record.last_event_seq = meta.last_event_seq;
+          record.last_event_at = meta.last_event_at;
+          record.earliest_available_seq = meta.earliest_available_seq;
+        } else if (meta.earliest_available_seq > (record.earliest_available_seq ?? 1)) {
+          record.earliest_available_seq = meta.earliest_available_seq;
+        }
+      }
+    }
+    const local = this.#taskLocalMeta.get(record.task_id);
+    if (local) {
+      if (local.reopened_for_force_resume &&
+          !record.owner &&
+          !record.recovery_owner &&
+          !record.active_child &&
+          TERMINAL_LIFECYCLE_STATES.has(lifecycleForRecord(record))) {
+        record.reopened_for_force_resume = true;
+      }
+      if (local.superseded_by_task_id && !record.superseded_by_task_id) {
+        record.superseded_by_task_id = local.superseded_by_task_id;
+        if (local.superseded_updated_at && String(local.superseded_updated_at).localeCompare(String(record.updated_at ?? "")) > 0) {
+          record.updated_at = local.superseded_updated_at;
+        }
+      }
+      if (local.cancel_requested_at && !record.cancel_requested_at &&
+          local.latest_turn_id === (record.latest_turn_id ?? null) &&
+          (!record.owner || this.isOwnedBySelf(record))) {
+        record.cancel_requested_at = local.cancel_requested_at;
+      }
+      if (local.idempotency_key && !record.idempotency_key) {
+        record.idempotency_key = local.idempotency_key;
+      }
+      if (local.request_fingerprint && !record.request_fingerprint) {
+        record.request_fingerprint = local.request_fingerprint;
+      }
+    }
+    for (const turn of record.turns ?? []) {
+      if (!turn || typeof turn.turn_id !== "string") continue;
+      const turnMeta = this.#turnLocalMeta.get(turn.turn_id);
+      if (!turnMeta) continue;
+      if (turn.prompt_sha256 === null && turnMeta.prompt_sha256 !== null) turn.prompt_sha256 = turnMeta.prompt_sha256;
+      if (turn.prompt_bytes === null && turnMeta.prompt_bytes !== null) turn.prompt_bytes = turnMeta.prompt_bytes;
+      if (turn.prompt_summary === null && turnMeta.prompt_summary !== null) turn.prompt_summary = turnMeta.prompt_summary;
+      if (turn.idempotency_key === null && turnMeta.idempotency_key !== null) turn.idempotency_key = turnMeta.idempotency_key;
+      if (turn.jsonrpc_request_id === null && turnMeta.jsonrpc_request_id !== null) turn.jsonrpc_request_id = turnMeta.jsonrpc_request_id;
+      if (turn.dispatching_at === null && turnMeta.dispatching_at !== null) turn.dispatching_at = turnMeta.dispatching_at;
+      if (turn.dispatched_at === null && turnMeta.dispatched_at !== null) turn.dispatched_at = turnMeta.dispatched_at;
+      if (!turn.result && turnMeta.result) turn.result = clone(turnMeta.result);
+      if (!this.#requireDeliveryEvidence && turnMeta.prompt_delivered !== undefined &&
+          !(isPlainObject(turn.diagnostics) && Object.prototype.hasOwnProperty.call(turn.diagnostics, "prompt_delivered"))) {
+        turn.prompt_delivered = turnMeta.prompt_delivered;
+      }
+      if (!turn.outcome && turnMeta.outcome) turn.outcome = turnMeta.outcome;
+      if (!turn.reason && turnMeta.reason) turn.reason = turnMeta.reason;
+    }
+    const latest = record.turns?.length > 0 ? record.turns[record.turns.length - 1] : null;
+    if (latest) record.prompt_delivered = latest.prompt_delivered;
+    return record;
   }
 
   #isReleasedTerminalDocument(raw) {
@@ -551,11 +687,18 @@ export class TaskStore {
     if (this.#isReleasedTerminalDocument(raw) ||
         (raw.owner && !sameOwner(raw.owner, snapshot.owner))) {
       this.#unknown.delete(taskId);
-      return this.#cacheRecord(this.#hydrateRecord(raw));
+      const hydrated = this.#applyLocalMeta(this.#hydrateRecord(raw));
+      if (this.isOwnedBySelf(hydrated)) return this.#cacheRecord(hydrated);
+      this.#tasks.delete(taskId);
+      return hydrated;
     }
     if (!matchesTask(raw, snapshot)) {
       this.#unknown.set(taskId, versionOf(raw));
-      if (this.#tasks.has(taskId)) this.#cacheRecord(this.#hydrateRecord(raw));
+      if (this.#tasks.has(taskId)) {
+        const hydrated = this.#applyLocalMeta(this.#hydrateRecord(raw));
+        if (this.isOwnedBySelf(hydrated)) this.#cacheRecord(hydrated);
+        else this.#tasks.delete(taskId);
+      }
     }
     return null;
   }
@@ -594,6 +737,9 @@ export class TaskStore {
     this.#recoveringTasks.clear();
     this.#tasks.clear();
     this.#turnIndex.clear();
+    this.#eventMeta.clear();
+    this.#taskLocalMeta.clear();
+    this.#turnLocalMeta.clear();
     this.#activeEventsByTask.clear();
     this.#activeRuntimeByTask.clear();
     this.#createIdempotency.clear();
@@ -709,29 +855,46 @@ export class TaskStore {
   }
 
   #cacheRecord(record) {
+    this.#captureLocalMeta(record);
+    this.#applyLocalMeta(record);
     const cached = this.#tasks.get(record.task_id);
-    if (cached && cached.last_event_seq > (record.last_event_seq ?? 0)) {
+    if (cached && cached.last_event_seq > (record.last_event_seq ?? 0) && this.#isEventBufferApplicable(record)) {
       record.last_event_seq = cached.last_event_seq;
       record.last_event_at = cached.last_event_at;
       record.earliest_available_seq = cached.earliest_available_seq;
     }
-    this.#tasks.set(record.task_id, record);
     for (const turn of record.turns ?? []) {
       if (turn && typeof turn.turn_id === "string") this.#turnIndex.set(turn.turn_id, record.task_id);
+    }
+    if (this.isOwnedBySelf(record) || !record.committed) {
+      this.#tasks.set(record.task_id, record);
+    } else {
+      this.#tasks.delete(record.task_id);
     }
     return record;
   }
 
-  getRecord(taskId) {
+  // Adapted from Fei-Craft/Agent-Bridge src/agent_bridge/registry.py
+  // _task_from_disk / _require_task @ 50f154f21fb7df37aaf65dfa0883a8b771e91911.
+  getRecord(taskId, { refresh = false } = {}) {
     if (typeof taskId !== "string" || !TASK_ID_PATTERN.test(taskId)) return null;
     if (this.#unknown.has(taskId)) {
       const refreshed = this.#reconcileUnknown(taskId);
       if (refreshed) return refreshed;
     }
-    if (this.#tasks.has(taskId)) return this.#tasks.get(taskId);
+    const cached = this.#tasks.get(taskId);
+    if (cached && !refresh && this.isOwnedBySelf(cached)) return cached;
     const raw = this.#readTaskDocument(taskId);
-    if (!raw) return null;
-    return this.#cacheRecord(this.#hydrateRecord(raw));
+    if (!raw) {
+      const exists = fs.existsSync(this.#paths.taskFile(taskId));
+      if (cached && !cached.committed && !exists) return cached;
+      if (cached && !exists) this.#tasks.delete(taskId);
+      return null;
+    }
+    const fresh = this.#applyLocalMeta(this.#hydrateRecord(raw));
+    if (this.isOwnedBySelf(fresh)) return this.#cacheRecord(fresh);
+    if (cached) this.#tasks.delete(taskId);
+    return fresh;
   }
 
   requireRecord(taskId) {
@@ -755,7 +918,10 @@ export class TaskStore {
       if (this.#unknown.has(record.task_id)) throw ownershipError("identity_unknown");
       if (refreshed) record = refreshed;
     }
-    if (record.recovery_owner || (record.owner && !sameOwner(record.owner, this.#owner))) {
+    if (record.recovery_owner) {
+      throw ownershipError("lock_busy");
+    }
+    if (record.owner && !sameOwner(record.owner, this.#owner)) {
       throw ownershipError("foreign_owner");
     }
     if (!record.owner && record.committed &&
@@ -838,13 +1004,17 @@ export class TaskStore {
     for (const name of names) {
       const taskId = name.slice(0, -".json".length);
       if (!TASK_ID_PATTERN.test(taskId)) continue;
-      if (this.#tasks.has(taskId)) {
-        records.push(this.#tasks.get(taskId));
+      if (this.#unknown.has(taskId)) this.#reconcileUnknown(taskId);
+      const cached = this.#tasks.get(taskId);
+      if (cached && this.isOwnedBySelf(cached)) {
+        records.push(cached);
         continue;
       }
       const raw = this.#readTaskDocument(taskId);
       if (!raw) continue;
-      records.push(this.#hydrateRecord(raw));
+      const fresh = this.#applyLocalMeta(this.#hydrateRecord(raw));
+      if (cached && !this.isOwnedBySelf(cached)) this.#tasks.delete(taskId);
+      records.push(fresh);
     }
     return records;
   }
@@ -1050,6 +1220,12 @@ export class TaskStore {
     let maxEvents = Number.isInteger(maxEventsPerTask) && maxEventsPerTask >= 0 ? maxEventsPerTask : DEFAULT_MAX_EVENTS_PER_TASK;
     if (taskTerminal) maxEvents = Math.min(maxEvents, MAX_TERMINAL_EVENT_BUFFER);
     this.#trimBuffer(record, task_id, maxEvents);
+    this.#eventMeta.set(task_id, {
+      latest_turn_id: record.latest_turn_id ?? record.turns?.at?.(-1)?.turn_id ?? null,
+      last_event_seq: record.last_event_seq,
+      last_event_at: record.last_event_at,
+      earliest_available_seq: record.earliest_available_seq
+    });
 
     const runtime = this.#activeRuntimeByTask.get(task_id) ?? { currentOutputChunks: [], toolCallsMap: new Map() };
     if (!entry.replay && !entry.late) {
@@ -1075,10 +1251,14 @@ export class TaskStore {
     if (kept.length === 0) {
       this.#activeEventsByTask.set(taskId, []);
       record.earliest_available_seq = (record.last_event_seq ?? 0) + 1;
+      const meta = this.#eventMeta.get(taskId);
+      if (meta) meta.earliest_available_seq = record.earliest_available_seq;
       return;
     }
     this.#activeEventsByTask.set(taskId, kept);
     record.earliest_available_seq = kept[0].seq;
+    const meta = this.#eventMeta.get(taskId);
+    if (meta) meta.earliest_available_seq = record.earliest_available_seq;
   }
 
   trimEventsForTask(taskId, maxEventsPerTask) {
@@ -1104,6 +1284,10 @@ export class TaskStore {
     if (!record) return;
     const list = this.#activeEventsByTask.get(taskId);
     if (list) this.#trimBuffer(record, taskId, Math.min(MAX_TERMINAL_EVENT_BUFFER, list.length));
+    const meta = this.#eventMeta.get(taskId);
+    if (meta) {
+      meta.latest_turn_id = record.latest_turn_id ?? record.turns?.at?.(-1)?.turn_id ?? meta.latest_turn_id ?? null;
+    }
     this.#activeRuntimeByTask.delete(taskId);
   }
 
@@ -1111,19 +1295,25 @@ export class TaskStore {
     return [...this.#activeEventsByTask.keys()];
   }
 
-  listEvents(taskId, { after_cursor = 0, limit = 100 } = {}) {
-    this.#assertOpen();
-    if (typeof taskId !== "string" || taskId.length < 1 || taskId.length > 256 || CONTROL_CHARS.test(taskId)) {
-      throw validationError([{ path: "$.task_id", message: "must be a non-empty string of at most 256 characters without control characters" }], "Task id is invalid.");
-    }
+  listEventsForRecord(record, { after_cursor = 0, limit = 100 } = {}) {
     if (!Number.isInteger(after_cursor) || after_cursor < 0) {
       throw validationError([{ path: "$.after_cursor", message: "must be a non-negative integer" }], "Event cursor is invalid.");
     }
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
       throw validationError([{ path: "$.limit", message: "must be an integer between 1 and 500" }], "Event limit is invalid.");
     }
-    const record = this.requireRecord(taskId);
-    const events = this.#activeEventsByTask.get(taskId) ?? [];
+    if (!record || !this.#isEventBufferApplicable(record)) {
+      return {
+        task_id: record?.task_id ?? null,
+        events: [],
+        next_cursor: after_cursor,
+        has_more: false,
+        earliest_cursor: 1,
+        trimmed_before: false,
+        gap: false
+      };
+    }
+    const events = this.#activeEventsByTask.get(record.task_id) ?? [];
     const earliest = record.earliest_available_seq ?? 1;
     const gap = after_cursor < earliest - 1;
     const threshold = gap ? earliest - 1 : after_cursor;
@@ -1140,6 +1330,21 @@ export class TaskStore {
       trimmed_before: gap,
       gap
     };
+  }
+
+  listEvents(taskId, { after_cursor = 0, limit = 100 } = {}) {
+    this.#assertOpen();
+    if (typeof taskId !== "string" || taskId.length < 1 || taskId.length > 256 || CONTROL_CHARS.test(taskId)) {
+      throw validationError([{ path: "$.task_id", message: "must be a non-empty string of at most 256 characters without control characters" }], "Task id is invalid.");
+    }
+    if (!Number.isInteger(after_cursor) || after_cursor < 0) {
+      throw validationError([{ path: "$.after_cursor", message: "must be a non-negative integer" }], "Event cursor is invalid.");
+    }
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw validationError([{ path: "$.limit", message: "must be an integer between 1 and 500" }], "Event limit is invalid.");
+    }
+    const record = this.requireRecord(taskId);
+    return this.listEventsForRecord(record, { after_cursor, limit });
   }
 
   taskHasEvent({ task_id, type, predicate = null } = {}) {
@@ -1323,6 +1528,145 @@ export class TaskStore {
     this.retainTerminalEvents(draft.task_id);
   }
 
+  async recoverTask(taskId, { now } = {}) {
+    this.#assertOpen();
+    if (typeof taskId !== "string" || !TASK_ID_PATTERN.test(taskId)) return null;
+    return this.#recoverSingleTask(taskId, now ?? this.#now());
+  }
+
+  async #recoverSingleTask(taskId, timestamp) {
+    const raw = this.#readTaskDocument(taskId);
+    if (!raw) return null;
+    const record = this.#hydrateRecord(raw);
+    const lifecycle = lifecycleForRecord(record);
+    const latest = record.turns.length > 0 ? record.turns[record.turns.length - 1] : null;
+    const latestState = latest ? (latest.state ?? stateFromPhase(latest.phase)) : null;
+    const taskInProgress = !TERMINAL_LIFECYCLE_STATES.has(lifecycle);
+    const latestInProgress = latest !== null && !TERMINAL_TURN_STATES.has(latestState);
+    const hasActiveChild = raw.active_child != null;
+    if (!taskInProgress && !latestInProgress && !hasActiveChild) {
+      if (!record.owner && !record.recovery_owner) {
+        this.#unknown.delete(taskId);
+        if (this.#tasks.has(taskId)) this.#tasks.delete(taskId);
+      }
+      return null;
+    }
+    if (this.#recoveringTasks.has(taskId)) return null;
+    this.#recoveringTasks.add(taskId);
+    let recoveryFinished = false;
+    try {
+      if (record.recovery_owner && !sameOwner(record.recovery_owner, this.#owner) &&
+          await this.#observeOwner(record.recovery_owner) !== "gone") {
+        return null;
+      }
+      const owner = record.owner;
+      const state = await this.#observeOwner(owner);
+      if (state === "matching") {
+        this.#unknown.delete(taskId);
+        return null;
+      }
+      const orphanProcess = state === "gone" ? await this.#recoverChild(record) : false;
+      if (orphanProcess === false) {
+        this.#unknown.set(taskId, {
+          revision: record.revision,
+          owner: clone(record.owner),
+          recovery_owner: clone(record.recovery_owner),
+          committed: clone(record.committed)
+        });
+        this.#logger?.warn?.("task_owner_unknown", { task_id: taskId, count: 1 });
+        return null;
+      }
+      if (!taskInProgress && !latestInProgress) {
+        // A terminal task can still carry active_child when forced termination was unconfirmed.
+        // Clean the orphan and clear the record without rewriting the finalized task state.
+        const draft = structuredClone(record);
+        draft.active_child = null;
+        draft.updated_at = timestamp;
+        this.#finishRecovery(draft);
+        recoveryFinished = true;
+        return {
+          task_id: taskId,
+          turn_id: latest?.turn_id ?? null,
+          action: "cleared_orphan_child",
+          status: lifecycle,
+          reason: "orphan_child_cleanup",
+          diagnostics: null,
+          orphan_process: orphanProcess
+        };
+      }
+      const draft = structuredClone(record);
+      const interruptedTurnIds = [];
+      let lastTurnReason = "conductor_restarted_while_running";
+      for (const turn of draft.turns) {
+        const phase = turn.phase ?? phaseFromState(turn.state);
+        const turnState = turn.state ?? stateFromPhase(phase);
+        if (TERMINAL_TURN_STATES.has(phase) || TERMINAL_TURN_STATES.has(turnState)) continue;
+        const legacyReason = "conductor_restarted_while_running";
+        turn.phase = "interrupted";
+        turn.state = "interrupted";
+        turn.outcome = "interrupted";
+        turn.prompt_delivered = "unknown";
+        turn.forced_cancel = null;
+        turn.reason = legacyReason;
+        turn.finished_at = timestamp;
+        turn.completed_at = timestamp;
+        turn.diagnostics = {
+          ...(isPlainObject(turn.diagnostics) ? turn.diagnostics : {}),
+          interrupted_reason: "host_restarted",
+          ...(this.#requireDeliveryEvidence
+            ? {
+                prompt_delivered: turn.diagnostics?.prompt_delivered === false
+                  ? false
+                  : (turn.diagnostics?.prompt_delivered === true &&
+                      ["turn.started", "session/prompt.result"].includes(turn.diagnostics?.delivery_evidence)
+                    ? true
+                    : "unknown"),
+                retry_safe: turn.diagnostics?.prompt_delivered === false
+              }
+            : {})
+        };
+        if (this.#requireDeliveryEvidence) {
+          turn.prompt_delivered = turn.diagnostics.prompt_delivered;
+        }
+        interruptedTurnIds.push(turn.turn_id);
+        lastTurnReason = legacyReason;
+      }
+      draft.status = "interrupted";
+      draft.lifecycle_state = "interrupted";
+      draft.prompt_delivered = "unknown";
+      draft.active_child = null;
+      draft.active_turn_id = null;
+      draft.reopened_for_force_resume = false;
+      draft.updated_at = timestamp;
+      this.#finishRecovery(draft);
+      recoveryFinished = true;
+      return {
+        task_id: taskId,
+        turn_id: interruptedTurnIds[interruptedTurnIds.length - 1] ?? null,
+        action: "recovered_interrupted",
+        status: "interrupted",
+        reason: lastTurnReason,
+        diagnostics: { interrupted_reason: "host_restarted" },
+        orphan_process: orphanProcess
+      };
+    } catch (error) {
+      if (error.code !== "task_owner_conflict") throw error;
+      this.#logger?.warn?.("task_recovery_conflict", {
+        task_id: taskId,
+        reason: error.details?.reason ?? null,
+        count: 1
+      });
+      const latestDoc = this.#readTaskDocument(taskId);
+      if (latestDoc) this.#cacheRecord(this.#hydrateRecord(latestDoc));
+      return null;
+    } finally {
+      if (!recoveryFinished && record.recovery_owner && sameOwner(record.recovery_owner, this.#owner)) {
+        this.#releaseRecoveryClaim(record);
+      }
+      this.#recoveringTasks.delete(taskId);
+    }
+  }
+
   async recoverInterruptedTasks({ now } = {}) {
     const timestamp = now ?? this.#now();
     fs.mkdirSync(this.#paths.tasksDir, { recursive: true });
@@ -1341,136 +1685,8 @@ export class TaskStore {
 
     const recovered = [];
     for (const taskId of taskIds) {
-      const raw = this.#readTaskDocument(taskId);
-      if (!raw) continue;
-      const record = this.#hydrateRecord(raw);
-      const lifecycle = lifecycleForRecord(record);
-      const latest = record.turns.length > 0 ? record.turns[record.turns.length - 1] : null;
-      const latestState = latest ? (latest.state ?? stateFromPhase(latest.phase)) : null;
-      const taskInProgress = !TERMINAL_LIFECYCLE_STATES.has(lifecycle);
-      const latestInProgress = latest !== null && !TERMINAL_TURN_STATES.has(latestState);
-      const hasActiveChild = raw.active_child != null;
-      if (!taskInProgress && !latestInProgress && !hasActiveChild) {
-        if (!record.owner && !record.recovery_owner) {
-          this.#unknown.delete(taskId);
-          if (this.#tasks.has(taskId)) this.#cacheRecord(record);
-        }
-        continue;
-      }
-      if (this.#recoveringTasks.has(taskId)) continue;
-      this.#recoveringTasks.add(taskId);
-      let recoveryFinished = false;
-      try {
-        if (record.recovery_owner && !sameOwner(record.recovery_owner, this.#owner) &&
-            await this.#observeOwner(record.recovery_owner) !== "gone") {
-          continue;
-        }
-        const owner = record.owner;
-        const state = await this.#observeOwner(owner);
-        if (state === "matching") {
-          this.#unknown.delete(taskId);
-          continue;
-        }
-        const orphanProcess = state === "gone" ? await this.#recoverChild(record) : false;
-        if (orphanProcess === false) {
-          this.#unknown.set(taskId, {
-            revision: record.revision,
-            owner: clone(record.owner),
-            recovery_owner: clone(record.recovery_owner),
-            committed: clone(record.committed)
-          });
-          this.#logger?.warn?.("task_owner_unknown", { task_id: taskId, count: 1 });
-          continue;
-        }
-        if (!taskInProgress && !latestInProgress) {
-          // A terminal task can still carry active_child when forced termination was unconfirmed.
-          // Clean the orphan and clear the record without rewriting the finalized task state.
-          const draft = structuredClone(record);
-          draft.active_child = null;
-          draft.updated_at = timestamp;
-          this.#finishRecovery(draft);
-          recoveryFinished = true;
-          recovered.push({
-            task_id: taskId,
-            turn_id: latest?.turn_id ?? null,
-            action: "cleared_orphan_child",
-            status: lifecycle,
-            reason: "orphan_child_cleanup",
-            diagnostics: null,
-            orphan_process: orphanProcess
-          });
-          continue;
-        }
-        const draft = structuredClone(record);
-        const interruptedTurnIds = [];
-        let lastTurnReason = "conductor_restarted_while_running";
-        for (const turn of draft.turns) {
-          const phase = turn.phase ?? phaseFromState(turn.state);
-          const state = turn.state ?? stateFromPhase(phase);
-          if (TERMINAL_TURN_STATES.has(phase) || TERMINAL_TURN_STATES.has(state)) continue;
-          const legacyReason = "conductor_restarted_while_running";
-          turn.phase = "interrupted";
-          turn.state = "interrupted";
-          turn.outcome = "interrupted";
-          turn.prompt_delivered = "unknown";
-          turn.forced_cancel = null;
-          turn.reason = legacyReason;
-          turn.finished_at = timestamp;
-          turn.completed_at = timestamp;
-          turn.diagnostics = {
-            ...(isPlainObject(turn.diagnostics) ? turn.diagnostics : {}),
-            interrupted_reason: "host_restarted",
-            ...(this.#requireDeliveryEvidence
-              ? {
-                  prompt_delivered: turn.diagnostics?.prompt_delivered === false
-                    ? false
-                    : (turn.diagnostics?.prompt_delivered === true &&
-                        ["turn.started", "session/prompt.result"].includes(turn.diagnostics?.delivery_evidence)
-                      ? true
-                      : "unknown"),
-                  retry_safe: turn.diagnostics?.prompt_delivered === false
-                }
-              : {})
-          };
-          if (this.#requireDeliveryEvidence) {
-            turn.prompt_delivered = turn.diagnostics.prompt_delivered;
-          }
-          interruptedTurnIds.push(turn.turn_id);
-          lastTurnReason = legacyReason;
-        }
-        draft.status = "interrupted";
-        draft.lifecycle_state = "interrupted";
-        draft.prompt_delivered = "unknown";
-        draft.active_child = null;
-        draft.active_turn_id = null;
-        draft.reopened_for_force_resume = false;
-        draft.updated_at = timestamp;
-        this.#finishRecovery(draft);
-        recoveryFinished = true;
-        recovered.push({
-          task_id: taskId,
-          turn_id: interruptedTurnIds[interruptedTurnIds.length - 1] ?? null,
-          action: "recovered_interrupted",
-          status: "interrupted",
-          reason: lastTurnReason,
-          diagnostics: { interrupted_reason: "host_restarted" },
-          orphan_process: orphanProcess
-        });
-      } catch (error) {
-        if (error.code !== "task_owner_conflict") throw error;
-        this.#logger?.warn?.("task_recovery_conflict", {
-          task_id: taskId,
-          reason: error.details?.reason ?? null,
-          count: 1
-        });
-        const latestDoc = this.#readTaskDocument(taskId);
-        if (latestDoc) this.#cacheRecord(this.#hydrateRecord(latestDoc));
-      } finally {
-        if (!recoveryFinished && record.recovery_owner && sameOwner(record.recovery_owner, this.#owner)) {
-          this.#releaseRecoveryClaim(record);
-        }
-        this.#recoveringTasks.delete(taskId);
-      }
+      const entry = await this.#recoverSingleTask(taskId, timestamp);
+      if (entry) recovered.push(entry);
     }
     return { changed: recovered.length > 0, recovered };
   }
