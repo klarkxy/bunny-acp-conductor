@@ -101,9 +101,9 @@ export function caseTest(name, fn) {
     function codex(mode) {
       return { ...base, driver: "codex", args: [cli, mode, dir], wait_ms: mode === "hold" ? 0 : 8000 };
     }
-    function start() {
+    function start(overrides = {}) {
       const child = spawn(process.execPath, [server], {
-        cwd: dir, env: environment(dir), stdio: ["pipe", "pipe", "inherit"], windowsHide: true
+        cwd: dir, env: { ...environment(dir), ...overrides }, stdio: ["pipe", "pipe", "inherit"], windowsHide: true
       });
       const closed = new Promise((resolve) => child.once("close", resolve));
       children.push({ child, closed });

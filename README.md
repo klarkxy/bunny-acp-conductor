@@ -236,7 +236,9 @@ ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表�
 ```
 
 - `profiles` 条目沿用 `schemaVersion: 1` 校验结构：`profile_id`、`display_name`、`command`、`args`、`env_passthrough` 与 `permission`（`default: "deny"` 与 `allow: []`）为必填；`driver` 取 `acp` 或 `codex`，缺省 `acp`；`env` 只放模型选择等非敏感常量，凭据风格键名或值会被拒绝；`allowed_cwd_roots` 为可选的兼容过滤，不是 v2 授权前提。
-- 如需从宿主环境继承变量（例如代理或网关设置），把变量名放入 `env_passthrough`，值只在内存中使用。
+- 子进程默认继承宿主开发环境，过滤 `BUNNY_ACP_`、`MINIMAX_`、`NODE_TEST_` 前缀，最后应用显式常量。Windows 同名键忽略大小写。`env_passthrough` 保留为兼容声明，空数组仍继承宿主变量。服务只使用当前进程环境，不加载 Shell 配置。
+- 探测在服务目录运行。注册命令和相对 PATH 项以服务目录为基准，直接命令以任务目录为基准。派发返回 `cwd`、`cwd_source` 和 `launch`。省略目录时请核对 `cwd_hint`。环境诊断仅显示来源与存在性，目标变化见 `changed_since_probe`。
+- 自定义注册（含非敏感常量）独立持久化于 `<data-dir>/custom-agents.json`，不因常规发现刷新或缓存过期而丢失。续派按原来源重新解析，配置或目标变化时请重新探测并新建任务。旧任务缺少来源时仅使用已存命令、参数和宿主环境。
 - 凭据由外部 CLI 自己管理，不写入 `config.json`、任务记录或 prompt。
 
 ### 数据目录与恢复

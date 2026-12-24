@@ -41,15 +41,17 @@ export const PROFILE_DEFAULTS = Object.freeze({
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const INTERNAL_ENV_KEY_PATTERN = /^(BUNNY_ACP_|MINIMAX_|NODE_TEST_)/i;
-const SENSITIVE_ENV_KEY = /(?:^|[._-])(?:api[._-]?key|apikey|token|secret|passwd|password|credential|credentials|private[._-]?key|access[._-]?key|client[._-]?secret)(?:$|[._-])/i;
+export const SENSITIVE_KEY_PATTERN = /(?:^|[._-])(?:api[._-]?key|apikey|token|secret|passwd|password|passphrase|cookie|credential|credentials|authorization|private[._-]?key|access[._-]?key|client[._-]?secret)(?:$|[._-])/i;
 const SENSITIVE_VALUE_PATTERNS = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\bBearer\s+[A-Za-z0-9._~+/-]{8,}/,
+  /\bBasic\s+[A-Za-z0-9+/=]{6,}/,
+  /^\s*(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie)\s*:/i,
   /\bsk-[A-Za-z0-9_-]{8,}/,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/,
   /\bAKIA[0-9A-Z]{16}\b/,
-  /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i
+  /(?:https?|socks[45]h?):\/\/[^/\s@]+@|[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i
 ];
 
 export function isAbsolutePath(value) {
@@ -63,7 +65,7 @@ function hasControlChars(value) {
   return CONTROL_CHARS.test(value);
 }
 
-function valueLooksSensitive(value) {
+export function valueLooksSensitive(value) {
   return SENSITIVE_VALUE_PATTERNS.some((pattern) => pattern.test(value));
 }
 
@@ -93,7 +95,7 @@ function validateEnv(raw, fieldPath, errors) {
       errors.push({ path: entryPath, message: "value must be a string" });
       continue;
     }
-    if (SENSITIVE_ENV_KEY.test(key)) {
+    if (INTERNAL_ENV_KEY_PATTERN.test(key) || SENSITIVE_KEY_PATTERN.test(key)) {
       errors.push({ path: entryPath, message: "environment constants must not use credential-like names; use env_passthrough for values managed by the environment" });
     }
     if (valueLooksSensitive(value)) {
@@ -555,7 +557,7 @@ export function buildSpawnEnvironment(profile, env = process.env, platform = pro
     for (const [key, value] of Object.entries(env)) {
       if (typeof value !== "string") continue;
       if (INTERNAL_ENV_KEY_PATTERN.test(key)) continue;
-      childEnv[key] = value;
+      setEnvValue(childEnv, key, value, platform);
     }
   }
   for (const [key, value] of Object.entries(profile.env)) {
