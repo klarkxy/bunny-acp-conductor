@@ -1,0 +1,635 @@
+/* Adapted from openclaw/acpx efc2088abc49b0cb4fb867b4df9707b5ce90f72e
+ * (src/runtime/engine/reconnect.ts, src/acp/client.ts, src/acp/agent-command.ts)
+ * and Fei-Craft/Agent-Bridge 50f154f21fb7df37aaf65dfa0883a8b771e91911
+ * (src/agent_bridge/adapters/acp.py).
+ *
+ * MIT License
+ *
+ * Copyright (c) 2025 OpenClaw Team
+ * Copyright (c) 2026 Fei2411
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+import path from "node:path";
+import { execFile } from "node:child_process";
+import { createError, ERROR_CODES, isPlainObject } from "../errors.mjs";
+import { AcpError, asAcpError } from "./errors.mjs";
+
+export const GEMINI_ACP_FLAG_VERSION = Object.freeze([0, 33, 0]);
+const DEFAULT_GEMINI_VERSION_TIMEOUT_MS = 2000;
+
+export function basenameToken(command) {
+  if (typeof command !== "string" || command.trim() === "") return "";
+  const base = path.basename(command.trim().replace(/\\/g, "/")).toLowerCase();
+  return base.replace(/\.(exe|cmd|bat|ps1|com|mjs|cjs|js)$/i, "");
+}
+
+export function isGeminiCommand(command) {
+  return basenameToken(command) === "gemini";
+}
+
+export function parseGeminiVersion(output) {
+  if (typeof output !== "string" || output.trim() === "") return null;
+  const line = output
+    .split(/\r?\n/)
+    .map((entry) => entry.trim())
+    .find((entry) => /\d+\.\d+\.\d+/.test(entry));
+  if (!line) return null;
+  const match = /(\d+)\.(\d+)\.(\d+)/.exec(line);
+  if (!match) return null;
+  return {
+    raw: `${match[1]}.${match[2]}.${match[3]}`,
+    parts: [Number(match[1]), Number(match[2]), Number(match[3])]
+  };
+}
+
+export function compareVersionParts(left, right) {
+  const length = Math.max(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    const a = left[index] ?? 0;
+    const b = right[index] ?? 0;
+    if (a !== b) return a - b;
+  }
+  return 0;
+}
+
+function defaultReadCommandOutput(command, args, { env, cwd, timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS } = {}) {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        command,
+        args,
+        {
+          cwd,
+          env,
+          shell: false,
+          windowsHide: true,
+          timeout: timeoutMs,
+          maxBuffer: 64 * 1024
+        },
+        (error, stdout, stderr) => {
+          if (error) {
+            const combined = `${typeof stdout === "string" ? stdout : ""}\n${typeof stderr === "string" ? stderr : ""}`.trim();
+            resolve(combined || null);
+            return;
+          }
+          const combined = `${typeof stdout === "string" ? stdout : ""}\n${typeof stderr === "string" ? stderr : ""}`.trim();
+          resolve(combined || null);
+        }
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function resolveGeminiCommandArgs(
+  command,
+  args,
+  {
+    readVersionOutput = null,
+    versionCommand = command,
+    versionPrefixArgs = [],
+    env = process.env,
+    cwd = process.cwd(),
+    timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS
+  } = {}
+) {
+  const original = Array.isArray(args) ? [...args] : [];
+  if (!isGeminiCommand(command) || !original.includes("--acp")) {
+    return { args: original, adapted: false, version: null, flag: null };
+  }
+  let output = null;
+  try {
+    output = typeof readVersionOutput === "function"
+      ? await readVersionOutput(versionCommand, [...versionPrefixArgs, "--version"], timeoutMs)
+      : await defaultReadCommandOutput(versionCommand, [...versionPrefixArgs, "--version"], { env, cwd, timeoutMs });
+  } catch {
+    output = null;
+  }
+  const version = parseGeminiVersion(output);
+  if (version && compareVersionParts(version.parts, GEMINI_ACP_FLAG_VERSION) < 0) {
+    return {
+      args: original.map((arg) => (arg === "--acp" ? "--experimental-acp" : arg)),
+      adapted: true,
+      version: version.raw,
+      flag: "--experimental-acp"
+    };
+  }
+  return {
+    args: original,
+    adapted: false,
+    version: version?.raw ?? null,
+    flag: "--acp"
+  };
+}
+
+export async function adaptLaunchPlanForAcp(launchPlan, { cwd, env, readVersionOutput } = {}) {
+  if (!isPlainObject(launchPlan)) return { launchPlan, adaptation: null };
+  const logicalCommand = typeof launchPlan.command === "string" && launchPlan.command.length > 0
+    ? launchPlan.command
+    : (typeof launchPlan.spawnCommand === "string" ? launchPlan.spawnCommand : "");
+  const hasSpawnArgs = Array.isArray(launchPlan.spawnArgs);
+  const targetArgs = hasSpawnArgs
+    ? launchPlan.spawnArgs
+    : (Array.isArray(launchPlan.args) ? launchPlan.args : []);
+  if (!isGeminiCommand(logicalCommand) || !targetArgs.includes("--acp")) {
+    return { launchPlan, adaptation: null };
+  }
+  const spawnCommand = typeof launchPlan.spawnCommand === "string" && launchPlan.spawnCommand.length > 0
+    ? launchPlan.spawnCommand
+    : logicalCommand;
+  const versionPrefixArgs = launchPlan.shimType === "npm-node-shim" && hasSpawnArgs && launchPlan.spawnArgs.length > 0
+    ? [launchPlan.spawnArgs[0]]
+    : [];
+  const effectiveEnv = isPlainObject(launchPlan.env) ? launchPlan.env : (isPlainObject(env) ? env : process.env);
+  const resolved = await resolveGeminiCommandArgs(logicalCommand, targetArgs, {
+    readVersionOutput,
+    versionCommand: spawnCommand,
+    versionPrefixArgs,
+    env: effectiveEnv,
+    cwd: typeof launchPlan.cwd === "string" && launchPlan.cwd.length > 0 ? launchPlan.cwd : cwd
+  });
+  if (!resolved.adapted) {
+    return {
+      launchPlan,
+      adaptation: resolved.version ? { cli: "gemini", version: resolved.version, acp_flag: resolved.flag } : null
+    };
+  }
+  const nextPlan = {
+    ...launchPlan,
+    ...(hasSpawnArgs ? { spawnArgs: resolved.args } : { args: resolved.args })
+  };
+  if (Array.isArray(launchPlan.args)) {
+    nextPlan.args = launchPlan.args.map((arg) => (arg === "--acp" ? "--experimental-acp" : arg));
+  }
+  return {
+    launchPlan: nextPlan,
+    adaptation: {
+      cli: "gemini",
+      version: resolved.version,
+      acp_flag: resolved.flag,
+      rewritten_from: "--acp"
+    }
+  };
+}
+
+export function isMethodNotFoundError(error) {
+  try {
+    const acpError = asAcpError(error);
+    return acpError.code === ERROR_CODES.AGENT_ERROR &&
+      isPlainObject(acpError.details) &&
+      acpError.details.jsonrpc_code === -32601;
+  } catch {
+    return false;
+  }
+}
+
+export function isSessionNotFoundError(error) {
+  try {
+    const acpError = asAcpError(error);
+    if (acpError.code === "session_not_found") return true;
+    return acpError.code === ERROR_CODES.AGENT_ERROR &&
+      isPlainObject(acpError.details) &&
+      acpError.details.jsonrpc_code === -32002;
+  } catch {
+    return false;
+  }
+}
+
+export function planSessionRestore(capabilities) {
+  const canResume = capabilities?.sessionCapabilities?.resume === true;
+  const canLoad = capabilities?.loadSession === true;
+  if (canResume && canLoad) {
+    return { primary: "session/resume", fallback: "session/load", canResume, canLoad };
+  }
+  if (canResume) {
+    return { primary: "session/resume", fallback: null, canResume, canLoad };
+  }
+  if (canLoad) {
+    return { primary: "session/load", fallback: null, canResume, canLoad };
+  }
+  return { primary: null, fallback: null, canResume, canLoad };
+}
+
+export function shouldFallbackFromResumeToLoad(error, plan) {
+  return Boolean(
+    plan &&
+    plan.primary === "session/resume" &&
+    plan.fallback === "session/load" &&
+    isMethodNotFoundError(error)
+  );
+}
+
+export function mapSessionRestoreError(error, { method, sessionId, capabilities } = {}) {
+  const acpError = asAcpError(error);
+  const existingDetails = isPlainObject(acpError.details) ? acpError.details : {};
+  const phase = method === "session/resume" ? "session_resume" : "session_load";
+  if (acpError.code === ERROR_CODES.AUTH_REQUIRED) {
+    return new AcpError(createError(acpError.code, acpError.message, {
+      retryable: false,
+      details: {
+        ...existingDetails,
+        phase,
+        method,
+        session_id: sessionId ?? null
+      }
+    }));
+  }
+  if (acpError.code === ERROR_CODES.REQUEST_TIMEOUT || acpError.code === ERROR_CODES.PROCESS_EXITED) {
+    return new AcpError(createError(acpError.code, acpError.message, {
+      retryable: false,
+      details: {
+        ...existingDetails,
+        phase: existingDetails.phase ?? phase,
+        method: existingDetails.method ?? method,
+        session_id: sessionId ?? null
+      }
+    }));
+  }
+  if (isMethodNotFoundError(acpError)) {
+    return new AcpError(createError(
+      "session_resume_unsupported",
+      `External agent does not support restoring session ${sessionId} through ${method}.`,
+      {
+        retryable: false,
+        details: {
+          phase,
+          session_id: sessionId ?? null,
+          method,
+          reason: "method_not_found",
+          jsonrpc_code: -32601,
+          declared_load_session: capabilities?.loadSession === true,
+          declared_session_resume: capabilities?.sessionCapabilities?.resume === true
+        }
+      }
+    ));
+  }
+  if (isSessionNotFoundError(acpError)) {
+    return new AcpError(createError(
+      "session_not_found",
+      `External agent could not find session ${sessionId} during ${method}.`,
+      {
+        retryable: false,
+        details: {
+          phase,
+          session_id: sessionId ?? null,
+          method,
+          reason: "session_not_found",
+          jsonrpc_code: existingDetails.jsonrpc_code ?? -32002,
+          agent_message: existingDetails.agent_message ?? null
+        }
+      }
+    ));
+  }
+  return acpError;
+}
+
+function normalizeNonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function flattenConfigOptionChoices(rawOptions) {
+  if (!Array.isArray(rawOptions)) return [];
+  const entries = [];
+  const seen = new Set();
+  const pushOption = (value, name) => {
+    const normalizedValue = normalizeNonEmptyString(value);
+    if (!normalizedValue || seen.has(normalizedValue)) return;
+    seen.add(normalizedValue);
+    entries.push({
+      value: normalizedValue,
+      name: normalizeNonEmptyString(name) ?? normalizedValue
+    });
+  };
+  for (const item of rawOptions) {
+    if (typeof item === "string") {
+      pushOption(item, item);
+      continue;
+    }
+    if (!isPlainObject(item)) continue;
+    if (Array.isArray(item.options)) {
+      for (const nested of item.options) {
+        if (typeof nested === "string") pushOption(nested, nested);
+        else if (isPlainObject(nested)) pushOption(nested.value ?? nested.id, nested.name ?? nested.label);
+      }
+      continue;
+    }
+    pushOption(item.value ?? item.id, item.name ?? item.label);
+  }
+  return entries;
+}
+
+function normalizeConfigOptions(rawConfigOptions) {
+  if (!Array.isArray(rawConfigOptions)) return null;
+  const normalized = [];
+  for (const entry of rawConfigOptions) {
+    if (!isPlainObject(entry)) continue;
+    const id = normalizeNonEmptyString(entry.id ?? entry.configId);
+    if (!id) continue;
+    const category = normalizeNonEmptyString(entry.category);
+    const name = normalizeNonEmptyString(entry.name) ?? id;
+    const currentValue = normalizeNonEmptyString(entry.currentValue ?? entry.current_value);
+    const options = flattenConfigOptionChoices(entry.options);
+    const values = options.map((choice) => choice.value);
+    if (currentValue && !values.includes(currentValue)) {
+      values.unshift(currentValue);
+      options.unshift({ value: currentValue, name: currentValue });
+    }
+    normalized.push({
+      id,
+      category,
+      name,
+      currentValue,
+      values,
+      options
+    });
+  }
+  return normalized;
+}
+
+function normalizeLegacyModes(rawModes) {
+  if (!isPlainObject(rawModes)) return null;
+  const currentModeId = normalizeNonEmptyString(rawModes.currentModeId ?? rawModes.current_mode_id);
+  const availableModeIds = [];
+  const seen = new Set();
+  const addId = (value) => {
+    const id = normalizeNonEmptyString(value);
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    availableModeIds.push(id);
+  };
+  if (Array.isArray(rawModes.availableModes)) {
+    for (const entry of rawModes.availableModes) {
+      if (typeof entry === "string") addId(entry);
+      else if (isPlainObject(entry)) addId(entry.id ?? entry.modeId);
+    }
+  }
+  if (currentModeId) addId(currentModeId);
+  if (!currentModeId && availableModeIds.length === 0) return null;
+  return { currentModeId, availableModeIds };
+}
+
+function normalizeLegacyModels(rawModels) {
+  if (!isPlainObject(rawModels)) return null;
+  const currentModelId = normalizeNonEmptyString(rawModels.currentModelId ?? rawModels.current_model_id);
+  const availableModelIds = [];
+  const seen = new Set();
+  const addId = (value) => {
+    const id = normalizeNonEmptyString(value);
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    availableModelIds.push(id);
+  };
+  if (Array.isArray(rawModels.availableModels)) {
+    for (const entry of rawModels.availableModels) {
+      if (typeof entry === "string") addId(entry);
+      else if (isPlainObject(entry)) addId(entry.modelId ?? entry.id ?? entry.value);
+    }
+  }
+  if (currentModelId) addId(currentModelId);
+  if (!currentModelId && availableModelIds.length === 0) return null;
+  return { currentModelId, availableModelIds };
+}
+
+export function createSessionConfigState() {
+  return {
+    configOptions: null,
+    legacyModes: null,
+    legacyModels: null,
+    appliedMode: null,
+    appliedModel: null
+  };
+}
+
+export function applySessionConfigResponse(state, response) {
+  if (!state || !isPlainObject(response)) return state;
+  const configOptions = normalizeConfigOptions(response.configOptions ?? response.config_options);
+  if (configOptions !== null) state.configOptions = configOptions;
+  const legacyModes = normalizeLegacyModes(response.modes);
+  if (legacyModes !== null) state.legacyModes = legacyModes;
+  const legacyModels = normalizeLegacyModels(response.models);
+  if (legacyModels !== null) state.legacyModels = legacyModels;
+  return state;
+}
+
+export function applySessionConfigUpdate(state, normalizedEvent) {
+  if (!state || !isPlainObject(normalizedEvent) || !isPlainObject(normalizedEvent.payload)) return state;
+  if (normalizedEvent.type === "config_option_update") {
+    const configOptions = normalizeConfigOptions(
+      normalizedEvent.payload.configOptions ?? normalizedEvent.payload.config_options
+    );
+    if (configOptions !== null) state.configOptions = configOptions;
+  } else if (normalizedEvent.type === "current_mode_update") {
+    const currentModeId = normalizeNonEmptyString(
+      normalizedEvent.payload.currentModeId ?? normalizedEvent.payload.modeId ?? normalizedEvent.payload.current_mode_id
+    );
+    if (currentModeId) {
+      const existing = state.legacyModes?.availableModeIds ?? [];
+      const availableModeIds = existing.includes(currentModeId) ? [...existing] : [currentModeId, ...existing];
+      state.legacyModes = { currentModeId, availableModeIds };
+    }
+  }
+  return state;
+}
+
+export function findConfigOption(state, { category = null, id = null } = {}) {
+  if (!state || !Array.isArray(state.configOptions)) return null;
+  if (category) {
+    const byCategory = state.configOptions.find((option) => option.category === category);
+    if (byCategory) return byCategory;
+  }
+  if (id) {
+    const byId = state.configOptions.find((option) => option.id === id);
+    if (byId) return byId;
+  }
+  return null;
+}
+
+export function getModelConfigMeta(state) {
+  const option = findConfigOption(state, { category: "model", id: "model" });
+  if (option) {
+    return {
+      advertised: true,
+      transport: "config_option",
+      configId: option.id,
+      currentModelId: option.currentValue,
+      availableModelIds: option.values.length > 0 ? [...option.values] : null
+    };
+  }
+  if (state?.legacyModels) {
+    return {
+      advertised: true,
+      transport: "legacy_set_model",
+      configId: null,
+      currentModelId: state.legacyModels.currentModelId,
+      availableModelIds: state.legacyModels.availableModelIds.length > 0
+        ? [...state.legacyModels.availableModelIds]
+        : null
+    };
+  }
+  return {
+    advertised: false,
+    transport: "config_option",
+    configId: "model",
+    currentModelId: null,
+    availableModelIds: null
+  };
+}
+
+export function getModeConfigMeta(state) {
+  const option = findConfigOption(state, { category: "mode", id: "mode" });
+  const legacy = state?.legacyModes ?? null;
+  const available = [];
+  const seen = new Set();
+  const add = (id) => {
+    if (typeof id !== "string" || id.length === 0 || seen.has(id)) return;
+    seen.add(id);
+    available.push(id);
+  };
+  if (legacy) {
+    for (const id of legacy.availableModeIds) add(id);
+  }
+  if (option) {
+    for (const id of option.values) add(id);
+  }
+  const currentModeId = legacy?.currentModeId ?? option?.currentValue ?? null;
+  const advertised = Boolean(legacy || option);
+  return {
+    advertised,
+    configId: option?.id ?? null,
+    currentModeId,
+    availableModeIds: available.length > 0 ? available : null
+  };
+}
+
+export function summarizeConfigOptions(state) {
+  if (!state || !Array.isArray(state.configOptions)) return null;
+  return state.configOptions.map((option) => ({
+    id: option.id,
+    category: option.category,
+    current_value: option.currentValue,
+    values: [...option.values]
+  }));
+}
+
+function resolveGenericRequestedModel(requestedModel, modelMeta) {
+  const trimmed = normalizeNonEmptyString(requestedModel);
+  if (!trimmed) {
+    return { ok: false, reason: "invalid_model", hint: "Model must be a non-empty string." };
+  }
+  const available = modelMeta?.availableModelIds;
+  if (!modelMeta?.advertised || !Array.isArray(available) || available.length === 0) {
+    return { ok: true, value: trimmed };
+  }
+  if (available.includes(trimmed)) {
+    return { ok: true, value: trimmed };
+  }
+  const lower = trimmed.toLowerCase();
+  const exactInsensitive = available.find((entry) => entry.toLowerCase() === lower);
+  if (exactInsensitive) {
+    return { ok: true, value: exactInsensitive };
+  }
+  return {
+    ok: false,
+    reason: "model_not_supported",
+    hint: `Requested model "${trimmed}" is not advertised by this session.`
+  };
+}
+
+function resolveOpenCodeRequestedModel(requestedModel, modelMeta) {
+  const trimmed = normalizeNonEmptyString(requestedModel);
+  if (!trimmed) {
+    return { ok: false, reason: "invalid_model", hint: "Model must be a non-empty string." };
+  }
+  const available = modelMeta?.availableModelIds;
+  if (!modelMeta?.advertised || !Array.isArray(available) || available.length === 0) {
+    return { ok: true, value: trimmed };
+  }
+  if (available.includes(trimmed)) {
+    return { ok: true, value: trimmed };
+  }
+  const lower = trimmed.toLowerCase();
+  const exactInsensitive = available.find((entry) => entry.toLowerCase() === lower);
+  if (exactInsensitive) {
+    return { ok: true, value: exactInsensitive };
+  }
+  if (!trimmed.includes("/")) {
+    const suffix = `/${lower}`;
+    const matches = available.filter((entry) => entry.toLowerCase().endsWith(suffix));
+    if (matches.length === 1) {
+      return { ok: true, value: matches[0] };
+    }
+    if (matches.length > 1) {
+      return {
+        ok: false,
+        reason: "ambiguous_model",
+        matches,
+        hint: `Model "${trimmed}" matches multiple OpenCode providers; specify provider/model explicitly.`
+      };
+    }
+  }
+  return {
+    ok: false,
+    reason: "model_not_supported",
+    hint: `OpenCode model "${trimmed}" is not advertised; use a provider/model identifier offered by the session.`
+  };
+}
+
+const ADAPTERS = Object.freeze({
+  opencode: Object.freeze({
+    id: "opencode",
+    resolveRequestedModel: resolveOpenCodeRequestedModel
+  }),
+  "claude-agent-acp": Object.freeze({
+    id: "claude-agent-acp",
+    resolveRequestedModel: resolveGenericRequestedModel
+  }),
+  kimi: Object.freeze({
+    id: "kimi",
+    resolveRequestedModel: resolveGenericRequestedModel
+  }),
+  gemini: Object.freeze({
+    id: "gemini",
+    resolveRequestedModel: resolveGenericRequestedModel
+  }),
+  generic: Object.freeze({
+    id: "generic",
+    resolveRequestedModel: resolveGenericRequestedModel
+  })
+});
+
+function matchBuiltinAdapterId(value) {
+  const token = basenameToken(value);
+  if (!token) return null;
+  if (token === "opencode") return "opencode";
+  if (token === "claude-agent-acp" || token === "claude-code-acp") return "claude-agent-acp";
+  if (token === "kimi" || token === "kimi-cli") return "kimi";
+  if (token === "gemini" || token === "gemini-cli") return "gemini";
+  return null;
+}
+
+export function resolveAcpAgentAdapter({ agentId = null, profileId = null, command = null, agentInfo = null } = {}) {
+  for (const candidate of [agentId, profileId, command, agentInfo?.name]) {
+    const matched = matchBuiltinAdapterId(candidate);
+    if (matched) return ADAPTERS[matched];
+  }
+  return ADAPTERS.generic;
+}

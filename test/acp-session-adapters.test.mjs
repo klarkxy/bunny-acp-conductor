@@ -1,0 +1,502 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { AcpDriver } from "../src/drivers/acp-driver.mjs";
+import {
+  adaptLaunchPlanForAcp,
+  resolveAcpAgentAdapter,
+  resolveGeminiCommandArgs
+} from "../src/acp/session-adapters.mjs";
+import { normalizePromptBlocks } from "../src/conductor/prompt.mjs";
+import { createTempDir, removeTempDir } from "./fixtures/acp-test-helpers.mjs";
+import { caseTest } from "./fixtures/stdio.mjs";
+
+const fixtureDir = path.dirname(fileURLToPath(import.meta.url));
+const fakeAgentPath = path.join(fixtureDir, "fixtures", "fake-acp-agent.mjs");
+const fakeAdapterPath = path.join(fixtureDir, "fixtures", "fake-acp-adapter-agent.mjs");
+
+function readTrace(tracePath) {
+  if (!fs.existsSync(tracePath)) return [];
+  return fs.readFileSync(tracePath, "utf8")
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+function receivedMethods(tracePath) {
+  return readTrace(tracePath)
+    .filter((entry) => entry.direction === "received" && typeof entry.message?.method === "string")
+    .map((entry) => entry.message.method);
+}
+
+function makeDriver(args, { requestTimeoutMs, readVersionOutput, command = process.execPath, profileId } = {}) {
+  return new AcpDriver({
+    launchPlan: {
+      command,
+      args,
+      ...(profileId ? { profile_id: profileId } : {}),
+      env: process.env
+    },
+    ...(requestTimeoutMs !== undefined ? { requestTimeoutMs } : {}),
+    ...(readVersionOutput !== undefined ? { readVersionOutput } : {})
+  });
+}
+
+test("capability-based session restore prefers session/resume, falls back only on -32601 with loadSession, and never creates a fresh session", async () => {
+  const dir = createTempDir("bac-restore-order-");
+  try {
+    // 1. Both resume and load declared -> prefers session/resume, zero session/load or session/new.
+    {
+      const tracePath = path.join(dir, "both.jsonl");
+      const driver = makeDriver([fakeAgentPath, "--scenario", "default", "--trace", tracePath]);
+      try {
+        const result = await driver.runTurn({
+          cwd: dir,
+          promptBlocks: normalizePromptBlocks("hello"),
+          externalSessionId: "sess-both"
+        });
+        assert.equal(result.stopReason, "end_turn");
+        assert.equal(result.externalSessionId, "sess-both");
+        assert.equal(result.diagnostics.session_restore_method, "session/resume");
+        const methods = receivedMethods(tracePath);
+        assert.equal(methods.filter((m) => m === "session/resume").length, 1);
+        assert.equal(methods.filter((m) => m === "session/load").length, 0);
+        assert.equal(methods.filter((m) => m === "session/new").length, 0);
+        assert.equal(methods.filter((m) => m === "session/prompt").length, 1);
+      } finally {
+        await driver.close();
+      }
+    }
+
+    // 2. Resume-only declared -> uses session/resume, zero session/load or session/new.
+    {
+      const tracePath = path.join(dir, "resume-only.jsonl");
+      const driver = makeDriver([fakeAgentPath, "--scenario", "resume-only", "--trace", tracePath]);
+      try {
+        const result = await driver.runTurn({
+          cwd: dir,
+          promptBlocks: normalizePromptBlocks("hello"),
+          externalSessionId: "sess-resume-only"
+        });
+        assert.equal(result.stopReason, "end_turn");
+        assert.equal(result.diagnostics.session_restore_method, "session/resume");
+        const methods = receivedMethods(tracePath);
+        assert.equal(methods.filter((m) => m === "session/resume").length, 1);
+        assert.equal(methods.filter((m) => m === "session/load").length, 0);
+        assert.equal(methods.filter((m) => m === "session/new").length, 0);
+        assert.equal(methods.filter((m) => m === "session/prompt").length, 1);
+      } finally {
+        await driver.close();
+      }
+    }
+
+    // 3. Load-only declared -> uses session/load with replay isolation, zero session/resume or session/new.
+    {
+      const tracePath = path.join(dir, "load-only.jsonl");
+      const events = [];
+      const driver = makeDriver([fakeAgentPath, "--scenario", "load-only", "--trace", tracePath]);
+      try {
+        const result = await driver.runTurn({
+          cwd: dir,
+          promptBlocks: normalizePromptBlocks("hello"),
+          externalSessionId: "sess-load-only",
+          onSessionUpdate: (event) => events.push(event)
+        });
+        assert.equal(result.stopReason, "end_turn");
+        assert.equal(result.diagnostics.session_restore_method, "session/load");
+        const methods = receivedMethods(tracePath);
+        assert.equal(methods.filter((m) => m === "session/resume").length, 0);
+        assert.equal(methods.filter((m) => m === "session/load").length, 1);
+        assert.equal(methods.filter((m) => m === "session/new").length, 0);
+        assert.equal(methods.filter((m) => m === "session/prompt").length, 1);
+        const replayed = events.find((e) => e.payload?.content?.text === "replayed");
+        assert.equal(replayed?.replay, true);
+      } finally {
+        await driver.close();
+      }
+    }
+
+    // 4. Both declared, session/resume returns -32601 -> falls back to session/load.
+    {
+      const tracePath = path.join(dir, "fallback.jsonl");
+      const events = [];
+      const driver = makeDriver([fakeAgentPath, "--scenario", "resume-method-not-found", "--trace", tracePath]);
+      try {
+        const result = await driver.runTurn({
+          cwd: dir,
+          promptBlocks: normalizePromptBlocks("hello"),
+          externalSessionId: "sess-fallback",
+          onSessionUpdate: (event) => events.push(event)
+        });
+        assert.equal(result.stopReason, "end_turn");
+        assert.equal(result.diagnostics.session_restore_method, "session/load");
+        assert.equal(result.diagnostics.session_resume_fallback, "method_not_found");
+        const methods = receivedMethods(tracePath);
+        assert.equal(methods.filter((m) => m === "session/resume").length, 1);
+        assert.equal(methods.filter((m) => m === "session/load").length, 1);
+        assert.equal(methods.filter((m) => m === "session/new").length, 0);
+        assert.equal(methods.filter((m) => m === "session/prompt").length, 1);
+        assert.equal(events.find((e) => e.payload?.content?.text === "replayed")?.replay, true);
+      } finally {
+        await driver.close();
+      }
+    }
+
+    // 5. Neither capability declared -> fails with session_resume_unsupported, zero restore/new/prompt RPCs.
+    {
+      const tracePath = path.join(dir, "none.jsonl");
+      const driver = makeDriver([fakeAgentPath, "--scenario", "no-capabilities", "--trace", tracePath]);
+      try {
+        await assert.rejects(
+          driver.runTurn({
+            cwd: dir,
+            promptBlocks: normalizePromptBlocks("hello"),
+            externalSessionId: "sess-none"
+          }),
+          (error) => {
+            assert.equal(error.code, "session_resume_unsupported");
+            assert.equal(error.details.reason, "capability_not_declared");
+            assert.equal(error.details.prompt_delivered, false);
+            return true;
+          }
+        );
+        const methods = receivedMethods(tracePath);
+        assert.equal(methods.includes("session/resume"), false);
+        assert.equal(methods.includes("session/load"), false);
+        assert.equal(methods.includes("session/new"), false);
+        assert.equal(methods.includes("session/prompt"), false);
+      } finally {
+        await driver.close();
+      }
+    }
+
+    // 6. Resume-only returns -32601 -> fails with session_resume_unsupported, no fallback or new.
+    {
+      const tracePath = path.join(dir, "resume-only-32601.jsonl");
+      const driver = makeDriver([fakeAgentPath, "--scenario", "resume-only-method-not-found", "--trace", tracePath]);
+      try {
+        await assert.rejects(
+          driver.runTurn({
+            cwd: dir,
+            promptBlocks: normalizePromptBlocks("hello"),
+            externalSessionId: "sess-only-32601"
+          }),
+          (error) => {
+            assert.equal(error.code, "session_resume_unsupported");
+            assert.equal(error.details.method, "session/resume");
+            assert.equal(error.details.prompt_delivered, false);
+            return true;
+          }
+        );
+        const methods = receivedMethods(tracePath);
+        assert.equal(methods.filter((m) => m === "session/resume").length, 1);
+        assert.equal(methods.includes("session/load"), false);
+        assert.equal(methods.includes("session/new"), false);
+        assert.equal(methods.includes("session/prompt"), false);
+      } finally {
+        await driver.close();
+      }
+    }
+
+    // 7. Error non-fallback matrix: not_found, auth_required, disconnect, timeout never fall back to load/new.
+    const failureCases = [
+      { scenario: "resume-not-found", expectedCode: "session_not_found" },
+      { scenario: "load-not-found", expectedCode: "session_not_found" },
+      { scenario: "resume-auth-error", expectedCode: "auth_required" },
+      { scenario: "load-auth-error", expectedCode: "auth_required" },
+      { scenario: "resume-exit", expectedCode: "process_exited" },
+      { scenario: "resume-no-response", expectedCode: "request_timeout", requestTimeoutMs: 250 }
+    ];
+    for (const item of failureCases) {
+      const tracePath = path.join(dir, `${item.scenario}.jsonl`);
+      const driver = makeDriver([fakeAgentPath, "--scenario", item.scenario, "--trace", tracePath], {
+        requestTimeoutMs: item.requestTimeoutMs
+      });
+      try {
+        await assert.rejects(
+          driver.runTurn({
+            cwd: dir,
+            promptBlocks: normalizePromptBlocks("hello"),
+            externalSessionId: `sess-${item.scenario}`
+          }),
+          (error) => {
+            assert.equal(error.code, item.expectedCode, item.scenario);
+            assert.equal(error.details.prompt_delivered, false, item.scenario);
+            return true;
+          }
+        );
+        const methods = receivedMethods(tracePath);
+        assert.equal(methods.includes("session/new"), false, item.scenario);
+        assert.equal(methods.includes("session/prompt"), false, item.scenario);
+        if (item.scenario.startsWith("resume-")) {
+          assert.equal(methods.includes("session/load"), false, item.scenario);
+        }
+      } finally {
+        await driver.close();
+      }
+    }
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test("Gemini CLI command adaptation rewrites --acp to --experimental-acp only with explicit version < 0.33.0", async () => {
+  const oldRes = await resolveGeminiCommandArgs("gemini", ["--acp", "--extra"], {
+    readVersionOutput: async () => "0.32.9\n"
+  });
+  assert.deepEqual(oldRes.args, ["--experimental-acp", "--extra"]);
+  assert.equal(oldRes.adapted, true);
+  assert.equal(oldRes.version, "0.32.9");
+
+  const modernRes = await resolveGeminiCommandArgs("gemini", ["--acp"], {
+    readVersionOutput: async () => "gemini-cli 0.68.0\n"
+  });
+  assert.deepEqual(modernRes.args, ["--acp"]);
+  assert.equal(modernRes.adapted, false);
+  assert.equal(modernRes.version, "0.68.0");
+
+  const unknownRes = await resolveGeminiCommandArgs("gemini", ["--acp"], {
+    readVersionOutput: async () => null
+  });
+  assert.deepEqual(unknownRes.args, ["--acp"]);
+  assert.equal(unknownRes.adapted, false);
+
+  let nonGeminiProbed = false;
+  const nonGemini = await resolveGeminiCommandArgs("opencode", ["--acp"], {
+    readVersionOutput: async () => {
+      nonGeminiProbed = true;
+      return "0.1.0";
+    }
+  });
+  assert.equal(nonGeminiProbed, false);
+  assert.deepEqual(nonGemini.args, ["--acp"]);
+
+  const adaptedPlan = await adaptLaunchPlanForAcp(
+    {
+      command: "gemini",
+      args: ["--acp"],
+      spawnCommand: process.execPath,
+      spawnArgs: ["/path/to/gemini.js", "--acp"],
+      shimType: "npm-node-shim"
+    },
+    { readVersionOutput: async () => "0.31.2" }
+  );
+  assert.deepEqual(adaptedPlan.launchPlan.spawnArgs, ["/path/to/gemini.js", "--experimental-acp"]);
+  assert.deepEqual(adaptedPlan.launchPlan.args, ["--experimental-acp"]);
+  assert.equal(adaptedPlan.adaptation?.acp_flag, "--experimental-acp");
+
+  assert.equal(resolveAcpAgentAdapter({ agentId: "my-custom-tool", command: "/usr/bin/custom-cli" }).id, "generic");
+  assert.equal(resolveAcpAgentAdapter({ agentId: "opencode" }).id, "opencode");
+  assert.equal(resolveAcpAgentAdapter({ agentId: "claude-agent-acp" }).id, "claude-agent-acp");
+  assert.equal(resolveAcpAgentAdapter({ agentId: "kimi" }).id, "kimi");
+  assert.equal(resolveAcpAgentAdapter({ agentId: "gemini" }).id, "gemini");
+});
+
+caseTest("OpenCode contract resolves provider/model, rejects unsupported or ambiguous models without mutating task.model, and preserves on-request permissions", async ({ start, dir }) => {
+  const server = await start();
+  const trace = path.join(dir, "opencode.jsonl");
+  const base = {
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "opencode", "--trace", trace, "--request-permission"],
+    cwd: dir,
+    prompt: "hello",
+    permission_mode: "on-request",
+    wait_ms: 8000
+  };
+
+  // Bare model uniquely resolves to openai/gpt-5; on-request permission suspends rather than auto-approving.
+  const waiting = await server.dispatch({ ...base, model: "gpt-5" });
+  assert.equal(waiting.state, "waiting_permission", JSON.stringify(waiting));
+  assert.equal(waiting.pending_permissions.length, 1);
+  const completed = await server.send("respond_permission", {
+    task_id: waiting.task_id,
+    request_id: waiting.pending_permissions[0].request_id,
+    decision: "allow_once",
+    wait_ms: 8000
+  });
+  assert.equal(completed.state, "completed", JSON.stringify(completed));
+  assert.equal(completed.diagnostics.acp_adapter, "opencode");
+  assert.equal(completed.diagnostics.applied_model, "openai/gpt-5");
+  const parsed = JSON.parse(completed.output_text);
+  assert.equal(parsed.model, "openai/gpt-5");
+  assert.equal(parsed.permission.outcome.outcome, "selected");
+
+  const inspected = await server.inspect(waiting.task_id);
+  assert.equal(inspected.task.model, "openai/gpt-5");
+
+  // Ambiguous bare model fails cleanly and preserves task.model === "openai/gpt-5".
+  const ambiguous = await server.dispatch({ task_id: waiting.task_id, prompt: "ambig", model: "shared-model", wait_ms: 8000 });
+  assert.equal(ambiguous.state, "failed", JSON.stringify(ambiguous));
+  assert.equal(ambiguous.error.code, "session_setup_failed");
+  assert.equal(ambiguous.error.details.reason, "ambiguous_model");
+  assert.deepEqual(ambiguous.error.details.matching_models, ["anthropic/shared-model", "openai/shared-model"]);
+  assert.equal(ambiguous.diagnostics.prompt_delivered, false);
+  assert.equal((await server.inspect(waiting.task_id)).task.model, "openai/gpt-5");
+
+  // Unsupported model fails cleanly and preserves task.model === "openai/gpt-5".
+  const unsupported = await server.dispatch({ task_id: waiting.task_id, prompt: "bad", model: "bogus/x", wait_ms: 8000 });
+  assert.equal(unsupported.state, "failed", JSON.stringify(unsupported));
+  assert.equal(unsupported.error.code, "session_setup_failed");
+  assert.equal(unsupported.error.details.reason, "model_not_supported");
+  assert.equal(unsupported.diagnostics.prompt_delivered, false);
+  assert.equal((await server.inspect(waiting.task_id)).task.model, "openai/gpt-5");
+});
+
+caseTest("Claude Agent ACP contract sets mode/model (including legacy session/set_model) without bypassPermissions and keeps readonly denials", async ({ start, dir }) => {
+  const server = await start();
+  const trace = path.join(dir, "claude.jsonl");
+  const first = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "claude-agent-acp", "--legacy-models", "--request-permission", "--trace", trace],
+    cwd: dir,
+    prompt: "hello",
+    permission_mode: "readonly",
+    mode: "plan",
+    model: "claude-opus-4-1",
+    wait_ms: 8000
+  });
+  assert.equal(first.state, "completed", JSON.stringify(first));
+  assert.equal(first.diagnostics.acp_adapter, "claude-agent-acp");
+  assert.equal(first.diagnostics.applied_mode, "plan");
+  assert.equal(first.diagnostics.applied_model, "claude-opus-4-1");
+  const parsed = JSON.parse(first.output_text);
+  assert.equal(parsed.mode, "plan");
+  assert.equal(parsed.model, "claude-opus-4-1");
+  // Mode/model changes MUST NOT escalate readonly permission_mode!
+  assert.equal(parsed.permission.outcome.optionId, "reject-once");
+
+  const methods = readTrace(trace).filter((e) => e.direction === "received").map((e) => e.message);
+  assert.ok(methods.some((m) => m.method === "session/set_model" && m.params.modelId === "claude-opus-4-1"));
+  assert.equal(methods.some((m) => m.method === "session/set_mode" && m.params.modeId === "bypassPermissions"), false);
+
+  // Follow-up uses session/resume cleanly.
+  const second = await server.dispatch({ task_id: first.task_id, prompt: "second", wait_ms: 8000 });
+  assert.equal(second.state, "completed", JSON.stringify(second));
+  assert.equal(second.diagnostics.session_restore_method, "session/resume");
+});
+
+caseTest("Kimi contract refreshes configOptions after model selection, skips forced yolo, and reports unsupported modes cleanly", async ({ start, dir }) => {
+  const server = await start();
+  const trace = path.join(dir, "kimi.jsonl");
+  const first = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "kimi", "--request-permission", "--trace", trace],
+    cwd: dir,
+    prompt: "hello",
+    permission_mode: "readonly",
+    mode: "nonexistent-mode",
+    model: "kimi-k2-thinking",
+    wait_ms: 8000
+  });
+  assert.equal(first.state, "completed", JSON.stringify(first));
+  assert.equal(first.diagnostics.acp_adapter, "kimi");
+  assert.equal(first.diagnostics.mode_not_supported, true);
+  assert.equal(first.diagnostics.mode_warning?.reason, "mode_not_advertised");
+  assert.equal(first.diagnostics.applied_model, "kimi-k2-thinking");
+  assert.equal(first.diagnostics.config_options_refreshed, true);
+  const thinkingOption = first.diagnostics.config_options?.find((opt) => opt.id === "thinking");
+  assert.deepEqual(thinkingOption?.values, ["low", "medium", "high"]);
+
+  const parsed = JSON.parse(first.output_text);
+  assert.equal(parsed.mode, "default");
+  assert.equal(parsed.model, "kimi-k2-thinking");
+  assert.equal(parsed.permission.outcome.optionId, "reject-once");
+
+  const received = readTrace(trace).filter((e) => e.direction === "received").map((e) => e.message);
+  assert.equal(received.some((m) => m.method === "session/set_mode"), false);
+});
+
+caseTest("Gemini contract distinguishes session/config auth_required from session_setup_failed", async ({ start, dir }) => {
+  const server = await start();
+  const authFailed = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "gemini", "--auth-on", "session/set_config_option"],
+    cwd: dir,
+    prompt: "hello",
+    model: "gemini-2.5-flash",
+    wait_ms: 8000
+  });
+  assert.equal(authFailed.state, "failed", JSON.stringify(authFailed));
+  assert.equal(authFailed.error.code, "auth_required");
+  assert.equal(authFailed.diagnostics.prompt_delivered, false);
+
+  const configFailed = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "gemini", "--fail-config"],
+    cwd: dir,
+    prompt: "hello",
+    model: "gemini-2.5-flash",
+    wait_ms: 8000
+  });
+  assert.equal(configFailed.state, "failed", JSON.stringify(configFailed));
+  assert.equal(configFailed.error.code, "session_setup_failed");
+  assert.equal(configFailed.diagnostics.prompt_delivered, false);
+});
+
+caseTest("Generic custom ACP agent uses negotiated configId, detects unapplied model changes, forwards mcp_servers and isolates replay on load fallback", async ({ start, dir }) => {
+  const server = await start();
+  const trace = path.join(dir, "generic.jsonl");
+  const mcpServers = [{ name: "docs", type: "sse", url: "http://127.0.0.1:1/sse" }];
+
+  // 1. Custom configId ("selected_model") + mode via config option fallback + mcp_servers + load fallback replay isolation.
+  const first = await server.dispatch({
+    command: process.execPath,
+    args: [
+      fakeAdapterPath,
+      "--profile", "generic",
+      "--mode-via-config-only",
+      "--resume-error", "method_not_found",
+      "--replay-on-load",
+      "--trace", trace
+    ],
+    cwd: dir,
+    prompt: "hello",
+    mode: "architect",
+    model: "custom-v2",
+    mcp_servers: mcpServers,
+    wait_ms: 8000
+  });
+  assert.equal(first.state, "completed", JSON.stringify(first));
+  assert.equal(first.diagnostics.acp_adapter, "generic");
+  assert.equal(first.diagnostics.applied_mode, "architect");
+  assert.equal(first.diagnostics.applied_model, "custom-v2");
+  const parsedFirst = JSON.parse(first.output_text);
+  assert.equal(parsedFirst.mode, "architect");
+  assert.equal(parsedFirst.model, "custom-v2");
+
+  const second = await server.dispatch({
+    task_id: first.task_id,
+    prompt: "follow-up",
+    mcp_servers: mcpServers,
+    wait_ms: 8000
+  });
+  assert.equal(second.state, "completed", JSON.stringify(second));
+  assert.equal(second.diagnostics.session_restore_method, "session/load");
+  assert.equal(second.diagnostics.session_resume_fallback, "method_not_found");
+  assert.doesNotMatch(second.output_text, /replayed-history/);
+
+  const received = readTrace(trace).filter((e) => e.direction === "received").map((e) => e.message);
+  assert.ok(received.some((m) => m.method === "session/set_config_option" && m.params.configId === "selected_model" && m.params.value === "custom-v2"));
+  assert.ok(received.some((m) => m.method === "session/set_config_option" && m.params.configId === "work_mode" && m.params.value === "architect"));
+  assert.deepEqual(received.find((m) => m.method === "session/new")?.params?.mcpServers, mcpServers);
+  assert.deepEqual(received.find((m) => m.method === "session/load")?.params?.mcpServers, mcpServers);
+
+  // 2. Agent silently ignoring model change fails with model_not_applied instead of pretending model succeeded.
+  const ignored = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "generic", "--ignore-model-change"],
+    cwd: dir,
+    prompt: "hello",
+    model: "custom-v2",
+    wait_ms: 8000
+  });
+  assert.equal(ignored.state, "failed", JSON.stringify(ignored));
+  assert.equal(ignored.error.code, "session_setup_failed");
+  assert.equal(ignored.error.details.reason, "model_not_applied");
+  assert.equal(ignored.error.details.applied_model, "custom-v1");
+  assert.equal(ignored.diagnostics.prompt_delivered, false);
+  assert.equal((await server.inspect(ignored.task_id)).task.model, null);
+});

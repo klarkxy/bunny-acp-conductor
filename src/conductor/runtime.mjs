@@ -3610,7 +3610,19 @@ class ConductorCoreV2 {
     return plan;
   }
 
-  #createRun({ record, turn, driverName, launchPlan, promptRaw, mcpServers, externalSessionId }) {
+  #createRun({
+    record,
+    turn,
+    driverName,
+    launchPlan,
+    promptRaw,
+    mcpServers,
+    externalSessionId,
+    requestedModel = record.model ?? null,
+    requestedMode = record.mode ?? null,
+    modelSpecified = false,
+    modeSpecified = false
+  }) {
     const run = {
       taskId: record.task_id,
       turnId: turn.turn_id,
@@ -3622,6 +3634,12 @@ class ConductorCoreV2 {
       promptBlocks: promptRaw,
       launchPlan,
       mcpServers,
+      requestedModel,
+      requestedMode,
+      modelSpecified,
+      modeSpecified,
+      previousModel: record.model ?? null,
+      previousMode: record.mode ?? null,
       state: record.lifecycle_state,
       cancelRequested: false,
       cancelling: false,
@@ -3839,8 +3857,9 @@ class ConductorCoreV2 {
         promptBlocks: run.promptBlocks,
         externalSessionId: run.sessionId ?? null,
         permissionMode: run.record.permission_mode ?? "workspace-write",
-        model: run.record.model ?? null,
-        mode: run.record.mode ?? null,
+        model: run.requestedModel ?? null,
+        mode: run.requestedMode ?? null,
+        agentId: run.record.agent_id ?? null,
         mcpServers: run.mcpServers,
         onChildSpawned: (info) => this.#onDriverChildSpawned(run, info),
         onSessionId: (id) => this.#onDriverSessionId(run, id),
@@ -4008,6 +4027,22 @@ class ConductorCoreV2 {
       record.latest_turn_id = run.turnId;
       record.last_error = errorPlain ?? null;
       record.cancel_requested_at = null;
+      if (ok && typeof driverDiagnostics.applied_model === "string") {
+        record.model = driverDiagnostics.applied_model;
+      } else if (ok && !driverDiagnostics.model_not_supported) {
+        if (run.requestedModel !== null) record.model = run.requestedModel;
+        else if (run.modelSpecified) record.model = null;
+      } else {
+        record.model = run.previousModel ?? null;
+      }
+      if (ok && typeof driverDiagnostics.applied_mode === "string") {
+        record.mode = driverDiagnostics.applied_mode;
+      } else if (ok && !driverDiagnostics.mode_not_supported && !driverDiagnostics.mode_ignored) {
+        if (run.requestedMode !== null) record.mode = run.requestedMode;
+        else if (run.modeSpecified) record.mode = null;
+      } else {
+        record.mode = run.previousMode ?? null;
+      }
       this.#persist(record);
       try {
         this.#store.retainTerminalEvents(run.taskId);
@@ -4198,8 +4233,8 @@ class ConductorCoreV2 {
       driverName,
       cwd,
       permissionMode,
-      model,
-      mode,
+      model: null,
+      mode: null,
       metadata: { bunny_item_id: bunnyItem, bunny_task_id: bunnyTask },
       resumeSessionId,
       prompt,
@@ -4216,7 +4251,11 @@ class ConductorCoreV2 {
       launchPlan: resolved.launchPlan,
       promptRaw: prompt,
       mcpServers: args.mcp_servers,
-      externalSessionId: resumeSessionId
+      externalSessionId: resumeSessionId,
+      requestedModel: model,
+      requestedMode: mode,
+      modelSpecified: Object.prototype.hasOwnProperty.call(args, "model"),
+      modeSpecified: Object.prototype.hasOwnProperty.call(args, "mode")
     });
     this.#startDriver(run);
     return identity;
@@ -4364,8 +4403,6 @@ class ConductorCoreV2 {
     draft.turns.push(turn);
     draft.lifecycle_state = "starting";
     draft.permission_mode = permissionMode;
-    draft.model = model;
-    draft.mode = mode;
     draft.metadata = metadata;
     draft.forced_cancel = false;
     draft.active_child = null;
@@ -4386,7 +4423,11 @@ class ConductorCoreV2 {
       launchPlan,
       promptRaw: prompt,
       mcpServers: args.mcp_servers,
-      externalSessionId
+      externalSessionId,
+      requestedModel: model,
+      requestedMode: mode,
+      modelSpecified: Object.prototype.hasOwnProperty.call(args, "model"),
+      modeSpecified: Object.prototype.hasOwnProperty.call(args, "mode")
     });
     this.#startDriver(run);
     return identity;
