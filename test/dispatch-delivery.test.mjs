@@ -7,10 +7,27 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { requests } from "./fixtures/dispatch-auth.mjs";
 import { caseTest } from "./fixtures/stdio.mjs";
 
 const onePrompt = ["initialize", "session/new", "session/prompt"];
+
+function requests(dir) {
+  return readFileSync(join(dir, "acp.jsonl"), "utf8").trim().split("\n")
+    .map((line) => JSON.parse(line).message.method)
+    .filter((method) => ["initialize", "session/new", "session/prompt"].includes(method));
+}
+
+caseTest("auth: session/new fails before prompt delivery", async ({ start, acp, dir }) => {
+  const server = await start();
+  const result = await server.dispatch(acp("auth-required-session-new"));
+  assert.deepEqual(requests(dir), ["initialize", "session/new"]);
+  assert.equal(result.ok, true);
+  assert.equal(result.state, "failed");
+  assert.equal(result.error?.code, "auth_required");
+  assert.equal(result.diagnostics.prompt_delivered, false);
+  assert.equal(result.diagnostics.phase, "session_new");
+  assert.equal(result.diagnostics.method, "session/new");
+});
 
 function checkPhase(snapshot, phase) {
   assert.equal(snapshot.phase, phase);
