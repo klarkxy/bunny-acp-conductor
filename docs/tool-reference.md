@@ -161,7 +161,7 @@
 | `include_events` | boolean | 否 | `false` | 为 `true` 时附带内存事件缓冲中 `cursor > after_cursor` 的事件。 |
 | `after_cursor` | integer | 否 | `0` | 事件游标，非负整数。 |
 | `include_result` | boolean | 否 | `true` | 为 `true` 时附带最新轮次的结果或部分输出分页对象。 |
-| `result_cursor` | string | 否 | `"0"` | 结果字符偏移，十进制数字字符串，取自上次返回的 `next_result_cursor`；非法格式返回 `invalid_params`。 |
+| `result_cursor` | string | 否 | `"0"` | 原样传入 `next_result_cursor`。十进制偏移读取最新轮次，带幂等键的派发返回 `turn_id:偏移` 以续读原轮次。任务摘要仍反映当前状态。游标格式错误或轮次不属于该任务时返回 `invalid_params`。 |
 | `max_chars` | integer | 否 | `32000` | 1 到 60000；单页 `output_text` 最大字符数。 |
 
 **列表模式返回**：`{ "ok": true, "tasks": [TaskSummary...] }`，按 `updated_at` 倒序，最多 `limit` 条；损坏的任务文件记录 stderr 告警并跳过。
