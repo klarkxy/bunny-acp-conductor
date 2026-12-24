@@ -6,7 +6,7 @@ import { ERROR_CODES, createError, invalidParams, isPlainObject } from "../error
 import { TaskStore, TERMINAL_LIFECYCLE_STATES, ACTIVE_LIFECYCLE_STATES, toTaskSummary, phaseFromState } from "../task-store.mjs";
 import { discoverAgents } from "../discovery.mjs";
 import { resolveAgentLaunchPlan } from '../launch-plan.mjs';
-import { cachedAgent } from '../discovery.mjs';
+import { cachedAgent, registeredCustomAgent } from '../discovery.mjs';
 import { loadOptionalProfilesConfig } from "../profiles.mjs";
 import { createAgentDriver } from "../drivers/index.mjs";
 import { resolveDataDir } from "../paths.mjs";
@@ -3011,7 +3011,8 @@ function v2PublicAgentSnapshot(agent) {
     auth_methods: Array.isArray(agent.auth_methods) ? agent.auth_methods.map(String) : [],
     source,
     launch: agent.launch ?? null,
-    error_message: typeof agent.error_message === "string" ? agent.error_message : null
+    error_message: typeof agent.error_message === "string" ? agent.error_message : null,
+    ...(typeof agent.error_code === "string" ? { error_code: agent.error_code } : {})
   };
 }
 
@@ -3528,7 +3529,9 @@ class ConductorCoreV2 {
         details: {
           agent_id: agentId,
           available_ids: availableIds,
-          reason: agent ? (agent.reason ?? "probe_failed") : "not_found"
+          reason: agent ? (agent.reason ?? "probe_failed") : "not_found",
+          ...(typeof agent?.error_code === "string" ? { error_code: agent.error_code } : {}),
+          ...(typeof agent?.error_message === "string" ? { error_message: agent.error_message } : {})
         }
       });
     }
@@ -3544,7 +3547,8 @@ class ConductorCoreV2 {
 
   #planAgent(spec, id, driver, cwd, rawCwd) {
     const direct = spec.source === 'direct';
-    const plan = resolveAgentLaunchPlan(spec, {
+    const args = Array.isArray(spec.args) ? [...spec.args] : [];
+    const plan = resolveAgentLaunchPlan({ ...spec, args }, {
       cwd, base: direct ? cwd : process.cwd(), env: this.#env(), platform: this.#platform()
     });
     const previous = direct ? null : cachedAgent(this.#dataDir(), id);
@@ -3553,7 +3557,7 @@ class ConductorCoreV2 {
     }
     return {
       agent_id: id, profile_id: id, driver, launchPlan: plan,
-      launchDef: { command: spec.command, args: [...spec.args], source: spec.source, driver: spec.driver,
+      launchDef: { command: spec.command, args, source: spec.source, driver: spec.driver,
         signature: plan.signature, summary: plan.summary, cwd_source: rawCwd == null ? 'service' : 'explicit' }
     };
   }
@@ -3568,16 +3572,30 @@ class ConductorCoreV2 {
     let spec = saved;
     if (saved.source === 'config') {
       const config = loadOptionalProfilesConfig({ configPath: this.#configPath(), env: this.#env(), homedir: this.#options.homedir });
-      spec = config.profiles[id];
+      spec = config.profiles && Object.prototype.hasOwnProperty.call(config.profiles, id)
+        ? config.profiles[id]
+        : undefined;
     } else if (saved.source === 'custom') {
-      spec = cachedAgent(this.#dataDir(), id);
-      if (spec?.source !== 'custom') throw unavailable('Custom registration missing.');
+      spec = registeredCustomAgent(this.#dataDir(), id);
+      if (!spec || spec.source !== 'custom') throw unavailable('Custom registration missing.');
+      if (spec.invalid) throw unavailable('Custom registration is invalid or no longer supported.');
     }
     if (!spec) throw unavailable('Profile missing.');
-    const plan = resolveAgentLaunchPlan({ ...spec, source: saved.source ?? 'legacy' }, {
-      cwd: v2ValidateCwd(cwd), base: !saved.source || saved.source === 'direct' ? cwd : process.cwd(),
-      env: this.#env(), platform: this.#platform()
-    });
+    let plan;
+    try {
+      plan = resolveAgentLaunchPlan({ ...spec, source: saved.source ?? 'legacy' }, {
+        cwd: v2ValidateCwd(cwd), base: !saved.source || saved.source === 'direct' ? cwd : process.cwd(),
+        env: this.#env(), platform: this.#platform()
+      });
+    } catch (error) {
+      if (error?.code === 'invalid_params') {
+        throw unavailable('Launch options are no longer valid.');
+      }
+      if (error?.code === 'executable_not_found' || error?.code === 'invalid_command') {
+        throw unavailable('Executable not found or invalid.');
+      }
+      throw error;
+    }
     if (saved.signature && saved.signature !== plan.signature) throw unavailable('Launch configuration or target changed.');
     return plan;
   }
@@ -4297,15 +4315,14 @@ class ConductorCoreV2 {
     }
     this.#validatePromptForDriver(prompt, driverName);
     const launchPlan = this.#resolveStoredLaunch(record, record.cwd);
-    if (state === "interrupted" || state === "unknown" || forcedCancel) {
-      store.reopenTaskForForceResume(taskId);
-      record = store.getRecord(taskId) ?? record;
-      record.reopened_for_force_resume = true;
+    const draft = structuredClone(record);
+    if (!draft.launch || typeof draft.launch !== "object") {
+      draft.launch = { command: "", args: [] };
     }
-    record.launch.summary = launchPlan.summary;
+    draft.launch.summary = launchPlan.summary;
     const now = this.#nowIso();
     let turnIndex = 1;
-    for (const existingTurn of Array.isArray(record.turns) ? record.turns : []) {
+    for (const existingTurn of Array.isArray(draft.turns) ? draft.turns : []) {
       if (Number.isInteger(existingTurn?.turn_index) && existingTurn.turn_index >= turnIndex) {
         turnIndex = existingTurn.turn_index + 1;
       }
@@ -4341,22 +4358,23 @@ class ConductorCoreV2 {
       usage: null,
       diagnostics: null
     };
-    if (!Array.isArray(record.turns)) record.turns = [];
-    record.turns.push(turn);
-    record.lifecycle_state = "starting";
-    record.permission_mode = permissionMode;
-    record.model = model;
-    record.mode = mode;
-    record.metadata = metadata;
-    record.forced_cancel = false;
-    record.active_child = null;
-    record.active_turn_id = turnId;
-    record.latest_turn_id = turnId;
-    record.last_error = null;
-    record.status = "starting";
-    record.current_turn_id = turnId;
-    record.reopened_for_force_resume = false;
-    this.#persist(record);
+    if (!Array.isArray(draft.turns)) draft.turns = [];
+    draft.turns.push(turn);
+    draft.lifecycle_state = "starting";
+    draft.permission_mode = permissionMode;
+    draft.model = model;
+    draft.mode = mode;
+    draft.metadata = metadata;
+    draft.forced_cancel = false;
+    draft.active_child = null;
+    draft.active_turn_id = turnId;
+    draft.latest_turn_id = turnId;
+    draft.last_error = null;
+    draft.status = "starting";
+    draft.current_turn_id = turnId;
+    draft.reopened_for_force_resume = false;
+    this.#persist(draft);
+    record = draft;
     if (idempotencyKey !== null) store.rememberTurnIdempotency(taskId, idempotencyKey, turnId);
     const run = this.#createRun({
       record,

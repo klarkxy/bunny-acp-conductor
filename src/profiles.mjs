@@ -41,7 +41,7 @@ export const PROFILE_DEFAULTS = Object.freeze({
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const INTERNAL_ENV_KEY_PATTERN = /^(BUNNY_ACP_|MINIMAX_|NODE_TEST_)/i;
-const SENSITIVE_ENV_KEY = /(?:^|[._-])(?:api[._-]?key|apikey|token|secret|passwd|password|credential|credentials|private[._-]?key|access[._-]?key|client[._-]?secret)(?:$|[._-])/i;
+export const SENSITIVE_KEY_PATTERN = /(?:^|[._-])(?:api[._-]?key|apikey|token|secret|passwd|password|passphrase|credential|credentials|authorization|private[._-]?key|access[._-]?key|client[._-]?secret)(?:$|[._-])/i;
 const SENSITIVE_VALUE_PATTERNS = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\bBearer\s+[A-Za-z0-9._~+/-]{8,}/,
@@ -93,7 +93,7 @@ function validateEnv(raw, fieldPath, errors) {
       errors.push({ path: entryPath, message: "value must be a string" });
       continue;
     }
-    if (INTERNAL_ENV_KEY_PATTERN.test(key) || SENSITIVE_ENV_KEY.test(key)) {
+    if (INTERNAL_ENV_KEY_PATTERN.test(key) || SENSITIVE_KEY_PATTERN.test(key)) {
       errors.push({ path: entryPath, message: "environment constants must not use credential-like names; use env_passthrough for values managed by the environment" });
     }
     if (valueLooksSensitive(value)) {

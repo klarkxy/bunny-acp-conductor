@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { basename, dirname } from 'node:path';
 import test from 'node:test';
-import { resolveAgentLaunchPlan } from '../src/launch-plan.mjs';
+import { checkLaunchInput, resolveAgentLaunchPlan } from '../src/launch-plan.mjs';
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, writeFileSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { caseTest } from './fixtures/stdio.mjs';
@@ -116,4 +117,270 @@ caseTest('invalid legacy profile does not stop discovery or expose args', async 
   assert.ok(result.available_ids.includes('good'));
   assert.equal(result.agents.find(a => a.id === 'bad').available, false);
   assert.doesNotMatch(JSON.stringify(result) + readFileSync(join(dir, 'data', 'discovery-cache.json'), 'utf8'), /private-marker/);
+});
+
+caseTest('custom registration matching a builtin id survives refresh, cache loss, and restart, while rejecting real config changes before mutating task', async ({ start, dir, acp }) => {
+  const project = join(dir, 'project-workspace');
+  mkdirSync(project);
+  const log = join(dir, 'custom-builtin.log');
+  const entry = join(dir, 'custom-opencode.mjs');
+  writeFileSync(entry, `import { appendFileSync } from 'node:fs';
+    appendFileSync(${JSON.stringify(log)}, JSON.stringify([process.cwd(), process.env.CUSTOM_STAGE]) + '\\n');
+    await import(${JSON.stringify(pathToFileURL(acp('normal').args[0]).href)});`);
+
+  const server = await start();
+  const registered = await server.send('discover_agents', {
+    custom_agent: {
+      id: 'opencode',
+      command: entry,
+      args: ['--scenario', 'e2e-multi-turn'],
+      env: { CUSTOM_STAGE: 'v1' }
+    }
+  });
+  assert.equal(registered.ok, true, JSON.stringify(registered));
+  const customRegPath = join(dir, 'data', 'custom-agents.json');
+  assert.equal(existsSync(customRegPath), true);
+  assert.equal(registered.agents.find(a => a.id === 'opencode')?.source, 'custom');
+
+  const first = await server.dispatch({ agent_id: 'opencode', cwd: project, prompt: 'one', wait_ms: 8000 });
+  assert.equal(first.state, 'completed', JSON.stringify(first));
+
+  // Normal refresh must preserve custom registration instead of dropping it for builtin opencode.
+  const refreshed = await server.send('discover_agents', { refresh: true });
+  assert.equal(refreshed.ok, true, JSON.stringify(refreshed));
+  const refreshedEntry = refreshed.agents.find(a => a.id === 'opencode');
+  assert.equal(refreshedEntry?.source, 'custom');
+  assert.equal(refreshedEntry?.available, true);
+
+  // Even deleting the refreshable discovery cache must not break custom resume after restart.
+  rmSync(join(dir, 'data', 'discovery-cache.json'), { force: true });
+  const restarted = await start();
+  const resumed = await restarted.dispatch({ task_id: first.task_id, prompt: 'two', wait_ms: 8000 });
+  assert.equal(resumed.state, 'completed', JSON.stringify(resumed));
+
+  // Updating the custom registration must reject resume without mutating the stored task file.
+  const updated = await restarted.send('discover_agents', {
+    custom_agent: {
+      id: 'opencode',
+      command: entry,
+      args: ['--scenario', 'e2e-multi-turn'],
+      env: { CUSTOM_STAGE: 'v2' }
+    }
+  });
+  assert.equal(updated.ok, true, JSON.stringify(updated));
+  const taskPath = join(dir, 'data', 'tasks', first.task_id + '.json');
+  const before = readFileSync(taskPath, 'utf8');
+  const rejected = await restarted.dispatch({ task_id: first.task_id, prompt: 'three', wait_ms: 8000 });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, 'agent_not_available');
+  assert.match(rejected.error.message, /changed/);
+  assert.equal(readFileSync(taskPath, 'utf8'), before);
+
+  assert.deepEqual(
+    readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)),
+    [dir, project, dir, project, dir].map((cwd, idx) => [realpathSync(cwd), idx === 4 ? 'v2' : 'v1'])
+  );
+});
+
+caseTest('deleting a profile named constructor returns agent_not_available instead of prototype invalid_params', async ({ start, dir, acp }) => {
+  const request = acp('e2e-multi-turn');
+  const configPath = join(dir, 'data', 'config.json');
+  mkdirSync(join(dir, 'data'), { recursive: true });
+  writeFileSync(configPath, JSON.stringify({
+    schemaVersion: 1,
+    profiles: [{
+      profile_id: 'constructor',
+      display_name: 'Constructor Profile',
+      command: process.execPath,
+      args: request.args,
+      env_passthrough: [],
+      permission: { default: 'deny', allow: [] }
+    }]
+  }));
+  const server = await start();
+  const first = await server.dispatch({ agent_id: 'constructor', prompt: 'one', wait_ms: 8000 });
+  assert.equal(first.state, 'completed', JSON.stringify(first));
+
+  // Remove the profile from config.json (leaving an empty profiles object).
+  writeFileSync(configPath, JSON.stringify({ schemaVersion: 1, profiles: [] }));
+  const resumed = await server.dispatch({ task_id: first.task_id, prompt: 'two', wait_ms: 8000 });
+  assert.equal(resumed.ok, false);
+  assert.equal(resumed.error.code, 'agent_not_available');
+  assert.match(resumed.error.message, /Profile missing/);
+});
+
+caseTest('legacy discovery cache preserves invalid custom entries as unavailable and normalizes missing args', async ({ start, dir }) => {
+  mkdirSync(join(dir, 'data'), { recursive: true });
+  const cachePath = join(dir, 'data', 'discovery-cache.json');
+  writeFileSync(cachePath, JSON.stringify({
+    schema_version: 1,
+    discovered_at: new Date().toISOString(),
+    agents: [
+      {
+        id: 'legacy-bad',
+        name: 'Legacy Bad',
+        driver: 'acp',
+        source: 'custom',
+        command: 'my-cli',
+        args: ['--access-token=secret-marker'],
+        env: { MINIMAX_REGION: 'cn' },
+        installed: true,
+        available: true
+      },
+      {
+        id: 'legacy-no-args',
+        name: 'Legacy No Args',
+        driver: 'acp',
+        source: 'custom',
+        command: process.execPath,
+        env: {},
+        installed: true,
+        available: true
+      }
+    ]
+  }));
+
+  const server = await start();
+  const cached = await server.send('discover_agents', {});
+  assert.equal(cached.ok, true, JSON.stringify(cached));
+  assert.equal(cached.from_cache, true);
+  assert.equal(cached.available_ids.includes('legacy-bad'), false);
+  const bad = cached.agents.find(a => a.id === 'legacy-bad');
+  assert.ok(bad, 'invalid legacy cache entry must not be silently dropped');
+  assert.equal(bad.available, false);
+  assert.equal(bad.reason, 'probe_failed');
+  assert.equal(bad.error_code, 'invalid_params');
+  assert.doesNotMatch(JSON.stringify(cached), /secret-marker|MINIMAX_REGION/);
+
+  const noArgs = cached.agents.find(a => a.id === 'legacy-no-args');
+  assert.ok(noArgs);
+  assert.deepEqual(noArgs.args, []);
+
+  // Dispatching the invalid legacy entry must report probe_failed/invalid_params rather than not_found.
+  const dispatchBad = await server.dispatch({ agent_id: 'legacy-bad', prompt: 'hi' });
+  assert.equal(dispatchBad.ok, false);
+  assert.equal(dispatchBad.error.code, 'agent_not_available');
+  assert.equal(dispatchBad.error.details.reason, 'probe_failed');
+  assert.equal(dispatchBad.error.details.error_code, 'invalid_params');
+
+  // Refreshing must keep the invalid custom entry marked unavailable instead of silently erasing it.
+  const refreshed = await server.send('discover_agents', { refresh: true });
+  assert.equal(refreshed.ok, true, JSON.stringify(refreshed));
+  const refreshedBad = refreshed.agents.find(a => a.id === 'legacy-bad');
+  assert.ok(refreshedBad);
+  assert.equal(refreshedBad.available, false);
+  assert.equal(refreshedBad.error_code, 'invalid_params');
+  assert.doesNotMatch(readFileSync(cachePath, 'utf8'), /secret-marker|MINIMAX_REGION/);
+
+  // Resuming a stored task that points to legacy-bad must distinguish invalid registration from missing.
+  mkdirSync(join(dir, 'data', 'tasks'), { recursive: true });
+  writeFileSync(join(dir, 'data', 'tasks', 'task_legacy_bad.json'), JSON.stringify({
+    schema_version: 2,
+    task_id: 'task_legacy_bad',
+    agent_id: 'legacy-bad',
+    profile_id: 'legacy-bad',
+    driver: 'acp',
+    launch: { command: 'my-cli', args: [], source: 'custom' },
+    cwd: dir,
+    external_session_id: 'sess-legacy-bad',
+    lifecycle_state: 'completed',
+    permission_mode: 'workspace-write',
+    model: null,
+    mode: null,
+    forced_cancel: false,
+    metadata: { bunny_item_id: null, bunny_task_id: null },
+    active_child: null,
+    active_turn_id: null,
+    latest_turn_id: 'turn_1',
+    last_error: null,
+    created_at: '2026-12-20T00:00:00.000Z',
+    updated_at: '2026-12-20T00:00:01.000Z',
+    turns: [{
+      turn_id: 'turn_1',
+      turn_index: 1,
+      prompt: 'hi',
+      state: 'completed',
+      stop_reason: 'end_turn',
+      output_text: 'ok',
+      tool_calls_summary: [],
+      usage: null,
+      error: null,
+      diagnostics: null,
+      forced_cancel: false,
+      started_at: '2026-12-20T00:00:00.000Z',
+      completed_at: '2026-12-20T00:00:01.000Z'
+    }]
+  }));
+  const restarted = await start();
+  const resumeBad = await restarted.dispatch({ task_id: 'task_legacy_bad', prompt: 'again' });
+  assert.equal(resumeBad.ok, false);
+  assert.equal(resumeBad.error.code, 'agent_not_available');
+  assert.match(resumeBad.error.message, /invalid or no longer supported/);
+});
+
+test('POSIX empty PATH segments are preserved instead of resolving to base directory', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bac-posix-empty-path-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const baseDir = join(root, 'base');
+  const binDir = join(baseDir, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const baseAgent = join(baseDir, 'agent');
+  const realTool = join(binDir, 'real-tool');
+  writeFileSync(baseAgent, '#!/bin/sh\necho base\n', 'utf8');
+  writeFileSync(realTool, '#!/bin/sh\necho bin\n', 'utf8');
+  if (process.platform !== 'win32') {
+    chmodSync(baseAgent, 0o755);
+    chmodSync(realTool, 0o755);
+  }
+
+  for (const [rawPath, expectedPath] of [
+    ['bin:', `${binDir}:`],
+    [':bin', `:${binDir}`],
+    ['bin::', `${binDir}::`]
+  ]) {
+    const plan = resolveAgentLaunchPlan(
+      { command: 'real-tool', args: [] },
+      { cwd: baseDir, base: baseDir, env: { PATH: rawPath }, platform: 'linux' }
+    );
+    assert.equal(plan.env.PATH, expectedPath);
+    assert.equal(plan.resolvedPath, realTool);
+
+    assert.throws(
+      () => resolveAgentLaunchPlan(
+        { command: 'agent', args: [] },
+        { cwd: baseDir, base: baseDir, env: { PATH: rawPath }, platform: 'linux' }
+      ),
+      { code: 'executable_not_found' }
+    );
+  }
+});
+
+test('checkLaunchInput rejects compound credential flag names while allowing normal flags', () => {
+  const rejectedArgs = [
+    ['--access-token=abc123'],
+    ['--access-token', 'abc123'],
+    ['--auth-token=abc123'],
+    ['--refresh-token=abc123'],
+    ['--client-secret=abc123'],
+    ['--secret-key=abc123'],
+    ['--passphrase=abc123'],
+    ['--openai-api-key=abc123'],
+    ['--accessToken=abc123'],
+    ['--clientSecret=abc123'],
+    ['-api_key=abc123'],
+    ['--private-key=abc123']
+  ];
+  for (const args of rejectedArgs) {
+    assert.throws(
+      () => checkLaunchInput({ command: 'agent', args, env: {} }),
+      { code: 'invalid_params' },
+      `expected rejection for ${JSON.stringify(args)}`
+    );
+  }
+
+  assert.doesNotThrow(() => checkLaunchInput({
+    command: 'agent',
+    args: ['--acp', '--scenario', 'e2e-multi-turn', '--max-tokens=4096', '--model=gpt-5'],
+    env: { LAUNCH_MARK: 'ok' }
+  }));
 });

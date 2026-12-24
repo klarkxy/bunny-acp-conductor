@@ -18,6 +18,7 @@ export const BUILTIN_AGENT_SPECS = [
 ];
 
 const CACHE_SCHEMA_VERSION = 1;
+const CUSTOM_AGENTS_SCHEMA_VERSION = 1;
 const DEFAULT_PROBE_TIMEOUT_MS = 8000;
 const DEFAULT_CACHE_TTL_MS = 600_000;
 const INITIALIZE_REQUEST_ID = 1;
@@ -98,7 +99,180 @@ function normalizeCustomAgent(customAgent) {
     source: "custom"
   };
 }
-function buildCandidateSpecs({ configPath, customAgent }) {
+function invalidAgentEntry(agent, message) {
+  const id = typeof agent?.id === "string" && agent.id.trim() !== "" ? agent.id : null;
+  if (!id) return null;
+  const source = agent.source === "builtin" || agent.source === "config" || agent.source === "custom"
+    ? agent.source
+    : "custom";
+  return {
+    id,
+    name: typeof agent.name === "string" && agent.name.trim() !== "" ? agent.name : id,
+    driver: agent.driver === "codex" ? "codex" : "acp",
+    command: "",
+    args: [],
+    resolved_path: null,
+    installed: false,
+    available: false,
+    reason: "probe_failed",
+    version: null,
+    capabilities: null,
+    auth_status: "unknown",
+    auth_methods: [],
+    source,
+    error_message: message,
+    error_code: "invalid_params",
+    env: {}
+  };
+}
+
+function normalizePersistedCustomSpec(entry) {
+  if (!isPlainObject(entry) || typeof entry.id !== "string" || !PROFILE_ID_PATTERN.test(entry.id)) return null;
+  const name = typeof entry.name === "string" && entry.name.trim() !== "" ? entry.name : entry.id;
+  const driver = entry.driver === "codex" ? "codex" : "acp";
+  const rawArgs = entry.args === undefined ? [] : entry.args;
+  const rawEnv = entry.env === undefined ? {} : entry.env;
+  if (entry.error_code === "invalid_params" || typeof entry.command !== "string" || entry.command.trim() === "") {
+    return {
+      id: entry.id,
+      name,
+      driver,
+      command: "",
+      args: [],
+      env: {},
+      source: "custom",
+      invalid: true,
+      error_message: typeof entry.error_message === "string" && entry.error_message.trim() !== ""
+        ? entry.error_message
+        : "Invalid custom registration launch options. Re-register without sensitive or internal options."
+    };
+  }
+  try {
+    checkLaunchInput({ command: entry.command, args: rawArgs, env: rawEnv });
+  } catch (error) {
+    if (error.code === "invalid_params") {
+      return {
+        id: entry.id,
+        name,
+        driver,
+        command: "",
+        args: [],
+        env: {},
+        source: "custom",
+        invalid: true,
+        error_message: "Invalid custom registration launch options. Re-register without sensitive or internal options."
+      };
+    }
+    throw error;
+  }
+  return {
+    id: entry.id,
+    name,
+    driver,
+    command: entry.command,
+    args: [...rawArgs],
+    env: isPlainObject(rawEnv) ? { ...rawEnv } : {},
+    source: "custom"
+  };
+}
+
+function readCustomAgentsFile(customAgentsPath) {
+  let text;
+  try {
+    text = fs.readFileSync(customAgentsPath, "utf8");
+  } catch {
+    return [];
+  }
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!isPlainObject(parsed) || parsed.schema_version !== CUSTOM_AGENTS_SCHEMA_VERSION || !Array.isArray(parsed.agents)) {
+    return [];
+  }
+  return parsed.agents.map(normalizePersistedCustomSpec).filter((agent) => agent !== null);
+}
+
+function writeJsonAtomically(targetPath, tempPrefix, payload) {
+  const directory = path.dirname(targetPath);
+  fs.mkdirSync(directory, { recursive: true });
+  const tempPath = path.join(
+    directory,
+    `${tempPrefix}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+  );
+  try {
+    fs.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    fs.renameSync(tempPath, targetPath);
+  } catch (error) {
+    try {
+      fs.rmSync(tempPath, { force: true });
+    } catch {
+      // Best effort cleanup for a failed atomic write.
+    }
+    throw error;
+  }
+}
+
+function serializePersistedCustomSpec(spec) {
+  if (spec.invalid) {
+    return {
+      id: spec.id,
+      name: spec.name,
+      driver: spec.driver,
+      command: "",
+      args: [],
+      env: {},
+      source: "custom",
+      error_code: "invalid_params",
+      error_message: spec.error_message
+    };
+  }
+  return {
+    id: spec.id,
+    name: spec.name,
+    driver: spec.driver,
+    command: spec.command,
+    args: [...spec.args],
+    env: { ...spec.env },
+    source: "custom"
+  };
+}
+
+function saveCustomAgentRegistration(customAgentsPath, spec) {
+  const existing = readCustomAgentsFile(customAgentsPath).filter((entry) => entry.id !== spec.id);
+  const agents = [...existing, spec].map(serializePersistedCustomSpec);
+  writeJsonAtomically(customAgentsPath, ".custom-agents", {
+    schema_version: CUSTOM_AGENTS_SCHEMA_VERSION,
+    updated_at: new Date().toISOString(),
+    agents
+  });
+}
+
+function loadPersistedCustomSpecs(dataDir) {
+  const paths = getDataPaths(dataDir);
+  const byId = new Map();
+  for (const spec of readCustomAgentsFile(paths.customAgents)) {
+    byId.set(spec.id, spec);
+  }
+  const cached = readCacheFile(paths.discoveryCache);
+  if (cached) {
+    for (const agent of cached.agents) {
+      if (agent.source !== "custom" || byId.has(agent.id)) continue;
+      const spec = normalizePersistedCustomSpec(agent);
+      if (spec) byId.set(spec.id, spec);
+    }
+  }
+  return [...byId.values()];
+}
+
+export function registeredCustomAgent(dataDir, id) {
+  return loadPersistedCustomSpecs(dataDir).find((agent) => agent.id === id) ?? null;
+}
+
+function buildCandidateSpecs({ dataDir, configPath, customSpec }) {
   const specs = BUILTIN_AGENT_SPECS.map((spec) => ({
     id: spec.id,
     name: spec.name,
@@ -110,9 +284,22 @@ function buildCandidateSpecs({ configPath, customAgent }) {
   }));
   const indexById = new Map(specs.map((spec, index) => [spec.id, index]));
 
+  const upsert = (spec) => {
+    if (indexById.has(spec.id)) {
+      specs[indexById.get(spec.id)] = spec;
+    } else {
+      indexById.set(spec.id, specs.length);
+      specs.push(spec);
+    }
+  };
+
+  for (const spec of loadPersistedCustomSpecs(dataDir)) {
+    upsert(spec);
+  }
+
   const loaded = loadOptionalProfilesConfig({ configPath });
   for (const [profileId, profile] of Object.entries(loaded.profiles)) {
-    const spec = {
+    upsert({
       id: profileId,
       name: profile.display_name,
       driver: profile.driver ?? "acp",
@@ -120,33 +307,36 @@ function buildCandidateSpecs({ configPath, customAgent }) {
       args: [...profile.args],
       env: { ...profile.env },
       source: "config"
-    };
-    if (indexById.has(profileId)) {
-      specs[indexById.get(profileId)] = spec;
-    } else {
-      indexById.set(profileId, specs.length);
-      specs.push(spec);
-    }
+    });
   }
 
-  if (customAgent !== null && customAgent !== undefined) {
-    const spec = normalizeCustomAgent(customAgent);
-    if (indexById.has(spec.id)) {
-      specs[indexById.get(spec.id)] = spec;
-    } else {
-      indexById.set(spec.id, specs.length);
-      specs.push(spec);
-    }
+  if (customSpec !== null && customSpec !== undefined) {
+    upsert({ ...customSpec, explicitCustom: true });
   }
   return specs;
 }
 
 function normalizeCachedAgent(agent) {
-  if (!isPlainObject(agent)) return null;
+  if (!isPlainObject(agent) || typeof agent.id !== "string" || agent.id.trim() === "") return null;
+  const rawArgs = agent.args === undefined ? [] : agent.args;
+  const rawEnv = agent.env === undefined ? {} : agent.env;
+  if (agent.error_code === "invalid_params" && agent.available === false) {
+    return invalidAgentEntry(
+      agent,
+      typeof agent.error_message === "string" && agent.error_message.trim() !== ""
+        ? agent.error_message
+        : "Invalid cached launch options. Re-register without sensitive or internal options."
+    );
+  }
   try {
-    checkLaunchInput(agent);
+    checkLaunchInput({ command: agent.command, args: rawArgs, env: rawEnv });
   } catch (error) {
-    if (error.code === 'invalid_params') return null;
+    if (error.code === "invalid_params") {
+      return invalidAgentEntry(
+        agent,
+        "Invalid cached launch options. Re-register without sensitive or internal options."
+      );
+    }
     throw error;
   }
   const authStatus = agent.auth_status === "ready" || agent.auth_status === "auth_required" || agent.auth_status === "unknown"
@@ -155,6 +345,7 @@ function normalizeCachedAgent(agent) {
   const reason = agent.reason === "executable_not_found" || agent.reason === "probe_failed" ? agent.reason : null;
   return {
     ...agent,
+    args: [...rawArgs],
     resolved_path: typeof agent.resolved_path === "string" ? agent.resolved_path : null,
     installed: agent.installed === true,
     available: agent.available === true,
@@ -164,7 +355,8 @@ function normalizeCachedAgent(agent) {
     auth_status: authStatus,
     auth_methods: Array.isArray(agent.auth_methods) ? agent.auth_methods : [],
     error_message: typeof agent.error_message === "string" ? agent.error_message : null,
-    env: isPlainObject(agent.env) ? agent.env : {}
+    ...(typeof agent.error_code === "string" ? { error_code: agent.error_code } : {}),
+    env: isPlainObject(agent.env) ? { ...agent.env } : {}
   };
 }
 
@@ -197,33 +389,7 @@ function readFreshCache(cachePath, cacheTtlMs) {
 }
 
 function writeCacheAtomically(cachePath, payload) {
-  const directory = path.dirname(cachePath);
-  fs.mkdirSync(directory, { recursive: true });
-  const tempPath = path.join(
-    directory,
-    `.discovery-cache.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
-  );
-  try {
-    fs.writeFileSync(tempPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-    fs.renameSync(tempPath, cachePath);
-  } catch (error) {
-    try {
-      fs.rmSync(tempPath, { force: true });
-    } catch {
-      // Best effort cleanup for a failed atomic write.
-    }
-    throw error;
-  }
-}
-
-function mergePersistedCustomAgents(agents, cachePath) {
-  const previous = readCacheFile(cachePath);
-  if (previous === null) return agents;
-  const ids = new Set(agents.map((agent) => agent.id));
-  const extras = previous.agents.filter(
-    (agent) => isPlainObject(agent) && agent.source === "custom" && typeof agent.id === "string" && !ids.has(agent.id)
-  );
-  return extras.length === 0 ? agents : [...agents, ...extras];
+  writeJsonAtomically(cachePath, ".discovery-cache", payload);
 }
 
 function availableIds(agents) {
@@ -470,6 +636,12 @@ async function probeCodex(launch, { env, platform, probeTimeoutMs }) {
   }
 }
 async function probeSpec(spec, { env, platform, probeTimeoutMs }) {
+  if (spec.invalid) {
+    return invalidAgentEntry(
+      spec,
+      spec.error_message ?? "Invalid custom registration launch options. Re-register without sensitive or internal options."
+    );
+  }
   const snapshotEnv = spec.source === 'custom' ? { ...spec.env } : {};
   const base = {
     id: spec.id,
@@ -494,8 +666,13 @@ async function probeSpec(spec, { env, platform, probeTimeoutMs }) {
     launch = resolveAgentLaunchPlan(spec, { cwd: process.cwd(), env, platform });
   } catch (error) {
     if (error?.code === 'invalid_params') {
-      if (spec.source !== 'config') throw error;
-      return { ...base, command: '', args: [], reason: 'probe_failed', error_message: 'Invalid profile launch options.' };
+      if (spec.explicitCustom) throw error;
+      return invalidAgentEntry(
+        spec,
+        spec.source === 'config'
+          ? 'Invalid profile launch options.'
+          : 'Invalid custom registration launch options. Re-register without sensitive or internal options.'
+      );
     }
     return {
       ...base,
@@ -571,22 +748,30 @@ export async function discoverAgents({
     }
   }
 
-  const specs = buildCandidateSpecs({ configPath, customAgent });
+  let customSpec = null;
+  if (hasCustomAgent) {
+    customSpec = normalizeCustomAgent(customAgent);
+    checkLaunchInput(customSpec);
+  }
+
+  const specs = buildCandidateSpecs({ dataDir, configPath, customSpec });
   const agents = [];
   for (const spec of specs) {
     agents.push(await probeSpec(spec, { env, platform, probeTimeoutMs: timeoutMs }));
   }
-  const mergedAgents = mergePersistedCustomAgents(agents, cachePath);
+  if (customSpec !== null) {
+    saveCustomAgentRegistration(paths.customAgents, customSpec);
+  }
   const discoveredAt = new Date().toISOString();
   writeCacheAtomically(cachePath, {
     schema_version: CACHE_SCHEMA_VERSION,
     discovered_at: discoveredAt,
-    agents: mergedAgents
+    agents
   });
   return {
     discovered_at: discoveredAt,
     from_cache: false,
-    agents: mergedAgents,
-    available_ids: availableIds(mergedAgents)
+    agents,
+    available_ids: availableIds(agents)
   };
 }

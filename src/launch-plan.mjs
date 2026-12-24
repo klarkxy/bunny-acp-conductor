@@ -29,17 +29,24 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { resolveCommandLaunch } from './exec-resolve.mjs';
-import { buildSpawnEnvironment, validateEnvConstants, valueLooksSensitive } from './profiles.mjs';
+import { buildSpawnEnvironment, SENSITIVE_KEY_PATTERN, validateEnvConstants, valueLooksSensitive } from './profiles.mjs';
 import { createError } from './errors.mjs';
 
 const tracked = ['PATH', 'PATHEXT', 'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA',
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
   'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'];
 
+function argLooksSensitive(value) {
+  if (valueLooksSensitive(value)) return true;
+  const match = /^--?([^=\s]+)(?:=|$)/.exec(value);
+  if (!match) return false;
+  const flagName = match[1].replace(/([a-z0-9])([A-Z])/g, '$1-$2');
+  return SENSITIVE_KEY_PATTERN.test(flagName);
+}
+
 export function checkLaunchInput({ command, args = [], env }) {
   if (typeof command !== "string" || !Array.isArray(args) || args.some(arg => typeof arg !== "string") ||
-      !validateEnvConstants(env).ok || [command, ...args].some(value =>
-    valueLooksSensitive(value) || /^--?(?:api[-_]?key|token|pass(?:word|wd)|secret|authorization)(?:=|$)/i.test(value))) {
+      !validateEnvConstants(env).ok || [command, ...args].some(argLooksSensitive)) {
     throw createError('invalid_params', 'Use CLI-managed credentials instead of sensitive launch options.', { retryable: false });
   }
 }
@@ -67,7 +74,7 @@ export function resolveAgentLaunchPlan(spec, { cwd, env: host, platform, base = 
     const delimiter = windows ? ';' : ':';
     env[pathKey] = env[pathKey].split(delimiter).map(part => {
       const dir = windows ? part.trim().replace(/^"(.*)"$/, '$1') : part;
-      if (windows && !dir) return '';
+      if (!dir) return '';
       return path.isAbsolute(dir) || (windows && path.win32.isAbsolute(dir)) ? dir : path.resolve(base, dir);
     }).join(delimiter);
     if (explicit.has('PATH')) explicit.set('PATH', env[pathKey]);
