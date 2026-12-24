@@ -51,13 +51,21 @@ git diff --check
 | `package.json` `scripts` 与依赖 | 仅含 `test` 与 `validate:package`，无 `preinstall`/`install`/`postinstall`，无 `dependencies` | [x] `scripts` 由 `validate-package.mjs` 与 `test/manifest.test.mjs` 断言；无 `dependencies` 由 `test/manifest.test.mjs` 断言 |
 | 包体限制 | 条目 ≤ 2,048、文件 ≤ 1,024、解压总和 ≤ 64 MiB、单文件 ≤ 16 MiB、UTF-8 无 BOM、无可执行文件与敏感凭据 | [x] 同上 |
 
-## 5. 历史 v1 实测记录与本轮待实机项区分
+## 5. 实机验收记录与未验证项区分（2026-12-24，基线 `fd237e6` / 文档 `223fc58`）
 
 | 类别 | 范围与结论 |
 | - | - |
-| **历史 v1 真实 CLI 记录（2026-12-19，仅供参考）** | 首轮 v1 工具面曾在 Windows 上实测 OpenCode 1.19.0 与 Claude Agent ACP 0.85.1（通过当时场景，OpenCode 未触发权限请求），Gemini CLI 0.68.0 与 Kimi Code CLI 2.4.1 在 `session/new` 返回 `auth_required`。该记录**不代表本轮 v2.1 实机验收结论**。 |
-| **本轮 v2.1 自动化已验证（模拟夹具）** | 五工具契约、双实例归属隔离与磁盘刷新、同键并发幂等、真实 `prompt_delivered` 送达证据、统一取消与进程树回收、静默/总时限超时、可选 ACP 空闲复用、Codex 可恢复重试与 `on-request` 降级、分场景联调脚本判定与旧任务升级/模拟回退演练（注：自动化回退演练在干净目录使用当前运行时校验整目录恢复，真实旧版二进制包回退仍需按运维步骤实测）。 |
-| **待实机验收项（未验证，不宣称通过）** | [ ] Windows MiniMax Code 桌面端实机安装加载与多 MCP 实例并行验证；[ ] 五款真实 CLI（OpenCode、Claude Agent ACP、Gemini CLI、Kimi CLI、Codex CLI）在目标机通过 `scripts/run-agent-matrix.mjs --stdio` 的真实首轮与同会话续派证据；[ ] macOS 平台实机验证。 |
+| **本轮 v2.1 Windows 真实 CLI 联调（`--transport stdio`）** | 已在 Windows x64（Node `v26.10.0`）隔离环境对五款内置 CLI 运行真实 `server.mjs` stdio 矩阵（总耗时 `164.8s`，0 残留进程，详见 [docs/agent-matrix.md](./agent-matrix.md)）：**`opencode` `1.19.6`（`acp`）passed**、**`kimi` `2.4.1`（`acp`）passed**、**`codex` `0.179.0`（`codex`）passed**（三者均通过发现、首轮、幂等、同会话续派、重启恢复、取消与零残留清理；`codex` 的 `on-request` 降级与 `permission_request_not_found` 核验为 `unsupported`）；**`gemini` `0.74.1`（`acp`）`auth_required`**（上游个人版客户端停用提示，环境受阻）；**`claude-agent-acp` `0.85.1`（`acp`）环境配置受阻**（发现、建会话、取消与清理均通过，prompt 因本机默认自定义模型不被上游接受返回 `-32603`）。**0 产品缺陷**。 |
+| **本轮 v2.1 真实 stdio 多实例与升级回退演练** | 已在隔离临时 `<data-dir>` 通过真实 `server.mjs` stdio 完成：**双实例先查询后派发**（`2,992ms`）与**双实例先派发后查询**（`2,372ms`）均通过（`snapshot_source: "disk"`、外部 `acp_cancel` 返回 `task_owner_conflict` / `foreign_owner`、无误杀与旧快照、0 残留）；**ADR 0003 §7 升级、回退与禁用复用**（`1,429ms`）通过（旧版 `interrupted` 不批量改写、坏文件与 `schema_version: 99` 不覆盖、`force_resume` 门禁生效、默认 `acp_idle_unload_ms: 0` 无残留子进程、备份快照完整回退）。 |
+| **本轮 v2.1 自动化已验证（模拟夹具 + CI）** | 全量 `npm test`（Linux / Windows × Node 20 / 24 CI 8/8 全绿）覆盖五工具契约、8 项 stdio 黑盒回归、单运行时与统一关停屏障、真实 `prompt_delivered` 送达证据、取消与进程树回收、静默/总时限超时、可选 ACP 空闲复用、Codex 可恢复重试与分场景矩阵判定。 |
+| **历史 v1 真实 CLI 记录（2026-12-19，仅供参考）** | 首轮 v1 工具面曾在 Windows 上实测 OpenCode 1.19.0 与 Claude Agent ACP 0.85.1（通过当时场景），Gemini CLI 0.68.0 与 Kimi Code CLI 2.4.1 返回 `auth_required`。该记录**不代表本轮 v2.1 实机验收结论**。 |
+| **待人工实机确认与未验证项（不宣称通过）** | [ ] **Windows MiniMax Code 桌面端 UI 实机观测**：已只读识别本机安装版本 `MiniMax Code 3.1.30.266`，但尚未在桌面端 GUI 内执行插件加载以及“新会话 / 并行会话 / 刷新 / 宿主重启是否新建 MCP 进程”的人工观测；[ ] `gemini` 有效商用凭据与 `claude-agent-acp` 可用默认模型下的完整续派实测；[ ] 真实 ACP 触发 `on-request` 交互审批与真实旧版二进制包降级复核；[ ] macOS 平台实机验证。 |
+
+### 发布结论建议
+
+- **当前结论：有限支持 / 待桌面端最后一步人工宿主确认后放行（Conditional — Pending MiniMax Code GUI Verification）**。
+- **已达标项**：核心双轨真实链路（2 款真实 ACP：`opencode` + `kimi`，以及真实 `codex`）首轮与同会话续派、重启恢复、取消、双 MCP 实例隔离、ADR 0003 §7 升级回退及全量 Linux/Windows CI 均已通过，**未发现 P0/P1 或其他产品缺陷**。
+- **剩余门禁与风险**：发布前需由维护者在授权的 Windows `MiniMax Code 3.1.30.266` 桌面端完成插件安装与会话/刷新/重启生命周期观测，确认无意外多实例冲突后再关闭最终验收单并决定是否发版；`gemini` 与 `claude-agent-acp` 需在具备有效账号/可用模型配置的环境中按需复测。
 
 ## 6. 升级、回退与运维核对
 
@@ -67,7 +75,8 @@ git diff --check
 
 ## 7. 发布步骤（尚未执行，由维护者在实机验收后执行）
 
-- [ ] 完成五款真实 CLI 联调矩阵与 MiniMax Code 桌面端实机验收并记录结论。
+- [x] 完成 Windows 五款真实 CLI 联调矩阵（`--transport stdio`）、受控双 MCP 实例演练及 ADR 0003 §7 升级/回退/禁用复用演练，并将脱敏结论记录到 [docs/agent-matrix.md](./agent-matrix.md) 与本清单。
+- [ ] 完成 Windows MiniMax Code 桌面端 UI 实机加载与会话/刷新/重启 MCP 进程生命周期观测，补齐最终宿主记录。
 - [ ] 确认全部 PR 以 merge commit 合入 `main`，在合入提交上重跑 `npm run validate:package` 与 `npm test`。
 - [ ] 创建 `v0.1.0` tag 与 GitHub Release（基于 [CHANGELOG.md](../CHANGELOG.md) 补充发布日期与 commit 链接，保留已知限制）。
 - [ ] 按官方流程提交或安装本地插件包，在干净环境中复核五工具发现、派发、检查、审批与取消链路。

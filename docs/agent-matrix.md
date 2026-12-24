@@ -8,7 +8,7 @@
 - 标准 ACP 轨道由 `AcpDriver` 接入 `opencode`、`claude-agent-acp`、`gemini`、`kimi`；非标轨道由 `CodexDriver` 适配 Codex CLI 的非交互 `codex exec --json`。
 - Windows 上 npm / pnpm / yarn 生成的 `.cmd` shim 由可执行解析器识别并解包为“当前 Node.js 进程直接启动目标脚本”，无需再手工指向包内原生可执行文件；通用 `.cmd` / `.bat` 通过转义后的 `cmd.exe` 包装启动，`.ps1` 通过 PowerShell 启动。
 - `scripts/run-agent-matrix.mjs` 与纯判定模块 `scripts/agent-matrix-eval.mjs` 已升级为 v2.1 分场景判定与严格模式：按 `discovery`、`create`、`idempotency`、`follow_up`、`restore`、`cancel`、`permission`、`cleanup` 分别输出 `passed` / `failed` / `skipped` / `auth_required` / `unsupported` 与可辨分类，支持进程内 `runtime` 与真实 stdio MCP 服务（`--stdio`）双模式，阻止会话换号、空输出、漏记上下文、审批超时、取消未确认或残留进程被误判为通过。
-- **历史 v1 联调记录（2026-12-19，v1 工具面）**与**本轮 v2.1 验证状态**严格区分：OpenCode 1.19.0 与 Claude Agent ACP 0.85.1 的真机联调记录来自 2026-12-19 的 v1 阶段（Gemini CLI 0.68.0 与 Kimi Code CLI 2.4.1 当时在 `session/new` 返回 `auth_required`）；本轮 v2.1 仅通过假 ACP / 假 Codex 夹具与 `test/agent-matrix.test.mjs` 验证了五工具契约与分场景判定，**尚未在本轮重新执行真实外部 CLI 或 MiniMax Code 宿主实机联调**（留待最终实机验收补充）。
+- **历史 v1 联调记录（2026-12-19，v1 工具面）**与**本轮 v2.1 实机验收记录（2026-12-24，Windows x64，`--transport stdio`）**严格区分：本轮已在 Windows 隔离环境对五款真实 CLI 运行 `scripts/run-agent-matrix.mjs --transport stdio` 与真实 `server.mjs` 双实例 / 升级回退演练，`opencode`、`kimi`、`codex` 全部通过首轮、幂等、同会话续派、重启恢复、取消与零残留清理；`gemini` 与 `claude-agent-acp` 为本机认证/上游模型配置环境受阻（零产品缺陷）；Windows `MiniMax Code 3.1.30.266` 桌面端实机 UI 会话/刷新/重启生命周期仍待人工宿主确认。
 
 ## 双轨支持矩阵
 
@@ -86,9 +86,46 @@ node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --require ope
 | `agents[]` | 每个目标的 `id`、`driver`、`capabilities`、`server_pids`、`status`、`classification`、`reason`、`failed_scenarios`、`duration_ms` 与按场景组织的 `scenarios.{discovery,create,idempotency,follow_up,restore,cancel,permission,cleanup}`（含 `status`、`classification`、`phase`、`duration_ms`、`failed_checks`、`diagnostics`）。 |
 | `tracked_processes_after_close`、`residual_processes`、`cleanup` | 全局清理核查结果；报告经路径、凭据脱敏且不包含完整 prompt 或原始环境变量。 |
 
+## 本轮 v2.1 Windows 实机联调与受控演练记录（2026-12-24）
+
+以下结果在 Windows x64（`win32`、Node.js `v26.10.0`、代码基线 `fd237e6`，文档同步于 `223fc58`）的隔离临时工作区与临时 `<data-dir>` 中执行，全部走真实 `node server.mjs` stdio MCP 五工具入口，未修改本机用户配置、未代替用户登录，也未驱动在运行的桌面端 GUI。
+
+### 1. 五款真实 CLI 矩阵结果（`--transport stdio`）
+
+运行命令：
+
+```powershell
+node scripts/run-agent-matrix.mjs --transport stdio --only opencode,claude-agent-acp,gemini,kimi,codex --timeout-ms 90000 --out <临时报告路径>\matrix-stdio-results.json
+```
+
+总耗时 `164.8s`（发现耗时 `12.2s`），5 款 CLI 均完成协议探测（`protocol_ready: true`），全部目标退出后**残留进程数为 `0`**、临时目录已删除。逐目标结论如下：
+
+| `agent_id` | 驱动 | 实测版本 | 总体判定 | 分类 | 耗时 | 逐场景结果与脱敏诊断 |
+| - | - | - | - | - | - | - |
+| `opencode` | `acp` | `1.19.6` | **passed** | `verified`（已验证） | `60.0s` | `discovery` ✅、`create` ✅（`16.8s`，双随机标记命中）、`idempotency` ✅（`1ms`）、`follow_up` ✅（`12.8s`，同会话召回首轮记忆标记）、`restore` ✅（`13.7s`，重启新 `server.mjs` 后同会话召回）、`cancel` ✅（`2.2s`，`forced_cancel: false`）、`permission` `skipped`（`permission_not_triggered`，Agent 直接完成未发起权限请求）、`cleanup` ✅（0 残留，退出码 0）。 |
+| `kimi` | `acp` | `2.4.1` | **passed** | `verified`（已验证） | `17.8s` | `discovery` ✅、`create` ✅（`5.4s`，双随机标记命中）、`idempotency` ✅（`1ms`）、`follow_up` ✅（`3.0s`，同会话召回）、`restore` ✅（`3.4s`，重启新 `server.mjs` 后同会话召回）、`cancel` ✅（`1.2s`，`forced_cancel: false`）、`permission` `skipped`（`permission_not_triggered`）、`cleanup` ✅（0 残留，退出码 0）。 |
+| `codex` | `codex` | `codex-cli 0.179.0` | **passed** | `verified`（已验证） | `50.6s` | `discovery` ✅、`create` ✅（`14.3s`，双随机标记命中）、`idempotency` ✅（`1ms`）、`follow_up` ✅（`11.4s`，同 `thread_id` 召回）、`restore` ✅（`12.1s`，重启新 `server.mjs` 后同 `thread_id` 召回）、`cancel` ✅（`0.6s`，`forced_cancel: false`）、`permission` `unsupported`（`codex_on_request_fallback` 已核验：降级 `workspace-write` 且 `acp_respond_permission` 返回 `permission_request_not_found`）、`cleanup` ✅（0 残留，退出码 0）。 |
+| `gemini` | `acp` | `0.74.1` | **auth_required** | 环境受阻（0 产品缺陷） | `14.5s` | `discovery` ✅（`protocol_ready: true`）、`create` 返回 `auth_required`（`14.3s`，`session/new` 阶段 JSON-RPC `-32000`，`prompt_delivered: false`，上游返回个人版客户端停止支持提示），后续场景按前置规则跳过、`cleanup` ✅（0 残留，退出码 0）。 |
+| `claude-agent-acp` | `acp` | `0.85.1` | **failed**（环境配置受阻） | 环境受阻（0 产品缺陷） | `9.6s` | `discovery` ✅（`protocol_ready: true`）、`session/new` 成功、`cancel` ✅（`1.1s`，`forced_cancel: false`）、`cleanup` ✅（0 残留，退出码 0）；`create`（`5.3s`）与 `permission`（`2.9s`）在 `session/prompt` 返回 JSON-RPC `-32603`（`agent_error`），原因为测试机本机 Claude CLI 默认配置的自定义模型（`<redacted-local-model>`）不被上游服务端接受，按验收规则未擅自改写用户本机配置。 |
+
+### 2. 受控双 MCP 实例与 ADR 0003 §7 升级 / 回退 / 禁用复用演练（真实 `server.mjs` stdio）
+
+在同一隔离环境中启动真实 `node server.mjs` 进程，共享临时 `BUNNY_ACP_DATA_DIR`（以下以匿名哈希标识）：
+
+| 演练场景 | 匿名数据目录 ID | 耗时 | 服务退出码 | 残留子进程 | 关键断言与结果 |
+| - | - | - | - | - | - |
+| 双实例先查询后派发（`read_before_dispatch`） | `3d28346e2bf3` | `2,992ms` | A=`0`, B=`0` | `0` | **passed**：B 先拉取历史后 A 派发运行中任务；B 读取 `snapshot_source: "disk"` 未误杀 A 子进程；B 调用 `acp_cancel` 被拒（`task_owner_conflict` / `foreign_owner`）；A 完成后 B 立即看到 `completed` 与正文（无旧快照粘滞）。 |
+| 双实例先派发后查询（`read_after_dispatch`） | `674e068e4cbf` | `2,372ms` | A=`0`, B=`0` | `0` | **passed**：A 派发运行中任务后新启 B；B 启动恢复保护 A 活动子进程不误杀；外部控制被 `task_owner_conflict` 拒绝；A 完成后 B 观测到 `completed` 与正文。 |
+| 旧数据升级、回退与禁用复用（ADR 0003 §7） | `ec2067b05110` | `1,429ms` | S1=`0`, S2=`0` | `0` | **passed**：预置旧版 schema v2 `interrupted` 记录、不支持的 `schema_version: 99` 与损坏 JSON；只读 `acp_inspect` 不批量改写且隔离告警、不覆盖坏文件；未传 `force_resume` 续派被 `task_resume_confirmation_required` 拦截；传 `force_resume: true` 成功复用会话并写 `revision: 5`；默认 `acp_idle_unload_ms: 0` 终态后 `active_child` 与 `idle_child` 均为 `null`；恢复升级前备份目录后完整还原原始 `interrupted` 记录。 |
+
+### 3. Windows MiniMax Code 宿主实机状态（待人工桌面端确认）
+
+- 只读探测到测试机已安装桌面宿主版本：`MiniMax Code 3.1.30.266`（Windows x64）。
+- 本轮受控 CLI 验收严格不操作用户正在运行的桌面端 GUI，因此**在 MiniMax Code 桌面端内观察“新会话、并行会话、刷新、宿主重启是否新建 MCP 服务进程”仍标记为待人工实机确认**，不宣称已完成桌面端 UI 实机验收。
+
 ## 历史 v1 实测记录（2026-12-19，非本轮 v2.1 真机结果）
 
-以下事实仅属于 2026-12-19 的历史 v1 首轮真实 Agent 联调，不能等同于本轮 v2.1 实机验收结论；目标机器上的 v2.1 真实结论须以 `scripts/run-agent-matrix.mjs`（含 `--stdio`）最新报告为准。
+以下事实仅属于 2026-12-19 的历史 v1 首轮真实 Agent 联调，不能等同于本轮 v2.1 实机验收结论；本轮 v2.1 的真实结论见上一节实机联调记录。
 
 | Agent | 版本 | 当时的探测与登录情况 | 结果 |
 | - | - | - | - |
@@ -97,16 +134,14 @@ node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --require ope
 | Gemini CLI | 0.68.0 | 握手成功；OAuth 凭据存在但 `session/new` 被服务端拒绝（返回 JSON-RPC `-32000`） | 映射为 `auth_required`，未计入通过矩阵；未尝试登录或修改账号配置。 |
 | Kimi Code CLI | 2.4.1 | 握手成功；`session/new` 返回认证要求 `Authentication required`，本机 provider 无可用凭据 | 映射为 `auth_required`，未计入通过矩阵；未尝试登录或修改配置。 |
 
-这些历史记录仅说明 ACP 握手能力解析、会话恢复路径与 `auth_required` 错误映射曾在 v1 真实 CLI 上观测到；v2.1 已统一为五工具单运行时（默认逐轮独立子进程、按协商能力优先 `session/resume` 并在 `-32601` 时回退 `session/load`，可选空闲连接复用），目前均由假 ACP 与假 Codex 夹具的自动化用例覆盖。Codex 非标轨道的 JSONL 事件翻译、`resume` 续派、`--sandbox` 映射与 `on-request` 回退由 `test/codex-driver.test.mjs`、`test/dispatch-codex.test.mjs` 与 `test/conductor-v2.test.mjs` 覆盖；尚未记录本轮 v2.1 的真实外部 CLI 联调结果。
-
 ## 已知限制与注意事项
 
 - **Codex 非交互限制**：`codex exec` 无法挂起权限审批，`on-request` 会回退为 `workspace-write` 并在 `diagnostics.permission_mode_fallback` 说明；对 Codex 任务调用 `acp_respond_permission` 返回 `permission_request_not_found`。需要逐条审批时优先使用支持 ACP `session/request_permission` 的标准 ACP CLI。
-- **Agent 权限行为差异**：`permission_mode` 的判定只在 Agent 通过 ACP 发起权限请求时生效；若某个 ACP Agent 不请求权限而直接执行工具，conductor 无法拦截。部署时应结合具体 Agent 的权限行为与自身沙箱评估风险。
-- **探测不等于登录**：`auth_status` 为 `unknown` 是正常结果；登录由外部 CLI 自己负责，脚本遇到任务终态 `auth_required` 只记录并跳过后续场景。
+- **Agent 权限行为差异**：`permission_mode` 的判定只在 Agent 通过 ACP 发起权限请求时生效；本轮实测中 OpenCode `1.19.6` 与 Kimi `2.4.1` 均未在测试 prompt 中发起 `session/request_permission`（报告记为 `skipped` / `permission_not_triggered`）。若某个 ACP Agent 不请求权限而直接执行工具，conductor 无法拦截，部署时应结合具体 Agent 的权限行为与自身沙箱评估风险。
+- **探测不等于登录**：`auth_status` 为 `unknown` 是正常结果；登录与默认模型配置由外部 CLI 自己负责，脚本遇到任务终态 `auth_required` 或上游模型拒绝会原样回传结构化诊断并跳过后续场景。
 - **Windows 包装限制**：通用 `.cmd` 包装参数不能含回车、换行或 NUL；Codex 经 `.cmd` 包装启动时参数还不能含 `%` 或 `!`。npm node shim 解包路径绕开这些限制。
-- **真实 CLI 未覆盖路径**：强制终止、宿主重启中断恢复、连接丢失与挂起权限超时由假 ACP 与假 Codex 用例覆盖；真实 CLI 的对应行为仍按各 Agent 实现而定。
-- **真实 CLI 待验组合**：按能力选择 `session/resume` / `session/load`、OpenCode `provider/model`、Claude `session/set_model` / `configOptions`、Kimi 选模型后刷新 `configOptions` 与 Gemini `< 0.33.0` `--experimental-acp` 运行期参数适配目前仅由自动化模拟契约覆盖，真实 CLI 实机组合标记为**待验**（需在目标宿主通过 `scripts/run-agent-matrix.mjs` 实测确认；另因内置发现探针固定使用 `gemini --acp`，若目标机安装 `< 0.33.0` 旧版 Gemini 导致探测失败，可通过直接 `command` 或 `config.json` 覆盖启动参数绕行）。
+- **尚未实机触发的专项组合**：强制终止、宿主重启中断恢复、连接丢失、挂起权限超时以及显式参数适配（OpenCode `provider/model`、Claude `session/set_model` / `configOptions`、Kimi 选模型后刷新 `configOptions`、Gemini `< 0.33.0` `--experimental-acp` 运行期适配）目前由自动化模拟契约覆盖；真实 CLI 的实机交互审批、Gemini 有效商业账号与 Claude 默认可用模型实测标记为**待验**（另因内置发现探针固定使用 `gemini --acp`，若目标机安装 `< 0.33.0` 旧版 Gemini 导致探测失败，可通过直接 `command` 或 `config.json` 覆盖启动参数绕行）。
+- **未验证宿主与平台**：Windows `MiniMax Code 3.1.30.266` 桌面端 UI 实机生命周期观测（新会话 / 并行会话 / 刷新 / 宿主重启）待人工确认；macOS 实机尚未验证。
 
 ## 本地验证命令
 
