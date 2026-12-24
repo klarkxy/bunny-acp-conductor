@@ -3806,7 +3806,6 @@ class ConductorCoreV2 {
         Promise.resolve(promise),
         new Promise((resolve) => {
           timer = setTimeout(() => resolve(null), timeoutMs);
-          if (typeof timer.unref === "function") timer.unref();
         })
       ]);
     } finally {
@@ -4069,7 +4068,7 @@ class ConductorCoreV2 {
           ? run.capturedChildStartTime.process_started_at
           : null;
         const waitMs = Number.isFinite(probe.timeoutMs) && probe.timeoutMs > 0
-          ? Math.min(Math.floor(probe.timeoutMs / 2), 1500)
+          ? Math.max(1, Math.min(Math.floor(probe.timeoutMs / 2), 1500))
           : 1500;
         if (!captured && run.childIdentityPromise) {
           let waitTimer = null;
@@ -4078,7 +4077,6 @@ class ConductorCoreV2 {
               run.childIdentityPromise.catch(() => null),
               new Promise((resolve) => {
                 waitTimer = setTimeout(() => resolve(null), waitMs);
-                if (typeof waitTimer.unref === "function") waitTimer.unref();
               })
             ]);
           } finally {

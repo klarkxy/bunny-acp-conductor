@@ -55,10 +55,15 @@ function macStartTime(pid) {
   }
 }
 
+function windowsStartTimeArgs(pid) {
+  const command = `[System.Diagnostics.Process]::GetProcessById(${pid}).StartTime.ToUniversalTime().ToString("o")`;
+  return ["-NoLogo", "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-OutputFormat", "Text", "-Command", command];
+}
+
 function windowsStartTime(pid) {
   try {
-    const command = `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.StartTime.ToUniversalTime().ToString("o")`;
-    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
+    const result = spawnSync("powershell.exe", windowsStartTimeArgs(pid), {
+      stdio: ["ignore", "pipe", "ignore"],
       encoding: "utf8",
       timeout: 4000,
       windowsHide: true
@@ -94,7 +99,7 @@ export function getProcessStartTimeAsync(pid, { platform = process.platform, tim
   const command = platform === "darwin" ? "ps" : (platform === "win32" ? "powershell.exe" : null);
   const args = platform === "darwin"
     ? ["-o", "lstart=", "-p", String(pid)]
-    : ["-NoProfile", "-NonInteractive", "-Command", `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.StartTime.ToUniversalTime().ToString("o")`];
+    : windowsStartTimeArgs(pid);
   if (!command) return Promise.resolve(null);
   return new Promise((resolve) => {
     let settled = false;
