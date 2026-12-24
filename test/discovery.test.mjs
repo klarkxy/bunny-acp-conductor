@@ -6,7 +6,9 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveCommandLaunch } from "../src/exec-resolve.mjs";
-import { BUILTIN_AGENT_SPECS, discoverAgents } from "../src/discovery.mjs";
+import { BUILTIN_AGENT_SPECS, discoverAgents, execHelpProblem, looksLikeCodexVersion } from "../src/discovery.mjs";
+import { createConductorRuntime } from "../src/conductor/runtime.mjs";
+import { createLogger } from "../src/log.mjs";
 import { getDataPaths } from "../src/paths.mjs";
 import { PROFILE_ID_PATTERN, prepareLaunchPlan } from "../src/profiles.mjs";
 
@@ -16,7 +18,11 @@ const LF = String.fromCharCode(10);
 const CRLF = String.fromCharCode(13, 10);
 const BS = String.fromCharCode(92);
 const ACP_SOURCE = "import " + JSON.stringify(FIXTURE_URL) + ";" + LF;
-const CODEX_SOURCE = "process.stdout.write(" + JSON.stringify("codex-cli 0.172.0" + LF) + ");" + LF;
+const CODEX_HELP = "Usage: codex exec [OPTIONS]" + LF + "  --json" + LF + "  --skip-git-repo-check" + LF + "  -s, --sandbox <MODE>" + LF + "  -C, --cd <DIR>" + LF;
+const CODEX_SOURCE =
+  'const a = process.argv.slice(2);' + LF +
+  'if (a.includes("exec") && a.includes("--help")) { process.stdout.write(' + JSON.stringify(CODEX_HELP) + '); process.exit(0); }' + LF +
+  'process.stdout.write(' + JSON.stringify("codex-cli 0.172.0" + LF) + ");" + LF;
 
 function tempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -725,4 +731,485 @@ test("customAgent derives sanitized legal IDs, rejects invalid or sensitive inpu
   assert.equal(plan.ok, true, JSON.stringify(plan));
   assert.equal(plan.plan.env.CUSTOM_FLAG, "flag-value");
   assert.equal(plan.plan.env.CUSTOM_OTHER, "other-value");
+});
+
+test("Codex identity and exec --help verification reject non-Codex binaries and missing flags while preserving wrapper prefix argv", async (t) => {
+  assert.equal(looksLikeCodexVersion("codex-cli 0.172.0"), true);
+  assert.equal(looksLikeCodexVersion("v24.24.0"), false);
+  assert.equal(execHelpProblem("Usage: codex exec --json --skip-git-repo-check --sandbox -C"), null);
+  assert.match(execHelpProblem("Usage: codex exec --json"), /--skip-git-repo-check/);
+
+  const root = tempDir(t, "bac-discovery-codex-check-");
+  const dataDir = path.join(root, "data");
+  const env = isolatedEnv({ PATH: path.join(root, "empty-bin") });
+
+  // 1. Masquerading node as a custom Codex binary must fail at version phase.
+  const nodeAsCodex = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "fake-node-codex", driver: "codex", command: process.execPath, args: [] },
+    probeTimeoutMs: 5000
+  });
+  const fakeNode = nodeAsCodex.agents.find((item) => item.id === "fake-node-codex");
+  assert.ok(fakeNode);
+  assert.equal(fakeNode.installed, true);
+  assert.equal(fakeNode.available, false);
+  assert.equal(fakeNode.probe_level, "installed");
+  assert.deepEqual(fakeNode.readiness, { installed: true, protocol_ready: false, session_ready: null });
+  assert.equal(fakeNode.failure_phase, "version");
+  assert.equal(fakeNode.error_code, "not_codex_cli");
+
+  // 2. Binary claiming codex version but missing required exec --help flags must fail at exec_help phase.
+  const incompleteScript = path.join(root, "incomplete-codex.mjs");
+  fs.writeFileSync(
+    incompleteScript,
+    'const a = process.argv.slice(2);\nif (a.includes("exec") && a.includes("--help")) { console.log("Usage: codex exec --json"); process.exit(0); }\nconsole.log("codex-cli 0.1.0");\n',
+    "utf8"
+  );
+  const incomplete = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "incomplete-codex", driver: "codex", command: process.execPath, args: [incompleteScript] },
+    probeTimeoutMs: 5000
+  });
+  const incAgent = incomplete.agents.find((item) => item.id === "incomplete-codex");
+  assert.ok(incAgent);
+  assert.equal(incAgent.installed, true);
+  assert.equal(incAgent.available, false);
+  assert.equal(incAgent.probe_level, "installed");
+  assert.deepEqual(incAgent.readiness, { installed: true, protocol_ready: false, session_ready: null });
+  assert.equal(incAgent.failure_phase, "exec_help");
+  assert.equal(incAgent.error_code, "unsupported_codex_cli");
+  assert.match(incAgent.error_message, /--skip-git-repo-check/);
+
+  // 3. Valid wrapper with prefix argv passes both --version and exec --help checks.
+  const wrapperScript = path.join(root, "wrapped-codex.mjs");
+  fs.writeFileSync(
+    wrapperScript,
+    'const a = process.argv.slice(2);\nif (a[0] !== "--wrapper-prefix") process.exit(3);\n' +
+    'if (a.includes("exec") && a.includes("--help")) { console.log("Usage: codex exec --json --skip-git-repo-check --sandbox -C"); process.exit(0); }\n' +
+    'if (a.includes("--version")) { console.log("codex-cli 0.172.0"); process.exit(0); }\n' +
+    'process.exit(4);\n',
+    "utf8"
+  );
+  const wrapped = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "wrapped-codex", driver: "codex", command: process.execPath, args: [wrapperScript, "--wrapper-prefix"] },
+    probeTimeoutMs: 5000
+  });
+  const wrapAgent = wrapped.agents.find((item) => item.id === "wrapped-codex");
+  assert.ok(wrapAgent);
+  assert.equal(wrapAgent.installed, true);
+  assert.equal(wrapAgent.available, true);
+  assert.equal(wrapAgent.probe_level, "protocol");
+  assert.deepEqual(wrapAgent.readiness, { installed: true, protocol_ready: true, session_ready: null });
+  assert.equal(wrapAgent.failure_phase, null);
+});
+
+test("explicit single-target session_preflight checks ACP session/new without prompt or pseudo-tasks and cleans up children", async (t) => {
+  const root = tempDir(t, "bac-discovery-preflight-");
+  const dataDir = path.join(root, "data");
+  const projectDir = path.join(root, "workspace");
+  fs.mkdirSync(projectDir, { recursive: true });
+  const env = isolatedEnv({ PATH: path.join(root, "empty-bin") });
+  const silentLogger = createLogger({ stream: { write() { return true; } } });
+  const runtime = createConductorRuntime({ dataDir, env, logger: silentLogger, probeTimeoutMs: 5000 });
+  t.after(() => runtime.close());
+
+  // 1. Default probe does initialize only (no session/new, no session/prompt).
+  const traceDefault = path.join(root, "trace-default.jsonl");
+  const defaultRes = await runtime.handlers.acp_discover_agents({
+    custom_agent: { id: "acp-good", command: process.execPath, args: [FIXTURE, "--trace", traceDefault] }
+  });
+  assert.equal(defaultRes.ok, true, JSON.stringify(defaultRes));
+  const defaultAgent = defaultRes.agents.find((a) => a.id === "acp-good");
+  assert.equal(defaultAgent.available, true);
+  assert.equal(defaultAgent.probe_level, "protocol");
+  assert.deepEqual(defaultAgent.readiness, { installed: true, protocol_ready: true, session_ready: null });
+  assert.equal(defaultAgent.auth_status, "unknown");
+  const defaultMethods = fs.readFileSync(traceDefault, "utf8").trim().split("\n").map((l) => JSON.parse(l).message?.method);
+  assert.deepEqual(defaultMethods, ["initialize"]);
+
+  // 2. Explicit session_preflight succeeds on session/new with actual cwd, sends NO prompt, kills grandchild, creates NO task files.
+  const tracePreflight = path.join(root, "trace-preflight.jsonl");
+  const okPidFile = path.join(root, "ok-grandchild.pid");
+  const preflightOk = await runtime.handlers.acp_discover_agents({
+    custom_agent: {
+      id: "acp-preflight-ok",
+      command: process.execPath,
+      args: [FIXTURE, "--trace", tracePreflight, "--grandchild-pid-file", okPidFile]
+    },
+    session_preflight: true,
+    cwd: projectDir
+  });
+  assert.equal(preflightOk.ok, true, JSON.stringify(preflightOk));
+  assert.equal(preflightOk.agents.length, 1);
+  const okAgent = preflightOk.agents[0];
+  assert.equal(okAgent.available, true);
+  assert.equal(okAgent.probe_level, "session");
+  assert.deepEqual(okAgent.readiness, { installed: true, protocol_ready: true, session_ready: true });
+  assert.equal(okAgent.auth_status, "ready");
+  assert.equal(okAgent.failure_phase, null);
+  assert.equal(okAgent.session_preflight.checked, true);
+  assert.equal(okAgent.session_preflight.ready, true);
+  assert.equal(okAgent.session_preflight.cwd, projectDir);
+  const preflightTrace = fs.readFileSync(tracePreflight, "utf8").trim().split("\n").map((l) => JSON.parse(l).message);
+  assert.deepEqual(preflightTrace.map((e) => e.method), ["initialize", "session/new"]);
+  assert.equal(preflightTrace[1].params.cwd, projectDir);
+  if (fs.existsSync(okPidFile)) {
+    const pid = Number(fs.readFileSync(okPidFile, "utf8").trim());
+    assert.equal(await waitUntil(() => !isProcessAlive(pid), 3000), true, "preflight child tree should exit on success");
+  }
+
+  // 3. Handshake succeeds but session/new fails with auth_required -> probe_level=protocol, session_ready=false, auth_status=auth_required.
+  const authPidFile = path.join(root, "auth-grandchild.pid");
+  const preflightAuth = await runtime.handlers.acp_discover_agents({
+    custom_agent: {
+      id: "acp-auth-fail",
+      command: process.execPath,
+      args: [FIXTURE, "--scenario", "auth-required-session-new", "--grandchild-pid-file", authPidFile]
+    },
+    session_preflight: true,
+    cwd: projectDir
+  });
+  assert.equal(preflightAuth.ok, true, JSON.stringify(preflightAuth));
+  const authAgent = preflightAuth.agents[0];
+  assert.equal(authAgent.installed, true);
+  assert.equal(authAgent.available, false);
+  assert.equal(authAgent.probe_level, "protocol");
+  assert.deepEqual(authAgent.readiness, { installed: true, protocol_ready: true, session_ready: false });
+  assert.equal(authAgent.failure_phase, "session_new");
+  assert.equal(authAgent.auth_status, "auth_required");
+  assert.equal(authAgent.error_code, "auth_required");
+  assert.equal(authAgent.session_preflight.checked, true);
+  assert.equal(authAgent.session_preflight.ready, false);
+  if (fs.existsSync(authPidFile)) {
+    const pid = Number(fs.readFileSync(authPidFile, "utf8").trim());
+    assert.equal(await waitUntil(() => !isProcessAlive(pid), 3000), true, "preflight child tree should exit on failure");
+  }
+
+  // 4. Codex session_preflight explicitly reports unsupported without triggering model generation.
+  const codexBin = path.join(root, "codex-bin");
+  installFakeCli(codexBin, "codex", CODEX_SOURCE);
+  const codexPreflight = await discoverAgents({
+    dataDir,
+    env: isolatedEnv({ PATH: codexBin }),
+    agentId: "codex",
+    sessionPreflight: true,
+    cwd: projectDir,
+    probeTimeoutMs: 5000
+  });
+  const codexAgent = codexPreflight.agents[0];
+  assert.equal(codexAgent.available, true);
+  assert.equal(codexAgent.probe_level, "protocol");
+  assert.deepEqual(codexAgent.readiness, { installed: true, protocol_ready: true, session_ready: null });
+  assert.equal(codexAgent.session_preflight.supported, false);
+  assert.equal(codexAgent.session_preflight.checked, false);
+  assert.equal(codexAgent.session_preflight.reason, "codex_session_preflight_unsupported");
+
+  // 5. Preflight must not create any pseudo-tasks in task history.
+  const history = await runtime.handlers.acp_inspect({ list_history: true });
+  assert.equal(history.ok, true);
+  assert.deepEqual(history.tasks, []);
+});
+
+test("cold-cache single-target dispatch is not blocked by hanging unrelated CLIs, and concurrent timeouts stay bounded without leaks", async (t) => {
+  const root = tempDir(t, "bac-discovery-perf-");
+  const dataDir = path.join(root, "data");
+  const binDir = path.join(root, "bin");
+  const projectDir = path.join(root, "project");
+  fs.mkdirSync(projectDir, { recursive: true });
+
+  // Fast opencode + hanging kimi/gemini/claude-agent-acp.
+  installFakeCli(binDir, "opencode", ACP_SOURCE);
+  const pidFiles = [];
+  for (const name of ["claude-agent-acp", "gemini", "kimi"]) {
+    const pidFile = path.join(root, `${name}.pid`);
+    pidFiles.push(pidFile);
+    const hangSource =
+      `process.argv.push("--scenario", "init-hang", "--grandchild-pid-file", ${JSON.stringify(pidFile)});` + LF +
+      `await import(${JSON.stringify(FIXTURE_URL)});` + LF;
+    installFakeCli(binDir, name, hangSource);
+  }
+  const env = isolatedEnv({ PATH: binDir, PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD" });
+  const silentLogger = createLogger({ stream: { write() { return true; } } });
+  const runtime = createConductorRuntime({ dataDir, env, logger: silentLogger, probeTimeoutMs: 4000 });
+  t.after(() => runtime.close());
+
+  // 1. Cold-cache dispatch for opencode must not spawn or wait for hanging kimi/gemini/claude-agent-acp.
+  const t0 = Date.now();
+  const dispatched = await runtime.handlers.acp_dispatch({
+    agent_id: "opencode",
+    cwd: projectDir,
+    prompt: "quick hello",
+    wait_ms: 8000
+  });
+  const dispatchElapsed = Date.now() - t0;
+  assert.equal(dispatched.ok, true, JSON.stringify(dispatched));
+  assert.equal(dispatched.state, "completed");
+  assert.ok(dispatchElapsed < 3500, `cold single-target dispatch took ${dispatchElapsed}ms; should not wait for 4000ms hanging CLIs`);
+  for (const pidFile of pidFiles) {
+    assert.equal(fs.existsSync(pidFile), false, "unrelated hanging CLI should not have been spawned during single-target dispatch");
+  }
+
+  // 2. Full scan with 3 hanging CLIs runs concurrently in ~1 timeout window (not 3x) and cleans up all grandchildren.
+  const scanStart = Date.now();
+  const full = await discoverAgents({
+    dataDir: path.join(root, "full-data"),
+    env,
+    refresh: true,
+    probeTimeoutMs: 700,
+    totalTimeoutMs: 5000,
+    concurrency: 4
+  });
+  const scanElapsed = Date.now() - scanStart;
+  assert.ok(full.available_ids.includes("opencode"));
+  assert.ok(scanElapsed < 4000, `concurrent scan with 3 hanging probes took ${scanElapsed}ms`);
+  for (const name of ["claude-agent-acp", "gemini", "kimi"]) {
+    const entry = full.agents.find((a) => a.id === name);
+    assert.equal(entry.installed, true);
+    assert.equal(entry.available, false);
+    assert.equal(entry.error_code, "probe_timeout");
+  }
+  for (const pidFile of pidFiles) {
+    if (fs.existsSync(pidFile)) {
+      const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      assert.equal(await waitUntil(() => !isProcessAlive(pid), 4000), true, "hanging probe grandchild must be terminated");
+    }
+  }
+});
+
+test("discovery cache invalidates on executable removal or config change, refresh re-validates custom entries, and concurrent refreshes share one probe", async (t) => {
+  const root = tempDir(t, "bac-discovery-invalidation-");
+  const dataDir = path.join(root, "data");
+  const binDir = path.join(root, "bin");
+  const counterFile = path.join(root, "probe-count.txt");
+  const countingAcpSource =
+    `import fs from "node:fs"; fs.appendFileSync(${JSON.stringify(counterFile)}, "1\\n");` + LF +
+    `await new Promise((r) => setTimeout(r, 150));` + LF +
+    ACP_SOURCE;
+  const opencodePath = installFakeCli(binDir, "opencode", countingAcpSource);
+  const env = isolatedEnv({ PATH: binDir, PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD" });
+
+  // 1. Concurrent refreshes share one in-flight probe invocation.
+  const [r1, r2] = await Promise.all([
+    discoverAgents({ dataDir, env, refresh: true, probeTimeoutMs: 5000 }),
+    discoverAgents({ dataDir, env, refresh: true, probeTimeoutMs: 5000 })
+  ]);
+  assert.deepEqual(r1.available_ids, ["opencode"]);
+  assert.deepEqual(r2.available_ids, ["opencode"]);
+  const probeCount = fs.readFileSync(counterFile, "utf8").trim().split("\n").length;
+  assert.equal(probeCount, 1, "concurrent refreshes should share a single in-flight probe");
+
+  // 2. Deleting cached executable invalidates cache even within TTL without refresh=true.
+  fs.rmSync(opencodePath, { force: true });
+  const afterDelete = await discoverAgents({ dataDir, env, refresh: false, probeTimeoutMs: 5000, cacheTtlMs: 600_000 });
+  assert.equal(afterDelete.from_cache, false);
+  assert.equal(afterDelete.available_ids.includes("opencode"), false);
+  assert.equal(afterDelete.agents.find((a) => a.id === "opencode").installed, false);
+
+  // 3. Adding config.json invalidates cache immediately without refresh=true.
+  const configPath = path.join(dataDir, "config.json");
+  fs.writeFileSync(configPath, JSON.stringify({
+    schemaVersion: 1,
+    profiles: [{
+      profile_id: "cfg-acp",
+      display_name: "Config ACP",
+      command: process.execPath,
+      args: [FIXTURE],
+      env_passthrough: [],
+      permission: { default: "deny", allow: [] }
+    }]
+  }));
+  const afterConfig = await discoverAgents({ dataDir, env, refresh: false, probeTimeoutMs: 5000, cacheTtlMs: 600_000 });
+  assert.equal(afterConfig.from_cache, false);
+  assert.ok(afterConfig.available_ids.includes("cfg-acp"));
+
+  // 4. Refresh re-validates persisted custom agent and does not merge back stale success when its binary disappears.
+  const customScript = path.join(root, "vanishing-custom.mjs");
+  fs.writeFileSync(customScript, ACP_SOURCE, "utf8");
+  const reg = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "vanishing", command: customScript, args: [] },
+    probeTimeoutMs: 5000
+  });
+  assert.ok(reg.available_ids.includes("vanishing"));
+
+  fs.rmSync(customScript, { force: true });
+  const afterRefresh = await discoverAgents({ dataDir, env, refresh: true, probeTimeoutMs: 5000 });
+  const vanished = afterRefresh.agents.find((a) => a.id === "vanishing");
+  assert.ok(vanished);
+  assert.equal(vanished.installed, false);
+  assert.equal(vanished.available, false);
+  assert.equal(vanished.reason, "executable_not_found");
+  assert.equal(vanished.failure_phase, "resolve");
+});
+
+test("ACP probe handles incoming same-ID agent requests without collision and maps -32000 auth errors", async (t) => {
+  const root = tempDir(t, "bac-discovery-acp-incoming-");
+  const dataDir = path.join(root, "data");
+  const projectDir = path.join(root, "workspace");
+  fs.mkdirSync(projectDir, { recursive: true });
+  const env = isolatedEnv({ PATH: path.join(root, "empty-bin") });
+
+  // Agent sends incoming id=1 (session/request_permission) during initialize and id=2 (fs/read_text_file) during session/new,
+  // waiting for client replies before returning each response.
+  const repliesPath = path.join(root, "replies.jsonl");
+  const interactiveAgent = path.join(root, "interactive-acp.mjs");
+  fs.writeFileSync(interactiveAgent, `
+    import fs from "node:fs";
+    import { createInterface } from "node:readline";
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+    let pendingInitId = null;
+    let pendingSessionId = null;
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") {
+        pendingInitId = msg.id;
+        send({ jsonrpc: "2.0", id: 1, method: "session/request_permission", params: { sessionId: "s0" } });
+        return;
+      }
+      if (msg.method === "session/new") {
+        pendingSessionId = msg.id;
+        send({ jsonrpc: "2.0", id: 2, method: "fs/read_text_file", params: { path: "README.md" } });
+        return;
+      }
+      if (msg.id === 1 && !msg.method) {
+        fs.appendFileSync(${JSON.stringify(repliesPath)}, JSON.stringify(msg) + "\\n");
+        send({ jsonrpc: "2.0", id: pendingInitId, result: { protocolVersion: 1, agentInfo: { name: "interactive", version: "1.0" }, agentCapabilities: { loadSession: true } } });
+        return;
+      }
+      if (msg.id === 2 && !msg.method) {
+        fs.appendFileSync(${JSON.stringify(repliesPath)}, JSON.stringify(msg) + "\\n");
+        send({ jsonrpc: "2.0", id: pendingSessionId, result: { sessionId: "sess-interactive" } });
+      }
+    });
+  `, "utf8");
+
+  const preflightRes = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "interactive-acp", command: process.execPath, args: [interactiveAgent] },
+    sessionPreflight: true,
+    cwd: projectDir,
+    probeTimeoutMs: 5000
+  });
+  const agent = preflightRes.agents[0];
+  assert.equal(agent.available, true, JSON.stringify(agent));
+  assert.equal(agent.probe_level, "session");
+  assert.deepEqual(agent.readiness, { installed: true, protocol_ready: true, session_ready: true });
+  assert.equal(agent.auth_status, "ready");
+  // session_preflight with customAgent must be read-only (no custom-agents.json written).
+  assert.equal(fs.existsSync(getDataPaths(dataDir).customAgents), false);
+  const replies = fs.readFileSync(repliesPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(replies[0].result, { outcome: { outcome: "cancelled" } });
+  assert.equal(replies[1].error.code, -32601);
+
+  // -32000 error code maps to auth_required even when message text does not match regex.
+  const codeAuthAgent = path.join(root, "code-auth-acp.mjs");
+  fs.writeFileSync(codeAuthAgent, `
+    import { createInterface } from "node:readline";
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "auth-code", version: "1.0" }, agentCapabilities: {} } });
+      } else if (msg.method === "session/new") {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Browser sign-in needed" } });
+      }
+    });
+  `, "utf8");
+  const codeAuthRes = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "code-auth", command: process.execPath, args: [codeAuthAgent] },
+    sessionPreflight: true,
+    cwd: projectDir,
+    probeTimeoutMs: 5000
+  });
+  assert.equal(codeAuthRes.agents[0].available, false);
+  assert.equal(codeAuthRes.agents[0].auth_status, "auth_required");
+  assert.equal(codeAuthRes.agents[0].error_code, "auth_required");
+  assert.equal(codeAuthRes.agents[0].failure_phase, "session_new");
+});
+
+test("Codex token-boundary help check, forbidden flag rejection, script identity invalidation, negative cache recovery, and API validation", async (t) => {
+  // Token boundary & strict version checks.
+  assert.equal(looksLikeCodexVersion("warning: codex not configured"), false);
+  assert.equal(looksLikeCodexVersion("v24.24.0\ncodex-cli 0.172.0"), false);
+  assert.match(execHelpProblem("Usage: codex exec --jsonl -Config --sandboxed --skip-git-repo-check-extra"), /--json/);
+
+  const root = tempDir(t, "bac-discovery-hardening-");
+  const dataDir = path.join(root, "data");
+  const binDir = path.join(root, "bin");
+  const projectDir = path.join(root, "workspace");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(projectDir, { recursive: true });
+  const env = isolatedEnv({ PATH: binDir, PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD" });
+
+  // Direct API mutual exclusion & invalid preflight cwd validation.
+  await assert.rejects(
+    () => discoverAgents({ dataDir, env, agentId: "opencode", customAgent: { command: "x" } }),
+    { code: "invalid_params" }
+  );
+  await assert.rejects(
+    () => discoverAgents({ dataDir, env, agentId: "opencode", sessionPreflight: true, cwd: path.join(root, "does-not-exist") }),
+    { code: "invalid_cwd" }
+  );
+
+  // Missing Codex under sessionPreflight still includes structured session_preflight summary & error_code.
+  const missingCodex = await discoverAgents({
+    dataDir,
+    env,
+    agentId: "codex",
+    sessionPreflight: true,
+    cwd: projectDir,
+    probeTimeoutMs: 5000
+  });
+  assert.equal(missingCodex.agents[0].installed, false);
+  assert.equal(missingCodex.agents[0].error_code, "executable_not_found");
+  assert.equal(missingCodex.agents[0].session_preflight.supported, false);
+
+  // Forbidden Codex flag (-a / --full-auto) rejected during discovery before spawning.
+  const codexScript = path.join(root, "valid-codex.mjs");
+  fs.writeFileSync(codexScript, CODEX_SOURCE, "utf8");
+  const forbidden = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "bad-codex-flag", driver: "codex", command: process.execPath, args: [codexScript, "--full-auto"] },
+    probeTimeoutMs: 5000
+  });
+  const badFlagAgent = forbidden.agents.find((a) => a.id === "bad-codex-flag");
+  assert.equal(badFlagAgent.available, false);
+  assert.equal(badFlagAgent.failure_phase, "validate");
+  assert.equal(badFlagAgent.error_code, "forbidden_flag");
+
+  // Negative cache recovers immediately when binary is newly installed on PATH.
+  const firstMiss = await discoverAgents({ dataDir, env, agentId: "opencode", probeTimeoutMs: 5000, cacheTtlMs: 600_000 });
+  assert.equal(firstMiss.agents[0].installed, false);
+  installFakeCli(binDir, "opencode", ACP_SOURCE);
+  const afterInstall = await discoverAgents({ dataDir, env, agentId: "opencode", probeTimeoutMs: 5000, cacheTtlMs: 600_000 });
+  assert.equal(afterInstall.from_cache, false);
+  assert.equal(afterInstall.agents[0].available, true);
+
+  // `node script.mjs` entry_identity invalidates cache when script is deleted.
+  const scriptPath = path.join(root, "node-acp.mjs");
+  fs.writeFileSync(scriptPath, ACP_SOURCE, "utf8");
+  const regNode = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "node-script-acp", command: process.execPath, args: [scriptPath] },
+    probeTimeoutMs: 5000
+  });
+  assert.ok(regNode.available_ids.includes("node-script-acp"));
+  fs.rmSync(scriptPath, { force: true });
+  const afterScriptDelete = await discoverAgents({ dataDir, env, agentId: "node-script-acp", probeTimeoutMs: 5000, cacheTtlMs: 600_000 });
+  assert.equal(afterScriptDelete.from_cache, false);
+  assert.equal(afterScriptDelete.agents[0].available, false);
 });

@@ -90,6 +90,26 @@ export function validateToolInput(name, rawArgs) {
     return { ok: false, error: invalidParams(`Invalid arguments for ${name}.`, errors) };
   }
 
+  if (name === "acp_discover_agents") {
+    const conflicts = [];
+    if (args.agent_id !== undefined && args.custom_agent !== undefined) {
+      conflicts.push({ path: "$.agent_id", message: "must not be combined with custom_agent" });
+    }
+    if (args.session_preflight === true) {
+      if (args.agent_id === undefined && args.custom_agent === undefined) {
+        conflicts.push({ path: "$.session_preflight", message: "requires agent_id or custom_agent for single-target preflight" });
+      }
+      if (args.cwd === undefined) {
+        conflicts.push({ path: "$.cwd", message: "is required when session_preflight is true" });
+      }
+    } else if (args.cwd !== undefined) {
+      conflicts.push({ path: "$.cwd", message: "requires session_preflight: true" });
+    }
+    if (conflicts.length > 0) {
+      return { ok: false, error: invalidParams("Invalid arguments for acp_discover_agents.", conflicts) };
+    }
+  }
+
   if (name === "acp_dispatch") {
     const promptCheck = validatePromptSemantics(args.prompt);
     if (!promptCheck.ok) return promptCheck;

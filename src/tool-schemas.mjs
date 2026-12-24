@@ -113,12 +113,31 @@ const maxCharsSchema = {
 const TOOL_LIST = [
   {
     name: "acp_discover_agents",
-    description: "Discover locally installed ACP and Codex agents, optionally refreshing probes or probing a custom command.",
+    description: "Discover locally installed ACP and Codex agents, optionally refreshing probes, probing a custom command, targeting a single agent_id, or running an explicit single-target session_preflight (which may create an empty native session without sending a prompt).",
     inputSchema: {
       type: "object",
       properties: {
         refresh: { type: "boolean", description: "Force a fresh probe and rewrite the discovery cache when true." },
-        custom_agent: customAgentSchema
+        custom_agent: customAgentSchema,
+        agent_id: {
+          type: "string",
+          minLength: 1,
+          maxLength: 128,
+          pattern: profileIdPattern,
+          description: "Optional single agent identifier to probe without scanning unrelated agents."
+        },
+        session_preflight: {
+          type: "boolean",
+          default: false,
+          description: "Explicit single-target session readiness preflight (requires agent_id or custom_agent, plus cwd). Default false. For ACP, verifies initialize + session/new and cleans up without sending a prompt (may create an empty native session); Codex reports preflight unsupported."
+        },
+        cwd: {
+          type: "string",
+          minLength: 1,
+          maxLength: 4096,
+          pattern: nonEmptyStringPattern,
+          description: "Existing working directory used by explicit session_preflight (required when session_preflight is true)."
+        }
       },
       additionalProperties: false
     }

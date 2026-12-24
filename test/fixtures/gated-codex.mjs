@@ -23,6 +23,10 @@
     console.log("codex-cli 0.172.0");
     return;
   }
+  if (process.argv.includes("exec") && process.argv.includes("--help")) {
+    console.log("Usage: codex exec [OPTIONS]\n  --json\n  --skip-git-repo-check\n  -s, --sandbox <MODE>\n  -C, --cd <DIR>");
+    return;
+  }
   record("start");
   let text = "";
   process.stdin.setEncoding("utf8");
