@@ -1,4 +1,5 @@
 import { DispatchReservations, dispatchIdentity } from "./reservation.mjs";
+import { TurnController } from "./turn-controller.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -3225,25 +3226,28 @@ class ConductorCoreV2 {
     }));
     for (const run of this.#activeRuns.values()) {
       run.closing = true;
-      try {
-        this.#coordinator.cancelTaskRequests(run.taskId);
-      } catch {
-        // Permission cleanup is best effort during shutdown.
-      }
-      try {
-        run.permissions?.dispose();
-      } catch {
-        // Permission cleanup is best effort during shutdown.
-      }
-      this.#wakeRun(run);
+      this.#cancelRun(run, { reason: "runtime_closed", graceMs: 100, persistCancelling: false });
     }
     this.#closing = (async () => {
       const runs = [...this.#activeRuns.values()];
       await Promise.allSettled(runs.map(async (run) => {
         try {
+          if (run.cancelPromise) await run.cancelPromise;
+        } catch {
+          // Cancellation failure falls through to close below.
+        }
+        try {
           if (run.driver) await run.driver.close();
         } catch {
           // Driver teardown is best effort during shutdown.
+        }
+        if (!run.finalized && !run.finalizePromise) {
+          this.#trackBackground(this.#finalizeRun(run, {
+            ok: false,
+            error: v2Error(ERROR_CODES.PROCESS_EXITED, "Conductor runtime closed before the turn completed.", {
+              details: { phase: liveProgress(run).phase, reason: "runtime_closed" }
+            })
+          }));
         }
       }));
       await Promise.allSettled([...this.#background]);
@@ -3681,7 +3685,12 @@ class ConductorCoreV2 {
   }
 
   #createRun({ started, record, turn, driverName, launchPlan, promptRaw, mcpServers, externalSessionId }) {
+    const turnController = new TurnController();
+    const signal = turnController.beginTurn();
     const run = {
+      instanceId: Symbol("run"),
+      turnController,
+      signal,
       started,
       phase: "spawn",
       method: null,
@@ -3707,6 +3716,7 @@ class ConductorCoreV2 {
       closing: false,
       finalizing: false,
       finalized: false,
+      finalizePromise: null,
       connectionAlive: true,
       sessionId: externalSessionId ?? record.external_session_id ?? null,
       outputChunks: [],
@@ -4030,25 +4040,94 @@ class ConductorCoreV2 {
     this.#wakeRun(run);
   }
 
-  #onPermissionRequest(run, params) {
+  #onPermissionRequest(run, params, driverContext = null) {
     return new Promise((resolve) => {
-      if (!run || !run.permissions) {
+      const signal = driverContext?.signal ?? run?.signal ?? null;
+      if (!run || !run.permissions || run.cancelRequested || run.closing || run.finalizing || run.finalized || signal?.aborted) {
         resolve({ outcome: { outcome: "cancelled" } });
         return;
       }
       run.permissionSeq += 1;
       const requestId = "perm_" + run.permissionSeq;
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
       const context = {
         requestId,
-        respondResult: (value) => resolve(value)
+        signal,
+        respondResult: (value) => finish(value)
       };
       Promise.resolve()
         .then(() => run.permissions.handleAgentRequest("session/request_permission", params, context))
-        .then(() => resolve({ outcome: { outcome: "cancelled" } }), () => resolve({ outcome: { outcome: "cancelled" } }));
+        .then(() => finish({ outcome: { outcome: "cancelled" } }), () => finish({ outcome: { outcome: "cancelled" } }));
     });
   }
 
+  #cancelRun(run, { reason = null, graceMs = 3000, persistCancelling = true } = {}) {
+    if (!run || run.finalized) return run?.finalizePromise ?? Promise.resolve(null);
+    if (run.finalizePromise && !run.cancelRequested) return run.finalizePromise;
+    if (run.cancelPromise) return run.cancelPromise;
+    run.cancelRequested = true;
+    run.cancelling = true;
+    if (run.cancelReason === null && reason !== null) run.cancelReason = reason;
+    if (persistCancelling && !run.closing) {
+      try {
+        this.#setLiveState(run, "cancelling");
+      } catch {
+        // Best effort persisting cancelling state; proceed with immediate teardown.
+      }
+    }
+    try {
+      this.#coordinator.cancelTaskRequests(run.taskId);
+    } catch {
+      // Pending permission cleanup is best effort.
+    }
+    try {
+      if (run.permissions && typeof run.sessionId === "string" && run.sessionId.length > 0) {
+        run.permissions.cancelSessionPermissions(run.sessionId, "task_cancelled");
+      }
+    } catch {
+      // Session permission cleanup is best effort.
+    }
+    try {
+      run.permissions?.dispose();
+    } catch {
+      // Permission disposal is best effort.
+    }
+    run.cancelGraceMs = graceMs;
+    this.#wakeRun(run);
+    run.cancelPromise = Promise.resolve()
+      .then(() => run.turnController.requestCancel())
+      .then(() => {
+        if (run.driverCancelPromise) return run.driverCancelPromise;
+        if (run.driver && !run.finalized && !run.finalizing) {
+          run.driverCancelPromise = Promise.resolve()
+            .then(() => run.driver.cancel({ reason: run.cancelReason, graceMs: run.cancelGraceMs ?? graceMs }))
+            .catch((error) => ({ cancelled: false, forcedCancel: true, error: v2PlainError(error) }));
+          return run.driverCancelPromise;
+        }
+        return { cancelled: true, forcedCancel: false };
+      })
+      .catch((error) => ({ cancelled: false, forcedCancel: true, error: v2PlainError(error) }));
+    return run.cancelPromise;
+  }
+
   #startDriver(run) {
+    if (run.cancelRequested || run.closing || run.signal?.aborted) {
+      this.#trackBackground(this.#finalizeRun(run, {
+        ok: true,
+        result: {
+          externalSessionId: run.sessionId ?? null,
+          stopReason: "cancelled",
+          usage: null,
+          diagnostics: { phase: "spawn", prompt_delivered: false }
+        }
+      }));
+      return;
+    }
     let driver;
     try {
       driver = createAgentDriver({
@@ -4062,6 +4141,21 @@ class ConductorCoreV2 {
       return;
     }
     run.driver = driver;
+    run.turnController.setActiveController({
+      hasActivePrompt: () => typeof driver.hasActivePrompt === "function" ? driver.hasActivePrompt() : Boolean(run.driver && !run.finalized),
+      requestCancelActivePrompt: () => {
+        if (!run.driverCancelPromise) {
+          try {
+            run.driverCancelPromise = Promise.resolve(
+              driver.cancel({ reason: run.cancelReason, graceMs: run.cancelGraceMs ?? 3000 })
+            ).catch((error) => ({ cancelled: false, forcedCancel: true, error: v2PlainError(error) }));
+          } catch (error) {
+            run.driverCancelPromise = Promise.resolve({ cancelled: false, forcedCancel: true, error: v2PlainError(error) });
+          }
+        }
+        return run.driverCancelPromise.then((outcome) => outcome?.cancelled === true);
+      }
+    });
     try {
       run.permissions = new PermissionController({
         taskId: run.taskId,
@@ -4077,7 +4171,7 @@ class ConductorCoreV2 {
         auditSink: async (event) => {
           this.#onPermissionAudit(run, event);
         },
-        isConnectionAlive: () => run.connectionAlive !== false && !run.finalizing && !run.finalized,
+        isConnectionAlive: () => run.connectionAlive !== false && !run.finalizing && !run.finalized && !run.cancelRequested,
         beforeRespond: () => Promise.resolve()
       });
     } catch (error) {
@@ -4088,6 +4182,7 @@ class ConductorCoreV2 {
     try {
       driverPromise = driver.runTurn({
         turnId: run.turnId,
+        signal: run.signal,
         cwd: run.record.cwd,
         promptBlocks: run.promptBlocks,
         externalSessionId: run.sessionId ?? null,
@@ -4099,11 +4194,14 @@ class ConductorCoreV2 {
         onChildSpawned: (info) => this.#onDriverChildSpawned(run, info),
         onSessionId: (id) => this.#onDriverSessionId(run, id),
         onSessionUpdate: (event) => this.#onDriverUpdate(run, event),
-        onPermissionRequest: (params) => this.#onPermissionRequest(run, params)
+        onPermissionRequest: (params, ctx) => this.#onPermissionRequest(run, params, ctx)
       });
     } catch (error) {
       this.#trackBackground(this.#finalizeRun(run, { ok: false, error }));
       return;
+    }
+    if (run.cancelRequested || run.turnController.hasPendingCancel) {
+      void run.turnController.applyPendingCancel();
     }
     Promise.resolve(driverPromise).then(
       (result) => this.#trackBackground(this.#finalizeRun(run, { ok: true, result })),
@@ -4126,15 +4224,26 @@ class ConductorCoreV2 {
     };
   }
 
-  async #finalizeRun(run, outcome) {
-    if (!run || run.finalized) return;
+  // Adapted from openclaw/acpx@efc2088a src/runtime/engine/manager.ts:2039-2064 (finalizeRuntimeTurn).
+  #finalizeRun(run, outcome) {
+    if (!run) return Promise.resolve();
+    if (run.finalizePromise) return run.finalizePromise;
+    if (run.finalized) return Promise.resolve();
+    const cancelWon = run.cancelRequested === true || run.closing === true;
+    run.finalizing = true;
+    run.finalizePromise = this.#performFinalizeRun(run, outcome, { cancelWon });
+    return run.finalizePromise;
+  }
+
+  async #performFinalizeRun(run, outcome, { cancelWon }) {
     const businessPhase = liveProgress(run).phase;
     const diagSecrets = collectEnvSecrets(run.launchPlan?.env);
     let computedTerminalState = "failed";
-    run.finalizing = true;
     run.phase = "finalize";
     try {
-      if (run.cancelRequested && run.cancelPromise) {
+      run.turnController?.clearActiveController();
+      run.turnController?.endTurn();
+      if (cancelWon && run.cancelPromise) {
         try {
           run.cancelOutcome = await run.cancelPromise;
         } catch {
@@ -4151,14 +4260,16 @@ class ConductorCoreV2 {
       } catch {
         // Coordinator cleanup is best effort during finalization.
       }
+      let closeOutcome = null;
       try {
-        if (run.driver) await run.driver.close();
+        if (run.driver) closeOutcome = await run.driver.close();
       } catch {
-        // Driver teardown is best effort during finalization.
+        closeOutcome = { exitConfirmed: false };
       }
       run.connectionAlive = false;
       const probe = this.#options.processProbe ?? createDefaultProcessProbe();
       let child = run.record.active_child;
+      const hadSpawnedChild = child !== null;
       if (child && childExited(probe, child.pid)) {
         run.record.active_child = null;
         child = null;
@@ -4194,25 +4305,40 @@ class ConductorCoreV2 {
         }
         if (childExited(probe, child.pid)) {
           run.record.active_child = null;
+          child = null;
         } else if (isValidProcessStartTime(captured)) {
           run.record.active_child = { ...child, process_started_at: captured };
+          child = run.record.active_child;
         }
       }
+      const driverExitStatus = closeOutcome ?? run.driver?.exitStatus ?? null;
+      const exitUnconfirmed = hadSpawnedChild && child !== null && (
+        driverExitStatus?.exitConfirmed === false ||
+        (cancelWon && run.cancelOutcome && run.cancelOutcome.cancelled === false)
+      );
       const ok = outcome.ok === true;
       const driverResult = ok ? outcome.result : null;
       let terminalState;
-      if (run.cancelRequested) {
-        if (ok) {
+      if (cancelWon) {
+        if (exitUnconfirmed) {
+          terminalState = "unknown";
+        } else if (ok) {
           terminalState = "cancelled";
         } else if (run.cancelOutcome && run.cancelOutcome.cancelled === true) {
+          terminalState = "cancelled";
+        } else if (driverExitStatus?.exitConfirmed === true && !run.cancelOutcome) {
           terminalState = "cancelled";
         } else {
           terminalState = "unknown";
         }
       } else {
-        terminalState = ok ? "completed" : "failed";
+        if (!ok && exitUnconfirmed) {
+          terminalState = "unknown";
+        } else {
+          terminalState = ok ? "completed" : "failed";
+        }
       }
-      const forced = terminalState === "cancelled" && (
+      const forced = terminalState === "cancelled" && !exitUnconfirmed && (
         run.cancelOutcome?.forcedCancel === true ||
         (isPlainObject(driverResult?.diagnostics) && driverResult.diagnostics.forced_cancel === true)
       );
@@ -4226,11 +4352,12 @@ class ConductorCoreV2 {
         if (errorPlain.code === "process_exited") errorPlain.code = "agent_process_exited";
         if (terminalState === "cancelled" && (
           errorPlain.details?.reason === "cancelled_before_write" ||
-          (run.cancelRequested && run.turn.prompt_delivered === false && errorPlain.code === "agent_process_exited")
+          (cancelWon && run.turn.prompt_delivered === false && errorPlain.code === "agent_process_exited") ||
+          (run.closing && errorPlain.details?.reason === "runtime_closed")
         )) {
           errorPlain = null;
         } else if (
-          !run.cancelRequested &&
+          !cancelWon &&
           run.turn.prompt_delivered !== false &&
           (errorPlain.code === "agent_process_exited" ||
             (errorPlain.code === "protocol_error" && errorPlain.details?.jsonrpc_code == null))
@@ -4257,7 +4384,7 @@ class ConductorCoreV2 {
       const promptDelivered = turn.prompt_delivered;
       let reason = null;
       if (terminalState === "cancelled") reason = run.cancelReason ? "cancel_requested" : "cancelled";
-      else if (terminalState === "unknown") reason = run.cancelRequested ? "cancel_termination_unconfirmed" : "prompt_response_unknown";
+      else if (terminalState === "unknown") reason = cancelWon ? "cancel_termination_unconfirmed" : "prompt_response_unknown";
       else if (terminalState === "failed") reason = isPlainObject(errorPlain?.details) && typeof errorPlain.details.phase === "string"
         ? errorPlain.details.phase
         : "turn_running";
@@ -4318,7 +4445,7 @@ class ConductorCoreV2 {
       };
       if (run.deliveryPersistError) diagnostics.delivery_persist_error = run.deliveryPersistError;
       if (run.cancelReason) diagnostics.cancel_reason = run.cancelReason;
-      diagnostics.forced_cancel = terminalState === "cancelled" ? forced : (diagnostics.forced_cancel === true ? true : false);
+      diagnostics.forced_cancel = terminalState === "cancelled" ? forced : false;
       const usage = assembled.usage ?? (ok && isPlainObject(driverResult?.usage) ? driverResult.usage : null);
       turn.state = terminalState;
       turn.phase = terminalState;
@@ -4348,7 +4475,7 @@ class ConductorCoreV2 {
       } catch {
         // Terminal event retention is best effort.
       }
-      this.#activeRuns.delete(run.taskId);
+      if (this.#activeRuns.get(run.taskId) === run) this.#activeRuns.delete(run.taskId);
       run.finalized = true;
       this.#wakeRun(run);
     } catch (error) {
@@ -4392,7 +4519,7 @@ class ConductorCoreV2 {
           task_id: run.taskId, error_code: v2PlainError(fallbackError).code, count: 1
         });
       }
-      this.#activeRuns.delete(run.taskId);
+      if (this.#activeRuns.get(run.taskId) === run) this.#activeRuns.delete(run.taskId);
       run.finalized = true;
       this.#wakeRun(run);
     } finally {
@@ -5000,39 +5127,27 @@ class ConductorCoreV2 {
       return { ok: true, task_id: taskId, accepted: false, already_terminal: true, state };
     }
     const run = this.#activeRuns.get(taskId);
-    if (state === "cancelling" || (run && (run.cancelling || run.cancelRequested))) {
+    if (!run || run.finalized) {
+      const latest = this.#readOutcome(store.getRecord(taskId) ?? stored);
+      if (v2TerminalPhase(latest.lifecycle_state)) {
+        return { ok: true, task_id: taskId, accepted: false, already_terminal: true, state: latest.lifecycle_state };
+      }
+      throw v2Error("task_owner_unknown", "No local run matches this active task.", {
+        details: { task_id: taskId }
+      });
+    }
+    if (run.finalizePromise && !run.cancelRequested) {
+      await run.finalizePromise;
+      const latest = this.#readOutcome(store.getRecord(taskId) ?? run.record);
+      return { ok: true, task_id: taskId, accepted: false, already_terminal: true, state: latest.lifecycle_state };
+    }
+    if (state === "cancelling" || run.cancelling || run.cancelRequested) {
       return { ok: true, task_id: taskId, accepted: true, already_terminal: false, state: "cancelling" };
     }
     const reason = typeof args.reason === "string" && args.reason.trim().length > 0
       ? redactText(args.reason, []).replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 256)
       : null;
-    if (!run || run.finalized) {
-      throw v2Error("task_owner_unknown", "No local run matches this active task.", {
-        details: { task_id: taskId }
-      });
-    }
-    this.#setLiveState(run, "cancelling");
-    run.cancelRequested = true;
-    run.cancelling = true;
-    run.cancelReason = reason;
-    try {
-      this.#coordinator.cancelTaskRequests(taskId);
-    } catch {
-      // Pending permission cleanup is best effort.
-    }
-    try {
-      if (run.permissions && typeof run.sessionId === "string" && run.sessionId.length > 0) {
-        run.permissions.cancelSessionPermissions(run.sessionId, "task_cancelled");
-      }
-    } catch {
-      // Session permission cleanup is best effort.
-    }
-    if (!run.cancelPromise && run.driver) {
-      run.cancelPromise = Promise.resolve()
-        .then(() => run.driver.cancel({ reason, graceMs: 3000 }))
-        .catch((error) => ({ cancelled: false, forcedCancel: true, error: v2PlainError(error) }));
-    }
-    this.#wakeRun(run);
+    this.#cancelRun(run, { reason, graceMs: 3000, persistCancelling: true });
     return { ok: true, task_id: taskId, accepted: true, already_terminal: false, state: "cancelling" };
   }
 }
