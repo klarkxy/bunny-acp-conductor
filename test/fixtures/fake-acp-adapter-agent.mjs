@@ -17,7 +17,13 @@ const legacyModels = args.includes("--legacy-models");
 const modeViaConfigOnly = args.includes("--mode-via-config-only");
 const modeBothLegacyAndConfig = args.includes("--mode-both-legacy-and-config");
 const emptyConfigAck = args.includes("--empty-config-ack");
+const configUpdateBeforeEmptyAck = args.includes("--config-update-before-empty-ack");
+const ignoreModeConfigChange = args.includes("--ignore-mode-config-change");
+const emptyCandidates = args.includes("--empty-candidates");
+const resume32601WithStaleConfig = args.includes("--resume-32601-with-stale-config");
 const drainStaleModeUpdate = args.includes("--drain-stale-mode-update");
+const slowPromptMs = Number(argValue("--slow-prompt-ms", "0")) || 0;
+const slowSetupMs = Number(argValue("--slow-setup-ms", "0")) || 0;
 const requestPermission = args.includes("--request-permission");
 const replayOnLoad = args.includes("--replay-on-load");
 const capabilitiesMode = argValue("--caps", "resume-and-load");
@@ -192,31 +198,40 @@ function buildSessionMeta() {
   const meta = {};
   if (configOptions !== null) {
     meta.configOptions = structuredClone(configOptions);
+    if (emptyCandidates) {
+      for (const opt of meta.configOptions) opt.options = [];
+    }
   }
   if (profile === "claude-agent-acp" && legacyModels) {
     meta.models = {
       currentModelId: currentModel,
-      availableModels: [
-        { modelId: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" },
-        { modelId: "claude-opus-4-1", name: "Claude Opus 4.1" }
-      ]
+      availableModels: emptyCandidates
+        ? []
+        : [
+            { modelId: "claude-sonnet-4-5", name: "Claude Sonnet 4.5" },
+            { modelId: "claude-opus-4-1", name: "Claude Opus 4.1" }
+          ]
     };
   }
   if (profile === "claude-agent-acp" || profile === "kimi") {
     meta.modes = {
       currentModeId: currentMode,
-      availableModes: [
-        { id: "default", name: "Default" },
-        { id: "plan", name: "Plan" }
-      ]
+      availableModes: emptyCandidates
+        ? []
+        : [
+            { id: "default", name: "Default" },
+            { id: "plan", name: "Plan" }
+          ]
     };
   } else if (profile === "generic" && (!modeViaConfigOnly || modeBothLegacyAndConfig)) {
     meta.modes = {
       currentModeId: currentMode,
-      availableModes: [
-        { id: "standard", name: "Standard" },
-        { id: "architect", name: "Architect" }
-      ]
+      availableModes: emptyCandidates
+        ? []
+        : [
+            { id: "standard", name: "Standard" },
+            { id: "architect", name: "Architect" }
+          ]
     };
   }
   return meta;
@@ -267,6 +282,9 @@ async function handle(message) {
       sendError(id, -32000, "Authentication required");
       return;
     }
+    if (slowSetupMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, slowSetupMs));
+    }
     sessionCounter += 1;
     const sessionId = `${profile}-sess-${sessionCounter}`;
     sendResult(id, { sessionId, ...buildSessionMeta() });
@@ -278,7 +296,36 @@ async function handle(message) {
       sendError(id, -32000, "Authentication required");
       return;
     }
+    if (slowSetupMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, slowSetupMs));
+    }
     if (resumeError === "method_not_found") {
+      if (resume32601WithStaleConfig) {
+        const errFrame = { jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } };
+        const staleUpdate = {
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: params?.sessionId,
+            update: {
+              sessionUpdate: "config_option_update",
+              configOptions: [
+                {
+                  id: "work_mode",
+                  category: "mode",
+                  name: "Work Mode",
+                  currentValue: "stale-resume-mode",
+                  options: [{ value: "stale-resume-mode", name: "Stale Resume Mode" }]
+                }
+              ]
+            }
+          }
+        };
+        trace({ direction: "sent", message: errFrame });
+        trace({ direction: "sent", message: staleUpdate });
+        process.stdout.write(`${JSON.stringify(errFrame)}\n${JSON.stringify(staleUpdate)}\n`);
+        return;
+      }
       sendError(id, -32601, "Method not found");
       return;
     }
@@ -376,11 +423,22 @@ async function handle(message) {
               }
             }
           }
-        } else if (target.category === "mode") {
+        } else if (target.category === "mode" && !ignoreModeConfigChange) {
           target.currentValue = value;
           currentMode = value;
         }
       }
+    }
+    if (configUpdateBeforeEmptyAck) {
+      notify("session/update", {
+        sessionId: params?.sessionId,
+        update: {
+          sessionUpdate: "config_option_update",
+          configOptions: structuredClone(configOptions ?? [])
+        }
+      });
+      sendResult(id, {});
+      return;
     }
     if (emptyConfigAck) {
       sendResult(id, {});
@@ -408,6 +466,9 @@ async function handle(message) {
 
   if (method === "session/prompt") {
     const sessionId = params?.sessionId;
+    if (slowPromptMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, slowPromptMs));
+    }
     let permissionOutcome = null;
     if (requestPermission) {
       const decisionPromise = new Promise((resolve) => {

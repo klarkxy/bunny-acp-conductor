@@ -9,6 +9,9 @@ import {
   resolveAcpAgentAdapter,
   resolveGeminiCommandArgs
 } from "../src/acp/session-adapters.mjs";
+import { resolveAgentLaunchPlan } from "../src/launch-plan.mjs";
+import { createConductorRuntime } from "../src/conductor/runtime.mjs";
+import { createLogger } from "../src/log.mjs";
 import { normalizePromptBlocks } from "../src/conductor/prompt.mjs";
 import { createTempDir, removeTempDir } from "./fixtures/acp-test-helpers.mjs";
 import { caseTest } from "./fixtures/stdio.mjs";
@@ -407,6 +410,29 @@ caseTest("Kimi contract refreshes configOptions after model selection, skips for
 
   const received = readTrace(trace).filter((e) => e.direction === "received").map((e) => e.message);
   assert.equal(received.some((m) => m.method === "session/set_mode"), false);
+  // Unsupported mode must NOT be persisted onto task.mode.
+  assert.equal((await server.inspect(first.task_id)).task.mode, null);
+
+  // Valid mode persists, and a later unsupported mode preserves the previously persisted mode.
+  const second = await server.dispatch({
+    task_id: first.task_id,
+    prompt: "valid mode",
+    mode: "plan",
+    wait_ms: 8000
+  });
+  assert.equal(second.state, "completed", JSON.stringify(second));
+  assert.equal(second.diagnostics.applied_mode, "plan");
+  assert.equal((await server.inspect(first.task_id)).task.mode, "plan");
+
+  const third = await server.dispatch({
+    task_id: first.task_id,
+    prompt: "bad mode again",
+    mode: "still-nonexistent",
+    wait_ms: 8000
+  });
+  assert.equal(third.state, "completed", JSON.stringify(third));
+  assert.equal(third.diagnostics.mode_not_supported, true);
+  assert.equal((await server.inspect(first.task_id)).task.mode, "plan");
 });
 
 caseTest("Gemini contract distinguishes session/config auth_required from session_setup_failed", async ({ start, dir }) => {
@@ -684,4 +710,238 @@ caseTest("Codex tasks retain persisted model and mode even with mode_ignored or 
   const inspected = await server.inspect(completed.task_id);
   assert.equal(inspected.task.model, "gpt-5");
   assert.equal(inspected.task.mode, "plan");
+});
+
+test("AcpDriver.close() and runtime.close() reject shutdown turns cleanly without fabricating cancelled/completed success", async () => {
+  const dir = createTempDir("bac-acp-close-");
+  try {
+    // 1. AcpDriver.close() during slow Gemini version probe rejects with process_exited (driver_closed).
+    let probeAborted = false;
+    let probeStartedResolve;
+    const probeStarted = new Promise((resolve) => { probeStartedResolve = resolve; });
+    const driver = new AcpDriver({
+      launchPlan: {
+        spawnCommand: process.execPath,
+        spawnArgs: [fakeAdapterPath, "--profile", "gemini", "--acp"],
+        resolvedPath: path.join(dir, "gemini.cmd"),
+        shimType: "npm-node-shim",
+        env: process.env
+      },
+      readVersionOutput: (_cmd, _args, _timeout, { signal } = {}) => new Promise((resolve) => {
+        probeStartedResolve();
+        signal?.addEventListener("abort", () => {
+          probeAborted = true;
+          resolve(null);
+        }, { once: true });
+      })
+    });
+    const turnPromise = driver.runTurn({
+      cwd: dir,
+      promptBlocks: normalizePromptBlocks("hello")
+    });
+    await probeStarted;
+    await driver.close();
+    await assert.rejects(turnPromise, (error) => {
+      assert.equal(error.code, "process_exited");
+      assert.equal(error.details.reason, "driver_closed");
+      assert.equal(error.details.prompt_delivered, false);
+      return true;
+    });
+    assert.equal(probeAborted, true);
+
+    // 2. Host runtime.close() during an active ACP prompt must NEVER persist state === "completed".
+    const dataDir = path.join(dir, "runtime-data");
+    const silentLogger = createLogger({ stream: { write() { return true; } } });
+    const runtime = createConductorRuntime({
+      dataDir,
+      logger: silentLogger
+    });
+    const started = await runtime.handlers.acp_dispatch({
+      command: process.execPath,
+      args: [fakeAdapterPath, "--profile", "generic", "--slow-prompt-ms", "15000"],
+      cwd: dir,
+      prompt: "slow work",
+      wait_ms: 250
+    });
+    assert.equal(started.state, "running", JSON.stringify(started));
+    await runtime.close();
+
+    const taskFile = path.join(dataDir, "tasks", `${started.task_id}.json`);
+    assert.equal(fs.existsSync(taskFile), true, "task record must exist after close");
+    const task = JSON.parse(fs.readFileSync(taskFile, "utf8"));
+    assert.notEqual(task.state, "completed", `shutdown must not persist completed: ${JSON.stringify(task)}`);
+    assert.notEqual(task.stop_reason, "cancelled", `shutdown must not fabricate stop_reason=cancelled: ${JSON.stringify(task)}`);
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+test("Gemini identity ignores agent_id labels and cmd-wrapper version probe passes windowsVerbatimArguments", async () => {
+  const dir = createTempDir("bac-gemini-cmd-");
+  try {
+    // 1. Non-Gemini binary labeled agentId: "gemini" must NOT probe --version or rewrite --acp.
+    let probed = false;
+    const proxyPlan = {
+      spawnCommand: process.execPath,
+      spawnArgs: [path.join(dir, "acp-proxy.mjs"), "--acp"],
+      resolvedPath: path.join(dir, "acp-proxy.mjs"),
+      shimType: "direct"
+    };
+    const untouched = await adaptLaunchPlanForAcp(proxyPlan, {
+      agentId: "gemini",
+      readVersionOutput: async () => {
+        probed = true;
+        return "0.1.0";
+      }
+    });
+    assert.equal(probed, false);
+    assert.deepEqual(untouched.launchPlan.spawnArgs, proxyPlan.spawnArgs);
+    assert.equal(untouched.adaptation, null);
+
+    // 2. cmd-wrapper passes windowsVerbatimArguments: true to readVersionOutput.
+    let seenVerbatim = null;
+    const cmdWrapperPlan = {
+      spawnCommand: "cmd.exe",
+      spawnArgs: ["/d", "/s", "/c", `""${path.join(dir, "gemini.cmd")}" --acp"`],
+      resolvedPath: path.join(dir, "gemini.cmd"),
+      shimType: "cmd-wrapper"
+    };
+    const wrappedRes = await adaptLaunchPlanForAcp(cmdWrapperPlan, {
+      readVersionOutput: async (_cmd, _args, _timeout, opts) => {
+        seenVerbatim = opts?.windowsVerbatimArguments ?? false;
+        return "0.32.5";
+      }
+    });
+    assert.equal(seenVerbatim, true);
+    assert.match(wrappedRes.launchPlan.spawnArgs[3], /--experimental-acp/);
+
+    // 3. On Windows, exercise real resolveAgentLaunchPlan -> cmd.exe cmd-wrapper execution.
+    if (process.platform === "win32") {
+      const cmdPath = path.join(dir, "gemini.cmd");
+      fs.writeFileSync(cmdPath, "@echo off\r\nif \"%1\"==\"--version\" echo 0.32.5\r\n", "utf8");
+      const resolved = resolveAgentLaunchPlan(
+        { command: cmdPath, args: ["--acp"] },
+        { cwd: dir, env: process.env, platform: process.platform }
+      );
+      assert.equal(resolved.shimType, "cmd-wrapper");
+      const liveAdapted = await adaptLaunchPlanForAcp(resolved, { timeoutMs: 5000 });
+      assert.equal(liveAdapted.adaptation?.version, "0.32.5");
+      assert.equal(liveAdapted.adaptation?.acp_flag, "--experimental-acp");
+      assert.match(liveAdapted.launchPlan.spawnArgs[3], /--experimental-acp/);
+    }
+  } finally {
+    removeTempDir(dir);
+  }
+});
+
+caseTest("empty candidate arrays still attempt RPCs, notification-confirmed empty ack succeeds, unapplied config mode warns, resume -32601 isolates stale updates, and pre-prompt cancel preserves task model/mode", async ({ start, dir }) => {
+  const server = await start();
+
+  // 1. Empty candidate arrays do NOT block session/set_mode or session/set_model / session/set_config_option.
+  const emptyCandidatesTrace = path.join(dir, "empty-candidates.jsonl");
+  const emptyCandidatesRes = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "claude-agent-acp", "--legacy-models", "--empty-candidates", "--trace", emptyCandidatesTrace],
+    cwd: dir,
+    prompt: "hello",
+    mode: "plan",
+    model: "claude-opus-4-1",
+    wait_ms: 8000
+  });
+  assert.equal(emptyCandidatesRes.state, "completed", JSON.stringify(emptyCandidatesRes));
+  assert.equal(emptyCandidatesRes.diagnostics.applied_mode, "plan");
+  assert.equal(emptyCandidatesRes.diagnostics.applied_model, "claude-opus-4-1");
+  const emptyCandidateMethods = receivedMethods(emptyCandidatesTrace);
+  assert.ok(emptyCandidateMethods.includes("session/set_mode"));
+  assert.ok(emptyCandidateMethods.includes("session/set_model"));
+
+  // 2. Preceding config_option_update notification + empty {} ack confirms requested model.
+  const notifAck = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "generic", "--config-update-before-empty-ack"],
+    cwd: dir,
+    prompt: "hello",
+    model: "custom-v2",
+    wait_ms: 8000
+  });
+  assert.equal(notifAck.state, "completed", JSON.stringify(notifAck));
+  assert.equal(notifAck.diagnostics.applied_model, "custom-v2");
+  assert.equal((await server.inspect(notifAck.task_id)).task.model, "custom-v2");
+
+  // 3. Unconfirmed mode via session/set_config_option fallback warns mode_not_applied and does not persist task.mode.
+  const unappliedMode = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "generic", "--mode-via-config-only", "--ignore-mode-config-change"],
+    cwd: dir,
+    prompt: "hello",
+    mode: "architect",
+    wait_ms: 8000
+  });
+  assert.equal(unappliedMode.state, "completed", JSON.stringify(unappliedMode));
+  assert.equal(unappliedMode.diagnostics.mode_not_supported, true);
+  assert.equal(unappliedMode.diagnostics.mode_warning?.reason, "mode_not_applied");
+  assert.equal(unappliedMode.diagnostics.applied_mode, undefined);
+  assert.equal((await server.inspect(unappliedMode.task_id)).task.mode, null);
+
+  // 4. Same-chunk config_option_update after session/resume -32601 must NOT leak into session/load fallback.
+  const resumeLeakTurn1 = await server.dispatch({
+    command: process.execPath,
+    args: [
+      fakeAdapterPath,
+      "--profile", "generic",
+      "--resume-error", "method_not_found",
+      "--resume-32601-with-stale-config"
+    ],
+    cwd: dir,
+    prompt: "turn 1",
+    wait_ms: 8000
+  });
+  assert.equal(resumeLeakTurn1.state, "completed", JSON.stringify(resumeLeakTurn1));
+  const resumeLeakTurn2 = await server.dispatch({
+    task_id: resumeLeakTurn1.task_id,
+    prompt: "turn 2",
+    mode: "architect",
+    wait_ms: 8000
+  });
+  assert.equal(resumeLeakTurn2.state, "completed", JSON.stringify(resumeLeakTurn2));
+  assert.equal(resumeLeakTurn2.diagnostics.session_restore_method, "session/load");
+  assert.equal(resumeLeakTurn2.diagnostics.applied_mode, "architect");
+  assert.equal(resumeLeakTurn2.diagnostics.mode_not_supported, undefined);
+
+  // 5. Pre-prompt cancellation on a follow-up turn preserves previous persisted model/mode.
+  const cancelBase = await server.dispatch({
+    command: process.execPath,
+    args: [fakeAdapterPath, "--profile", "claude-agent-acp", "--slow-setup-ms", "600"],
+    cwd: dir,
+    prompt: "turn 1",
+    mode: "plan",
+    model: "claude-opus-4-1",
+    wait_ms: 8000
+  });
+  assert.equal(cancelBase.state, "completed", JSON.stringify(cancelBase));
+  assert.equal((await server.inspect(cancelBase.task_id)).task.model, "claude-opus-4-1");
+  assert.equal((await server.inspect(cancelBase.task_id)).task.mode, "plan");
+
+  const cancelling = await server.dispatch({
+    task_id: cancelBase.task_id,
+    prompt: "turn 2",
+    mode: "default",
+    model: "claude-sonnet-4-5",
+    wait_ms: 50
+  });
+  assert.equal(cancelling.state, "running", JSON.stringify(cancelling));
+  const cancelAck = await server.send("cancel", { task_id: cancelBase.task_id });
+  assert.equal(cancelAck.ok, true, JSON.stringify(cancelAck));
+  const cancelDeadline = Date.now() + 8000;
+  let afterCancel = await server.inspect(cancelBase.task_id);
+  while (
+    !["completed", "cancelled", "failed", "interrupted", "unknown"].includes(afterCancel.task.state) &&
+    Date.now() < cancelDeadline
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    afterCancel = await server.inspect(cancelBase.task_id);
+  }
+  assert.equal(afterCancel.task.state, "cancelled", JSON.stringify(afterCancel));
+  assert.equal(afterCancel.task.model, "claude-opus-4-1");
+  assert.equal(afterCancel.task.mode, "plan");
 });

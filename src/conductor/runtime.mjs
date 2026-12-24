@@ -4363,20 +4363,27 @@ class ConductorCoreV2 {
       record.last_error = errorPlain ?? null;
       record.cancel_requested_at = null;
       if (run.driverName === "acp") {
-        if (ok && typeof driverDiagnostics.applied_model === "string") {
-          record.model = driverDiagnostics.applied_model;
-        } else if (ok && !driverDiagnostics.model_not_supported) {
-          if (run.requestedModel !== null) record.model = run.requestedModel;
-          else if (run.modelSpecified) record.model = null;
+        if (terminalState === "completed") {
+          if (driverDiagnostics.model_not_supported === true) {
+            record.model = run.previousModel ?? null;
+          } else if (typeof driverDiagnostics.applied_model === "string") {
+            record.model = driverDiagnostics.applied_model;
+          } else if (run.requestedModel !== null) {
+            record.model = run.requestedModel;
+          } else if (run.modelSpecified) {
+            record.model = null;
+          }
+          if (driverDiagnostics.mode_not_supported === true) {
+            record.mode = run.previousMode ?? null;
+          } else if (typeof driverDiagnostics.applied_mode === "string") {
+            record.mode = driverDiagnostics.applied_mode;
+          } else if (run.requestedMode !== null) {
+            record.mode = run.requestedMode;
+          } else if (run.modeSpecified) {
+            record.mode = null;
+          }
         } else {
           record.model = run.previousModel ?? null;
-        }
-        if (ok && typeof driverDiagnostics.applied_mode === "string") {
-          record.mode = driverDiagnostics.applied_mode;
-        } else if (ok && !driverDiagnostics.mode_not_supported) {
-          if (run.requestedMode !== null) record.mode = run.requestedMode;
-          else if (run.modeSpecified) record.mode = null;
-        } else {
           record.mode = run.previousMode ?? null;
         }
       }

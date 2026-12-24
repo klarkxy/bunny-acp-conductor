@@ -13,6 +13,7 @@ import {
   isMethodNotFoundError,
   mapSessionRestoreError,
   planSessionRestore,
+  resetSessionConfigState,
   resolveAcpAgentAdapter,
   shouldFallbackFromResumeToLoad,
   summarizeConfigOptions
@@ -240,10 +241,17 @@ export class AcpDriver {
         }
       };
     };
+    const throwIfClosedBeforePrompt = () => {
+      if (this._closed) {
+        throw driverError(ERROR_CODES.PROCESS_EXITED, "AcpDriver was closed before sending session/prompt.", {
+          phase: "shutdown",
+          reason: "driver_closed"
+        });
+      }
+    };
     try {
       progress("spawn", null, { prompt_delivered: false });
       const { launchPlan: effectiveLaunchPlan, adaptation } = await adaptLaunchPlanForAcp(this._launchPlan, {
-        agentId,
         cwd,
         env: isPlainObject(this._launchPlan?.env) ? this._launchPlan.env : process.env,
         platform: process.platform,
@@ -251,7 +259,8 @@ export class AcpDriver {
         signal: run.probeAbortController.signal
       });
       if (adaptation) diagnostics.cli_adaptation = adaptation;
-      if (run.cancelRequested || this._closed) return completePrePromptCancel();
+      if (run.cancelRequested) return completePrePromptCancel();
+      throwIfClosedBeforePrompt();
 
       const sessionConfig = createSessionConfigState();
       connection = new AcpConnection({
@@ -467,7 +476,8 @@ export class AcpDriver {
         agentInfo
       });
       diagnostics.acp_adapter = adapter.id;
-      if (run.cancelRequested || this._closed) return completePrePromptCancel();
+      if (run.cancelRequested) return completePrePromptCancel();
+      throwIfClosedBeforePrompt();
 
       const blocks = normalizePromptBlocks(promptBlocks, capabilities?.promptCapabilities ?? {});
 
@@ -506,6 +516,7 @@ export class AcpDriver {
         applySessionConfigResponse(sessionConfig, createdResult);
         emitSessionId(run.sessionId);
         if (run.cancelRequested) return completePrePromptCancel();
+        throwIfClosedBeforePrompt();
       } else {
         const restorePlan = planSessionRestore(capabilities);
         if (!restorePlan.primary) {
@@ -523,6 +534,7 @@ export class AcpDriver {
           );
         }
         const runLoadRestore = async () => {
+          resetSessionConfigState(sessionConfig);
           progress("session_load", "session/load");
           run.phase = "load";
           try {
@@ -547,16 +559,24 @@ export class AcpDriver {
         };
         if (restorePlan.primary === "session/resume") {
           progress("session_resume", "session/resume");
+          run.phase = "session_resume";
           try {
             const resumedResult = await connection.resumeSession({
-              sessionId: externalSessionId, cwd, mcpServers: servers
+              sessionId: externalSessionId,
+              cwd,
+              mcpServers: servers,
+              onSyncResult: ({ ok }) => {
+                run.phase = ok ? "setup" : "session_resume_failed";
+              }
             });
             applySessionConfigResponse(sessionConfig, resumedResult);
             diagnostics.session_restore_method = "session/resume";
           } catch (error) {
+            resetSessionConfigState(sessionConfig);
             if (shouldFallbackFromResumeToLoad(error, restorePlan)) {
               diagnostics.session_resume_fallback = "method_not_found";
-              if (run.cancelRequested || this._closed) return completePrePromptCancel();
+              if (run.cancelRequested) return completePrePromptCancel();
+              throwIfClosedBeforePrompt();
               await runLoadRestore();
             } else {
               throw mapSessionRestoreError(error, {
@@ -565,15 +585,21 @@ export class AcpDriver {
                 capabilities
               });
             }
+          } finally {
+            if (run.phase === "session_resume" || run.phase === "session_resume_failed") {
+              run.phase = "setup";
+            }
           }
         } else {
           await runLoadRestore();
         }
-        if (run.cancelRequested || this._closed) return completePrePromptCancel();
+        if (run.cancelRequested) return completePrePromptCancel();
+        throwIfClosedBeforePrompt();
       }
 
       if (typeof mode === "string" && mode.length > 0) {
-        if (run.cancelRequested || this._closed) return completePrePromptCancel();
+        if (run.cancelRequested) return completePrePromptCancel();
+        throwIfClosedBeforePrompt();
         const modeMeta = getModeConfigMeta(sessionConfig);
         if (modeMeta.advertised && modeMeta.currentModeId === mode) {
           sessionConfig.appliedMode = mode;
@@ -656,9 +682,35 @@ export class AcpDriver {
               if (Array.isArray(modeResp.configOptions) || Array.isArray(modeResp.config_options)) {
                 diagnostics.config_options_refreshed = true;
               }
+            }
+            if (modeMethod === "session/set_config_option") {
               const confirmedMode = getModeConfigMeta(sessionConfig).currentModeId;
-              sessionConfig.appliedMode = confirmedMode ?? mode;
-              diagnostics.applied_mode = sessionConfig.appliedMode;
+              if (confirmedMode === mode) {
+                sessionConfig.appliedMode = mode;
+                diagnostics.applied_mode = mode;
+              } else {
+                diagnostics.mode_not_supported = true;
+                diagnostics.mode_warning = {
+                  reason: "mode_not_applied",
+                  requested_mode: mode,
+                  current_mode: confirmedMode,
+                  available_modes: getModeConfigMeta(sessionConfig).availableModeIds
+                };
+              }
+            } else if (responseHasModeState) {
+              const confirmedMode = getModeConfigMeta(sessionConfig).currentModeId;
+              if (confirmedMode === mode) {
+                sessionConfig.appliedMode = mode;
+                diagnostics.applied_mode = mode;
+              } else {
+                diagnostics.mode_not_supported = true;
+                diagnostics.mode_warning = {
+                  reason: "mode_not_applied",
+                  requested_mode: mode,
+                  current_mode: confirmedMode,
+                  available_modes: getModeConfigMeta(sessionConfig).availableModeIds
+                };
+              }
             } else {
               sessionConfig.appliedMode = mode;
               if (sessionConfig.legacyModes) sessionConfig.legacyModes.currentModeId = mode;
@@ -666,11 +718,13 @@ export class AcpDriver {
             }
           }
         }
-        if (run.cancelRequested || this._closed) return completePrePromptCancel();
+        if (run.cancelRequested) return completePrePromptCancel();
+        throwIfClosedBeforePrompt();
       }
 
       if (typeof model === "string" && model.length > 0) {
-        if (run.cancelRequested || this._closed) return completePrePromptCancel();
+        if (run.cancelRequested) return completePrePromptCancel();
+        throwIfClosedBeforePrompt();
         const modelMeta = getModelConfigMeta(sessionConfig);
         const resolution = adapter.resolveRequestedModel(model, modelMeta);
         const primaryMethod = modelMeta.transport === "legacy_set_model"
@@ -781,11 +835,18 @@ export class AcpDriver {
               if (Array.isArray(modelResp.configOptions) || Array.isArray(modelResp.config_options)) {
                 diagnostics.config_options_refreshed = true;
               }
+            }
+            if (usedMethod === "session/set_model") {
+              sessionConfig.appliedModel = resolvedModel;
+              diagnostics.applied_model = resolvedModel;
+            } else {
+              // Check merged sessionConfig so either response configOptions OR a preceding
+              // config_option_update notification counts as confirmation.
               const refreshedMeta = getModelConfigMeta(sessionConfig);
-              if (
-                !refreshedMeta.advertised ||
-                refreshedMeta.currentModelId !== resolvedModel
-              ) {
+              if (refreshedMeta.advertised && refreshedMeta.currentModelId === resolvedModel) {
+                sessionConfig.appliedModel = resolvedModel;
+                diagnostics.applied_model = resolvedModel;
+              } else if (responseHasConfig || modelMeta.advertised) {
                 throw driverError(
                   ERROR_CODES.SESSION_SETUP_FAILED,
                   `External agent confirmed model "${refreshedMeta.currentModelId ?? "none"}" instead of requested "${resolvedModel}".`,
@@ -796,40 +857,23 @@ export class AcpDriver {
                     reason: "model_not_applied",
                     requested_model: model,
                     resolved_model: resolvedModel,
-                    applied_model: refreshedMeta.currentModelId,
-                    available_models: refreshedMeta.availableModelIds
+                    applied_model: refreshedMeta.currentModelId ?? modelMeta.currentModelId,
+                    available_models: refreshedMeta.availableModelIds ?? modelMeta.availableModelIds
                   }
                 );
               }
-              sessionConfig.appliedModel = refreshedMeta.currentModelId;
-            } else if (usedMethod === "session/set_config_option" && modelMeta.advertised) {
-              throw driverError(
-                ERROR_CODES.SESSION_SETUP_FAILED,
-                `External agent returned no configOptions confirmation for requested model "${resolvedModel}".`,
-                {
-                  phase: "session_setup",
-                  method: usedMethod,
-                  session_id: run.sessionId,
-                  reason: "model_not_applied",
-                  requested_model: model,
-                  resolved_model: resolvedModel,
-                  applied_model: modelMeta.currentModelId,
-                  available_models: modelMeta.availableModelIds
-                }
-              );
-            } else {
-              sessionConfig.appliedModel = resolvedModel;
             }
-            diagnostics.applied_model = sessionConfig.appliedModel;
           }
         }
-        if (run.cancelRequested || this._closed) return completePrePromptCancel();
+        if (run.cancelRequested) return completePrePromptCancel();
+        throwIfClosedBeforePrompt();
       }
 
       const configSummary = summarizeConfigOptions(sessionConfig);
       if (configSummary !== null) diagnostics.config_options = configSummary;
 
       if (run.cancelRequested) return completePrePromptCancel();
+      throwIfClosedBeforePrompt();
       if (connection.transport.closed) {
         throw driverError(ERROR_CODES.PROCESS_EXITED, "ACP connection closed before sending session/prompt.", {
           phase: "session_setup",
@@ -850,6 +894,13 @@ export class AcpDriver {
             run.cancelledBeforeWrite = true;
             throw driverError(ERROR_CODES.PROCESS_EXITED, "Prompt cancelled before write.", {
               reason: "cancelled_before_write"
+            });
+          }
+          if (this._closed) {
+            throw driverError(ERROR_CODES.PROCESS_EXITED, "ACP driver closed before sending session/prompt.", {
+              phase: "session_setup",
+              reason: "driver_closed",
+              prompt_delivered: false
             });
           }
           try {
@@ -1109,7 +1160,8 @@ export class AcpDriver {
   async close() {
     this._closed = true;
     if (this._activeRun) {
-      this._activeRun.cancelRequested = true;
+      // Abort pre-connection probes and drain waits without marking cancelRequested,
+      // so host shutdown rejects the turn rather than reporting a cancelled success.
       try {
         this._activeRun.probeAbortController?.abort();
       } catch {

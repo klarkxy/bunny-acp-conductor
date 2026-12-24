@@ -80,7 +80,14 @@ export function compareVersionParts(left, right) {
 function defaultReadCommandOutput(
   command,
   args,
-  { env = process.env, cwd = process.cwd(), platform = process.platform, timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS, signal = null } = {}
+  {
+    env = process.env,
+    cwd = process.cwd(),
+    platform = process.platform,
+    timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS,
+    signal = null,
+    windowsVerbatimArguments = false
+  } = {}
 ) {
   if (signal?.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
@@ -90,6 +97,7 @@ function defaultReadCommandOutput(
     let overflowed = false;
     let child = null;
     let timer = null;
+    let exitDrainTimer = null;
     const stdoutChunks = [];
     const stderrChunks = [];
     let stdoutBytes = 0;
@@ -107,6 +115,15 @@ function defaultReadCommandOutput(
 
     const killTree = () => {
       if (!child || !Number.isInteger(child.pid) || child.pid <= 0) return;
+      if (platform !== "win32") {
+        // Always signal the detached process group even if the direct child already exited
+        // while a grandchild still holds stdout/stderr pipes open.
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          // Process group may already have exited.
+        }
+      }
       void terminateProcessTree(child.pid, {
         platform,
         child,
@@ -115,19 +132,26 @@ function defaultReadCommandOutput(
       }).catch(() => {});
     };
 
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      if (exitDrainTimer !== null) clearTimeout(exitDrainTimer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+
+    const readCapturedOutput = () => {
+      const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
+      const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
+      return stdoutText || stderrText || null;
+    };
+
     const onAbort = () => {
       aborted = true;
       killTree();
       cleanupStreams();
       finish(null);
-    };
-
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      if (timer !== null) clearTimeout(timer);
-      if (signal) signal.removeEventListener("abort", onAbort);
-      resolve(value);
     };
 
     if (signal) signal.addEventListener("abort", onAbort, { once: true });
@@ -139,7 +163,8 @@ function defaultReadCommandOutput(
         shell: false,
         detached: platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true
+        windowsHide: true,
+        ...(windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {})
       });
     } catch {
       finish(null);
@@ -178,14 +203,30 @@ function defaultReadCommandOutput(
       cleanupStreams();
       finish(null);
     });
+    child.once("exit", (code, exitSignal) => {
+      if (settled || timedOut || aborted || overflowed) return;
+      if (code !== 0 || exitSignal !== null) {
+        killTree();
+        cleanupStreams();
+        finish(null);
+        return;
+      }
+      // If a grandchild keeps stdout/stderr open after the direct child exits cleanly,
+      // wait briefly for buffered chunks, then tear down the group and return captured output.
+      exitDrainTimer = setTimeout(() => {
+        if (settled) return;
+        const captured = readCapturedOutput();
+        killTree();
+        cleanupStreams();
+        finish(captured);
+      }, 100);
+    });
     child.once("close", (code, exitSignal) => {
       if (timedOut || aborted || overflowed || code !== 0 || exitSignal !== null) {
         finish(null);
         return;
       }
-      const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
-      const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
-      finish(stdoutText || stderrText || null);
+      finish(readCapturedOutput());
     });
   });
 }
@@ -224,7 +265,8 @@ export async function resolveGeminiCommandArgs(
     cwd = process.cwd(),
     platform = process.platform,
     timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS,
-    signal = null
+    signal = null,
+    windowsVerbatimArguments = false
   } = {}
 ) {
   const original = Array.isArray(args) ? [...args] : [];
@@ -235,8 +277,15 @@ export async function resolveGeminiCommandArgs(
   let output = null;
   try {
     const rawPromise = typeof readVersionOutput === "function"
-      ? readVersionOutput(versionCommand, probeArgs, timeoutMs, { signal })
-      : defaultReadCommandOutput(versionCommand, probeArgs, { env, cwd, platform, timeoutMs, signal });
+      ? readVersionOutput(versionCommand, probeArgs, timeoutMs, { signal, windowsVerbatimArguments })
+      : defaultReadCommandOutput(versionCommand, probeArgs, {
+        env,
+        cwd,
+        platform,
+        timeoutMs,
+        signal,
+        windowsVerbatimArguments
+      });
     output = await raceOutputWithDeadline(rawPromise, { timeoutMs, signal });
   } catch {
     output = null;
@@ -261,12 +310,13 @@ export async function resolveGeminiCommandArgs(
   };
 }
 
-function resolveLogicalGeminiIdentity(launchPlan, agentId) {
+function resolveLogicalGeminiIdentity(launchPlan) {
+  // Identify Gemini solely from the actual launch target/executable, never from
+  // the user-supplied task label `agent_id` (which may wrap a non-Gemini proxy).
   const candidates = [
     launchPlan?.command,
     launchPlan?.resolvedPath,
     launchPlan?.summary?.resolved_path,
-    agentId,
     launchPlan?.spawnCommand
   ];
   for (const candidate of candidates) {
@@ -277,10 +327,10 @@ function resolveLogicalGeminiIdentity(launchPlan, agentId) {
 
 export async function adaptLaunchPlanForAcp(
   launchPlan,
-  { agentId = null, cwd, env, platform = process.platform, readVersionOutput, signal = null, timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS } = {}
+  { cwd, env, platform = process.platform, readVersionOutput, signal = null, timeoutMs = DEFAULT_GEMINI_VERSION_TIMEOUT_MS } = {}
 ) {
   if (!isPlainObject(launchPlan) || signal?.aborted) return { launchPlan, adaptation: null };
-  const geminiIdentity = resolveLogicalGeminiIdentity(launchPlan, agentId);
+  const geminiIdentity = resolveLogicalGeminiIdentity(launchPlan);
   if (!geminiIdentity) return { launchPlan, adaptation: null };
 
   const shimType = typeof launchPlan.shimType === "string"
@@ -317,7 +367,8 @@ export async function adaptLaunchPlanForAcp(
       cwd: effectiveCwd,
       platform,
       timeoutMs,
-      signal
+      signal,
+      windowsVerbatimArguments: launchPlan.spawnOptions?.windowsVerbatimArguments === true || platform === "win32"
     });
     if (!resolved.adapted) {
       return {
@@ -553,7 +604,7 @@ function normalizeConfigOptions(rawConfigOptions) {
     const currentValue = normalizeNonEmptyString(entry.currentValue ?? entry.current_value);
     const options = flattenConfigOptionChoices(entry.options);
     const values = options.map((choice) => choice.value);
-    if (currentValue && !values.includes(currentValue)) {
+    if (values.length > 0 && currentValue && !values.includes(currentValue)) {
       values.unshift(currentValue);
       options.unshift({ value: currentValue, name: currentValue });
     }
@@ -586,7 +637,7 @@ function normalizeLegacyModes(rawModes) {
       else if (isPlainObject(entry)) addId(entry.id ?? entry.modeId);
     }
   }
-  if (currentModeId) addId(currentModeId);
+  if (availableModeIds.length > 0 && currentModeId) addId(currentModeId);
   if (!currentModeId && availableModeIds.length === 0) return null;
   return { currentModeId, availableModeIds };
 }
@@ -608,7 +659,7 @@ function normalizeLegacyModels(rawModels) {
       else if (isPlainObject(entry)) addId(entry.modelId ?? entry.id ?? entry.value);
     }
   }
-  if (currentModelId) addId(currentModelId);
+  if (availableModelIds.length > 0 && currentModelId) addId(currentModelId);
   if (!currentModelId && availableModelIds.length === 0) return null;
   return { currentModelId, availableModelIds };
 }
@@ -621,6 +672,16 @@ export function createSessionConfigState() {
     appliedMode: null,
     appliedModel: null
   };
+}
+
+export function resetSessionConfigState(state) {
+  if (!state) return state;
+  state.configOptions = null;
+  state.legacyModes = null;
+  state.legacyModels = null;
+  state.appliedMode = null;
+  state.appliedModel = null;
+  return state;
 }
 
 export function applySessionConfigResponse(state, response) {

@@ -101,7 +101,7 @@ node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --cwd <工作
 - **探测不等于登录**：`auth_status` 为 `unknown` 是正常结果；登录由外部 CLI 自己负责，脚本遇到任务终态 `auth_required` 只记录并跳过后续场景。
 - **Windows 包装限制**：通用 `.cmd` 包装参数不能含回车、换行或 NUL；Codex 经 `.cmd` 包装启动时参数还不能含 `%` 或 `!`。npm node shim 解包路径绕开这些限制。
 - **真实 CLI 未覆盖路径**：强制终止、宿主重启中断恢复、连接丢失与挂起权限超时由假 ACP 与假 Codex 用例覆盖；真实 CLI 的对应行为仍按各 Agent 实现而定。
-- **真实 CLI 待验组合**：按能力选择 `session/resume` / `session/load`、OpenCode `provider/model`、Claude `session/set_model` / `configOptions`、Kimi 选模型后刷新 `configOptions` 与 Gemini `< 0.33.0` `--experimental-acp` 参数适配目前仅由自动化模拟契约覆盖，真实 CLI 实机组合标记为**待验**（需在目标宿主通过 `scripts/run-agent-matrix.mjs` 实测确认）。
+- **真实 CLI 待验组合**：按能力选择 `session/resume` / `session/load`、OpenCode `provider/model`、Claude `session/set_model` / `configOptions`、Kimi 选模型后刷新 `configOptions` 与 Gemini `< 0.33.0` `--experimental-acp` 运行期参数适配目前仅由自动化模拟契约覆盖，真实 CLI 实机组合标记为**待验**（需在目标宿主通过 `scripts/run-agent-matrix.mjs` 实测确认；另因内置发现探针固定使用 `gemini --acp`，若目标机安装 `< 0.33.0` 旧版 Gemini 导致探测失败，可通过直接 `command` 或 `config.json` 覆盖启动参数绕行）。
 
 ## 本地验证命令
 
