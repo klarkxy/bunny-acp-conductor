@@ -28,10 +28,16 @@ export function redactStderrTail(tail, secrets) {
   if (!tail.truncated) return redacted;
   // A truncated first line may have lost the key identifying a credential.
   if (/[\r\n]/.test(redacted)) {
-    return redacted.replace(/^[^\r\n]*/, "[REDACTED]");
+    const match = redacted.match(/^([^\r\n]*)(\r?\n)([\s\S]*)$/);
+    const firstLine = match[1].trim();
+    const rest = match[3];
+    if (firstLine.length > 0 && (/[=:]$/.test(firstLine) || !/\s/.test(firstLine))) {
+      return `[REDACTED]${match[2]}${rest.replace(/^\s*\S+/, "[REDACTED]")}`;
+    }
+    return `[REDACTED]${match[2]}${rest}`;
   }
-  // Single-line truncated stderr: redact only the leading fragment so trailing markers survive.
-  return redacted.replace(/^\s*(?:[^\s:=]+[:=]\s*)?\S+/, "[REDACTED]");
+  // Single-line truncated stderr: redact the leading fragment (and a following value if it looks like a truncated label).
+  return redacted.replace(/^\s*(?:[^\s:=]{1,32}(?:[:=]\s*|\s+))?\S+/, "[REDACTED]");
 }
 
 export function watchProcess(child, { tail = new ByteTailBuffer(16384), secrets = [] } = {}) {

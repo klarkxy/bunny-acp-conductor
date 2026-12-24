@@ -9,6 +9,7 @@ import { discoverAgents } from "../discovery.mjs";
 import { resolveCommandLaunch } from "../exec-resolve.mjs";
 import { buildSpawnEnvironment, loadOptionalProfilesConfig } from "../profiles.mjs";
 import { createAgentDriver } from "../drivers/index.mjs";
+import { collectEnvSecrets } from "../drivers/process-diagnostics.mjs";
 import { resolveDataDir } from "../paths.mjs";
 import { createLogger, redactText } from "../log.mjs";
 import { openStore } from "../store.mjs";
@@ -3982,6 +3983,8 @@ class ConductorCoreV2 {
   async #finalizeRun(run, outcome) {
     if (!run || run.finalized) return;
     const businessPhase = liveProgress(run).phase;
+    const diagSecrets = collectEnvSecrets(run.launchPlan?.env);
+    let computedTerminalState = "failed";
     run.finalizing = true;
     run.phase = "finalize";
     try {
@@ -4028,7 +4031,7 @@ class ConductorCoreV2 {
       );
       let errorPlain = null;
       if (!ok) {
-        errorPlain = redactStructuredValue(v2PlainError(outcome.error));
+        errorPlain = redactStructuredValue(v2PlainError(outcome.error), diagSecrets);
         if (errorPlain.details.phase !== businessPhase) {
           errorPlain.details.phase = businessPhase;
         }
@@ -4050,6 +4053,7 @@ class ConductorCoreV2 {
           details: { phase: "cancel", reason: "termination_unconfirmed" }
         });
       }
+      computedTerminalState = terminalState;
       const finishedAt = this.#nowIso();
       const turn = run.turn;
       let stopReason = null;
@@ -4099,10 +4103,10 @@ class ConductorCoreV2 {
         turn: provisional,
         events: run.events,
         snapshot: this.#snapshotFromError(errorPlain, driverDiagnostics),
-        secrets: [],
+        secrets: diagSecrets,
         finalizedAt: finishedAt
       });
-      const { stderr_summary: _driverStderr, ...restDriverDiagnostics } = redactStructuredValue(driverDiagnostics ?? {});
+      const { stderr_summary: _driverStderr, ...restDriverDiagnostics } = redactStructuredValue(driverDiagnostics ?? {}, diagSecrets);
       const diagnostics = {
         ...assembled.diagnostics,
         ...restDriverDiagnostics,
@@ -4174,12 +4178,13 @@ class ConductorCoreV2 {
           delivery_evidence: deliveryEvidence(run),
           retry_safe: run.turn.prompt_delivered === false
         };
-        run.record.lifecycle_state = "failed";
+        const fallbackState = computedTerminalState === "unknown" ? "unknown" : "failed";
+        run.record.lifecycle_state = fallbackState;
         run.record.active_child = null;
         run.record.active_turn_id = null;
-        run.turn.state = "failed";
-        run.turn.phase = "failed";
-        run.turn.outcome = "failed";
+        run.turn.state = fallbackState;
+        run.turn.phase = fallbackState;
+        run.turn.outcome = fallbackState;
         this.#persist(run.record);
       } catch {
         run.turn.diagnostics.persistence_failed = true;

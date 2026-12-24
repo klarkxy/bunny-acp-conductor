@@ -123,8 +123,12 @@ function hydrateTurn(raw, index, taskId, externalSessionId, requireDeliveryEvide
       if (diagnostics.prompt_delivered !== false &&
           !(diagnostics.prompt_delivered === true && ["turn.started", "session/prompt.result"].includes(diagnostics.delivery_evidence))) {
         diagnostics.prompt_delivered = "unknown";
-        diagnostics.retry_safe = false;
       }
+      diagnostics.retry_safe = diagnostics.prompt_delivered === false;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "phase")) diagnostics.phase = null;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "last_activity_at")) diagnostics.last_activity_at = null;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "silent_for_ms")) diagnostics.silent_for_ms = null;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "elapsed_ms")) diagnostics.elapsed_ms = null;
     } else {
       diagnostics = {
         phase: null,

@@ -896,6 +896,11 @@ test("delivery: legacy inferred success lacks protocol evidence", async (t) => {
     taskId: "task_legacy_null_diag", workspace: root, state: "completed", externalSessionId: "sess_legacy",
     turns: [{ turn_id: "turn_legacy_null_diag", state: "completed", turn_index: 1, diagnostics: null }]
   }));
+  writeTaskFile(root, taskDocument({
+    taskId: "task_legacy_false_no_retry", workspace: root, state: "interrupted", externalSessionId: null,
+    turns: [{ turn_id: "turn_legacy_false_no_retry", state: "interrupted", turn_index: 1,
+      diagnostics: { phase: "initialize", prompt_delivered: false } }]
+  }));
   const runtime = createConductorRuntime({ dataDir: root, logger: silentLogger });
   t.after(() => runtime.close());
   const detail = await runtime.handlers.acp_inspect({ task_id: taskId });
@@ -905,6 +910,40 @@ test("delivery: legacy inferred success lacks protocol evidence", async (t) => {
   assert.equal(nullDetail.result.diagnostics.prompt_delivered, "unknown");
   assert.equal(nullDetail.result.diagnostics.retry_safe, false);
   assert.equal(nullDetail.task.phase, null);
+  const falseDetail = await runtime.handlers.acp_inspect({ task_id: "task_legacy_false_no_retry" });
+  assert.equal(falseDetail.result.diagnostics.prompt_delivered, false);
+  assert.equal(falseDetail.result.diagnostics.retry_safe, true);
+  assert.equal(falseDetail.result.diagnostics.elapsed_ms, null);
+});
+
+test("delivery: finalize storage fault on unknown turn preserves unknown state and force_resume gate", async (t) => {
+  const root = tempDir(t);
+  const runtime = createConductorRuntime({ dataDir: path.join(root, "data"), logger: silentLogger });
+  t.after(() => runtime.close());
+  const persist = TaskStore.prototype.persistRecord;
+  let blocked = false;
+  t.mock.method(TaskStore.prototype, "persistRecord", function (record) {
+    const turn = record.turns.at(-1);
+    if (!blocked && turn.state === "unknown") {
+      blocked = true;
+      throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    }
+    return persist.call(this, record);
+  });
+  const result = await runtime.handlers.acp_dispatch({
+    command: process.execPath,
+    args: [FAKE_AGENT, "--scenario", "prompt-disconnect"],
+    cwd: root,
+    prompt: "disconnect",
+    wait_ms: 8000
+  });
+  assert.equal(blocked, true);
+  assert.equal(result.ok, true);
+  assert.equal(result.state, "unknown");
+  assert.equal(result.error.code, "task_persist_failed");
+  const followUp = await runtime.handlers.acp_dispatch({ task_id: result.task_id, prompt: "retry", wait_ms: 8000 });
+  assert.equal(followUp.ok, false);
+  assert.equal(followUp.error.code, "task_resume_confirmation_required");
 });
 
 test("delivery: startup recovery on legacy running task with null diagnostics stays consistent across reopen", async (t) => {

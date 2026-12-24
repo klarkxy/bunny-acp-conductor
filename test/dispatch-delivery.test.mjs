@@ -237,13 +237,33 @@ test("truncated stderr redacts cross-line credentials, preserves single-line mar
 
   const cutCred = new EventEmitter();
   cutCred.stderr = new EventEmitter();
-  const cutTail = new ByteTailBuffer(40);
+  const cutTail = new ByteTailBuffer(30);
   const cutWatcher = watchProcess(cutCred, { tail: cutTail });
   cutCred.stderr.emit("data", "Authorization: hiddenSingleLine keep-me");
   cutCred.emit("close", 1, null);
   const cutResult = await cutWatcher.collect();
   assert.match(cutResult.stderr_summary, /keep-me/);
   assert.doesNotMatch(cutResult.stderr_summary, /hiddenSingleLine/);
+
+  const cutSpace = new EventEmitter();
+  cutSpace.stderr = new EventEmitter();
+  const cutSpaceTail = new ByteTailBuffer("en ghp_AbCdEf0123456789 rejected".length);
+  const cutSpaceWatcher = watchProcess(cutSpace, { tail: cutSpaceTail });
+  cutSpace.stderr.emit("data", "token ghp_AbCdEf0123456789 rejected");
+  cutSpace.emit("close", 1, null);
+  const cutSpaceResult = await cutSpaceWatcher.collect();
+  assert.match(cutSpaceResult.stderr_summary, /rejected/);
+  assert.doesNotMatch(cutSpaceResult.stderr_summary, /ghp_AbCdEf0123456789/);
+
+  const cutMultiline = new EventEmitter();
+  cutMultiline.stderr = new EventEmitter();
+  const cutMultiTail = new ByteTailBuffer("ken:\nsecretValue123\nstartup-marker".length);
+  const cutMultiWatcher = watchProcess(cutMultiline, { tail: cutMultiTail });
+  cutMultiline.stderr.emit("data", "token:\nsecretValue123\nstartup-marker");
+  cutMultiline.emit("close", 1, null);
+  const cutMultiResult = await cutMultiWatcher.collect();
+  assert.match(cutMultiResult.stderr_summary, /startup-marker/);
+  assert.doesNotMatch(cutMultiResult.stderr_summary, /secretValue123/);
 
   const emojiChild = new EventEmitter();
   emojiChild.stderr = new EventEmitter();

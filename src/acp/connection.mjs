@@ -148,7 +148,7 @@ export class AcpConnection {
       this._launchProfile = null;
       this._launchEnv = plan.env;
       this._launchPlatform = platform;
-      this._secrets = collectSecrets(null, plan.env, platform, secrets);
+      this._secrets = collectEnvSecrets(plan.env, collectSecrets(null, plan.env, platform, secrets));
     } else {
       const planResult = prepareLaunchPlan(profile, { cwd, env, platform });
       if (!planResult.ok) throw asAcpError(planResult.error);

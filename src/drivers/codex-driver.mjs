@@ -426,7 +426,8 @@ export class CodexDriver {
       });
     }
     // Write observation adapted from acpx src/acp/observed-stream.ts (see ../acp/acpx-LICENSE.txt).
-    const watcher = watchProcess(child, { secrets: collectEnvSecrets(env) });
+    const envSecrets = collectEnvSecrets(env);
+    const watcher = watchProcess(child, { secrets: envSecrets });
     context.collectSummary = () => watcher.collectSummary();
     if (!child || !child.stdin || !child.stdout || !child.stderr) {
       try {
@@ -520,7 +521,7 @@ export class CodexDriver {
       const rawText = typeof message === "string" && message.trim().length > 0
         ? message.trim()
         : "Codex exec failed without an error message.";
-      const safeText = sanitizeAgentText(rawText) ?? "Codex exec failed without an error message.";
+      const safeText = sanitizeAgentText(rawText, { secrets: envSecrets }) ?? "Codex exec failed without an error message.";
       const auth = AUTH_FAILURE_PATTERN.test(rawText);
       const code = auth ? ERROR_CODES.AUTH_REQUIRED : ERROR_CODES.AGENT_ERROR;
       emitUpdate({
