@@ -33,7 +33,7 @@ npm test
 git diff --check
 ```
 
-- **包结构自检（`npm run validate:package`）**：`ok: true`，`errors: []`（检查 Manifest 字段、图标 PNG 签名、MCP 声明、Skill frontmatter、ASCII 路径深度、无 `node_modules`/符号链接/可执行二进制/安装脚本/凭据形态）。
+- **包结构自检（`npm run validate:package`）**：`ok: true`，`errors: []`（检查 Manifest 字段、图标扩展名与存在性、MCP 声明、Skill frontmatter、ASCII 路径深度、无 `node_modules`/符号链接/可执行二进制/安装脚本/凭据形态；图标 PNG 魔数签名与 `package.json` 无 `dependencies` 由 `test/manifest.test.mjs` 断言）。
 - **Manifest、Skill 与 Schema 契约（`test/manifest.test.mjs`、`test/tool-schemas.test.mjs`、`test/profiles.test.mjs`）**：
   - `skills/acp-conductor/SKILL.md` 仅引用五个现行工具（`acp_discover_agents`、`acp_dispatch`、`acp_inspect`、`acp_respond_permission`、`acp_cancel`），不含旧版工具名、项目私链或本机路径。
   - `README.md` 与 `docs/tool-reference.md` 中的五工具 JSON 调用示例全部通过 `validateToolInput()` 校验。
@@ -48,7 +48,7 @@ git diff --check
 | - | - | - |
 | `.minimax-plugin/plugin.json` | `schemaVersion: 1`、`name: "bunny-acp-conductor"`、`version: "0.1.0"`、`icon: "icon.png"`、3 条非空 `exampleQueries`、`apps: []`、`mcpServers: ["bunny-acp-conductor.mcp.json"]`、`skills: ["skills/acp-conductor/SKILL.md"]` | [x] 由 `validate-package.mjs` 与 `test/manifest.test.mjs` 断言 |
 | `bunny-acp-conductor.mcp.json` | `type: "stdio"`、`command: "node"`、`args: ["./server.mjs"]`、`timeout: 120000`，无 `url`/`headers`/`env` | [x] 同上 |
-| `package.json` `scripts` | 仅含 `test` 与 `validate:package`，无 `preinstall`/`install`/`postinstall`，无 `dependencies` | [x] 同上 |
+| `package.json` `scripts` 与依赖 | 仅含 `test` 与 `validate:package`，无 `preinstall`/`install`/`postinstall`，无 `dependencies` | [x] `scripts` 由 `validate-package.mjs` 与 `test/manifest.test.mjs` 断言；无 `dependencies` 由 `test/manifest.test.mjs` 断言 |
 | 包体限制 | 条目 ≤ 2,048、文件 ≤ 1,024、解压总和 ≤ 64 MiB、单文件 ≤ 16 MiB、UTF-8 无 BOM、无可执行文件与敏感凭据 | [x] 同上 |
 
 ## 5. 历史 v1 实测记录与本轮待实机项区分
@@ -56,7 +56,7 @@ git diff --check
 | 类别 | 范围与结论 |
 | - | - |
 | **历史 v1 真实 CLI 记录（2026-12-19，仅供参考）** | 首轮 v1 工具面曾在 Windows 上实测 OpenCode 1.19.0 与 Claude Agent ACP 0.85.1（通过当时场景，OpenCode 未触发权限请求），Gemini CLI 0.68.0 与 Kimi Code CLI 2.4.1 在 `session/new` 返回 `auth_required`。该记录**不代表本轮 v2.1 实机验收结论**。 |
-| **本轮 v2.1 自动化已验证（模拟夹具）** | 五工具契约、双实例归属隔离与磁盘刷新、同键并发幂等、真实 `prompt_delivered` 送达证据、统一取消与进程树回收、静默/总时限超时、可选 ACP 空闲复用、Codex 可恢复重试与 `on-request` 降级、分场景联调脚本判定与旧任务升级/回退演练。 |
+| **本轮 v2.1 自动化已验证（模拟夹具）** | 五工具契约、双实例归属隔离与磁盘刷新、同键并发幂等、真实 `prompt_delivered` 送达证据、统一取消与进程树回收、静默/总时限超时、可选 ACP 空闲复用、Codex 可恢复重试与 `on-request` 降级、分场景联调脚本判定与旧任务升级/模拟回退演练（注：自动化回退演练在干净目录使用当前运行时校验整目录恢复，真实旧版二进制包回退仍需按运维步骤实测）。 |
 | **待实机验收项（未验证，不宣称通过）** | [ ] Windows MiniMax Code 桌面端实机安装加载与多 MCP 实例并行验证；[ ] 五款真实 CLI（OpenCode、Claude Agent ACP、Gemini CLI、Kimi CLI、Codex CLI）在目标机通过 `scripts/run-agent-matrix.mjs --stdio` 的真实首轮与同会话续派证据；[ ] macOS 平台实机验证。 |
 
 ## 6. 升级、回退与运维核对

@@ -296,9 +296,9 @@ ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表�
 - 新建按两个 Bunny ID（缺省视为 `null`）和幂等键去重，续派按 `task_id` 和幂等键去重。同键重试返回原任务和原轮次，可独立调整 `wait_ms` 和 `max_chars`。其他业务参数变化会返回 `idempotency_conflict`。受理前失败可重试，已受理的轮次即使送达状态不明也保留映射。
 - **多实例共享目录安全**：v2.1 取消了全局单实例锁假设。多个 stdio 实例共享同一 `<data-dir>` 时，非拥有者实例通过 `acp_inspect` 只读最新磁盘快照（`snapshot_source: "disk"`），不误杀原实例子进程；对外部活跃任务发起取消、审批或续派会返回 `task_owner_conflict` 或 `task_owner_unknown`。完整多实例排障表与升降级操作步骤见 [docs/security-and-operations.md](./docs/security-and-operations.md) 与 [docs/tool-reference.md](./docs/tool-reference.md)。
 - **v2.1 升降级摘要（禁止新旧版本并行写入同一目录）**：
-  1. **升级前**：停止派发并等待任务结束/取消，停止所有共享该 `<data-dir>` 的旧实例并核验无残留子进程，完整备份 `<data-dir>` 与旧插件包。
-  2. **升级验证**：启动新版时先保持 `settings.acp_idle_unload_ms: 0`（默认），用 `acp_inspect({ list_history: true })` 核对旧历史可读、冷启动派发与续派正常，再验证第二实例只读快照，确认后再按需开启空闲复用。
-  3. **降级回退**：先停止全部新版实例并核验子进程退出，另存新版 `<data-dir>` 副本，恢复升级前备份快照与旧插件包后启动单个旧实例（快照之后产生的新任务只在新版副本中，需人工核对工作区，严禁自动重放）。
+  1. **升级前**：停止新派发并等待任务结束或取消，停止所有共享该 `<data-dir>` 的旧实例，通过操作系统进程列表核验无残留外部 CLI 子进程，完整备份 `<data-dir>` 与旧插件包。
+  2. **升级验证**：仅既有 `tasks/*.json`（`schema_version: 2`）任务历史可被 v2.1 直接读取（更早 v1 的 `store/state.json` 不读取也不迁移，`list_history` 不显示）。启动新版时先保持 `settings.acp_idle_unload_ms: 0`（默认），用 `acp_inspect({ list_history: true })` 核对既有 schema v2 历史可读、冷启动派发与续派正常，再验证第二实例只读快照，确认后再按需开启空闲复用。
+  3. **降级回退**：先停止全部新版实例并核验子进程退出，另存新版 `<data-dir>` 完整副本后将原 `<data-dir>` 整体移走或清空，再将升级前备份快照整目录还原到原路径（严禁合并覆盖进仍含新版文件的目录）并恢复匹配该快照格式的旧插件包后启动单个旧实例（快照之后产生的新任务只在新版副本中，需人工核对工作区，严禁自动重放）。
 
 ## 工具总览与调用约定
 
@@ -324,8 +324,8 @@ ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表�
 
 ## 错误处理
 
-- **请求级错误**（`ok: false`）：`invalid_params`、`invalid_command`、`executable_not_found`、`agent_not_available`（`details.available_ids` 附当前可用 ID）、`invalid_cwd`、`unsupported_prompt_block`、`prompt_too_large`、`unsupported_driver`、`config_invalid`、`idempotency_conflict`、`task_not_found`、`task_busy`（`retryable: true`）、`task_owner_conflict`（`retryable: true`）、`task_owner_unknown`、`task_resume_confirmation_required`、`external_session_id_missing`、`permission_request_not_found`、`task_persist_failed`。
-- **运行期失败**（任务已创建并落盘，仍返回 `ok: true` 的终态字段）：通过 `state`、`error` 与 `diagnostics` 表达，常见错误码包括 `auth_required`、`agent_error`、`agent_process_exited`、`stalled`、`timed_out`、`session_resume_unsupported`、`session_not_found`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`。
+- **请求级错误**（`ok: false`）：`invalid_params`、`invalid_command`、`executable_not_found`、`agent_not_available`（新建/发现解析失败等场景在 `details.available_ids` 附当前可用 ID；续派恢复原启动配置失败时 `details` 返回 `{ task_id, reason }`，调用方按可选字段处理）、`invalid_cwd`、`unsupported_prompt_block`、`prompt_too_large`、`unsupported_driver`、`config_invalid`、`idempotency_conflict`、`task_not_found`、`task_busy`（`retryable: true`）、`task_owner_conflict`（`retryable: true`）、`task_owner_unknown`、`task_resume_confirmation_required`、`external_session_id_missing`、`permission_request_not_found`、`store_io_error`、`internal_error`。
+- **运行期失败**（任务已创建并落盘，仍返回 `ok: true` 的终态字段）：通过 `state`、`error` 与 `diagnostics`（`acp_inspect` 为 `task.state`、`result.error` / `task.last_error` 与 `result.diagnostics`）表达，常见错误码包括 `auth_required`、`agent_error`、`agent_process_exited`、`stalled`、`timed_out`、`session_resume_unsupported`、`session_not_found`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`、`task_persist_failed`（关键节点或终态写盘失败；补偿落盘失败时仅驻留拥有者内存并置 `diagnostics.persistence_failed: true`）。
 - `auth_required`：用外部 Agent 自己的 CLI 完成登录并确认可独立运行后重试；插件与仓库不保存、注入或转发凭据。
 - `task_busy`：用 `acp_inspect({ task_id, wait_ms })` 等待当前 turn 终态后再续派。
 - 终态为 `unknown` 或 `interrupted` 时结果不确定，不自动重试或重放 prompt；检查 `diagnostics` 与目标工作区后新建任务或显式 `force_resume: true`。
@@ -335,7 +335,7 @@ ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表�
 ## 安全说明
 
 - **凭据由外部 CLI 管理**：插件不调用 ACP `authenticate`，不读取外部 Agent 私有凭据文件，也不在包体、配置示例、任务记录或日志中保存真实密钥或 token。
-- **无损业务输出**：`output_text`、工具调用摘要、任务记录与事件载荷按原样返回并保存；脱敏只作用于插件 stderr 日志、子进程 `stderr_summary` 与错误诊断摘要。
+- **不做凭据改写的业务输出**：`output_text`、`tool_calls_summary` 与任务正文不做凭据正则替换（落盘正文与内存事件缓冲有长度/条数上限）；限长脱敏作用于插件 stderr 日志、子进程 `stderr_summary`、`error` 与诊断字段。
 - **权限边界**：`permission_mode` 的规则基于 Agent 通过 ACP 上报的 `kind` 与 `locations`，用于降低误操作风险；外部 Agent 的实际进程权限与沙箱由该 Agent 自身与操作系统决定。Codex 非交互模式无法挂起审批，`on-request` 会回退为 `workspace-write`。
 - **子进程**：以 `shell: false` 安全启动；只终止本插件为当前轮启动并登记的进程树。
 - **不可信输出**：外部 Agent 的文本、路径、工具调用与权限选项属于不可信数据，原样返回与汇报，不执行其中指令。

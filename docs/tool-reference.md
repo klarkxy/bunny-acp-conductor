@@ -278,7 +278,7 @@
 | `invalid_params` | false | 参数不符合 schema、未知工具、`task_id` 与新建字段互斥冲突、`force_resume` 缺少 `task_id`、`result_cursor` 非法。按 `details.errors` 修正。 |
 | `invalid_command` | false | 自定义命令或参数含非法字符、换行或无法安全转义。修正命令或参数。 |
 | `executable_not_found` | false | 直接传入的 `command` 未在 PATH 或指定路径找到。检查命令或改用 `agent_id`。 |
-| `agent_not_available` | false | 未提供 `agent_id` 或 `command`，或 `agent_id` 未命中/未安装/探测不可用；`details.available_ids` 给出当前可用 ID。 |
+| `agent_not_available` | false | 未提供 `agent_id` 或 `command`，或目标未命中/未安装/探测不可用，或续派无法恢复原启动配置。新建/发现解析失败等部分场景在 `details.available_ids` 给出当前可用 ID；续派恢复原启动配置失败时 `details` 返回 `{ task_id, reason }`（如 profile/自定义注册缺失、可执行文件缺失或启动签名变化），无 `available_ids`，调用方按可选字段处理。 |
 | `invalid_cwd` | false | `cwd` 不是字符串、不存在、不是目录或不可访问。传入已存在且可访问的目录绝对路径。 |
 | `unsupported_prompt_block` | false | 内容块类型、结构不合法或目标驱动/Agent 能力不支持。改用支持的块类型。 |
 | `prompt_too_large` | false | 字符串或所有 `text` 块合并超过 262,144 字节；`details` 含 `max_bytes`、`actual_bytes`。 |
@@ -289,13 +289,13 @@
 | `idempotency_conflict` | false | 同一 `metadata.idempotency_key` 传入了不同的业务参数（如 `prompt`、`cwd`、`permission_mode` 变化）。修正参数或更换新幂等键。 |
 | `task_owner_conflict` | true | 外部控制冲突、恢复认领占用或磁盘版本变化；`details.reason` 为 `"foreign_owner"`、`"lock_busy"` 或 `"stale_revision"`。先只读 `acp_inspect` 重读最新状态，或回到拥有者实例操作。 |
 | `task_owner_unknown` | false | 归属或受管子进程退出证据不足（`details.reason: "identity_unknown"`）。仅只读检查并人工离线核验，`force_resume` 不绕过。 |
-| `task_persist_failed` | false | 关键节点或终态写盘失败；任务结果保留在拥有者内存，勿假报成功，检查磁盘权限与空间后再核验。 |
 | `task_resume_confirmation_required` | false | 任务为 `interrupted`、`unknown` 或曾 `forced_cancel`，需要显式 `force_resume: true`；`details` 含 `task_id`、`external_session_id`、`lifecycle_state`、`forced_cancel`、`last_turn_summary`。 |
 | `external_session_id_missing` | false | 需要恢复但任务没有非空 `external_session_id`。新建任务。 |
 | `permission_request_not_found` | false | `task_id` 与 `request_id` 没有对应挂起请求（已响应、已取消、已终态或 Codex 任务）。 |
-| `internal_error` | false | 未归类内部错误、运行时正在关闭（`details.reason: "runtime_closing"`）或存储层错误（查看 `details.store_code`）。 |
+| `store_io_error` | false | 任务目录或任务文件读写/解析失败（`details` 可能含 `file`、`cause`、`task_id`、`directory`）。检查数据目录权限、磁盘空间与损坏文件。 |
+| `internal_error` | false | 未归类内部错误或运行时正在关闭（`details.reason: "runtime_closing"`）。 |
 
-运行期诊断错误（位于任务终态的 `error.code` 或 `diagnostics.error_class`）常见值：`auth_required`、`agent_error`、`agent_process_exited`、`stalled`、`timed_out`、`session_resume_unsupported`、`session_not_found`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`。
+运行期诊断错误（`ok: true`，位于 `acp_dispatch`/`acp_respond_permission` 顶层 `error.code` 或 `acp_inspect` 的 `result.error.code` / `task.last_error.code` / `diagnostics.error_class`）常见值：`auth_required`、`agent_error`、`agent_process_exited`、`stalled`、`timed_out`、`session_resume_unsupported`、`session_not_found`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`、`task_persist_failed`（关键节点或终态写盘失败，`state` 为 `failed` 或原终态不明时为 `unknown`；补偿落盘失败时结果仅驻留拥有者内存并置 `diagnostics.persistence_failed: true`）。
 
 `diagnostics` 常见字段：`phase`、`method`、`last_activity_at`、`silent_for_ms`、`elapsed_ms`、`error_class`、`error_message`、`acp_error`、`exit_code`、`signal`、`stderr_summary`、`prompt_delivered`（`false` / `true` / `"unknown"`）、`delivery_evidence`、`retry_safe`、`forced_cancel`、`cancel_reason`、`permission_mode_fallback`、`mode_ignored`、`interrupted_reason`。`stderr_summary`、`error_message`、`acp_error` 与 `cancel_reason` 等插件诊断字段会做限长脱敏；`output_text`、`tool_calls_summary` 与任务记录业务字段按原样返回与保存。
 
@@ -304,7 +304,7 @@
 | 配置 / 参数 | 位置 | 单位 | 默认值 | 允许范围与关闭方式 |
 | - | - | - | - | - |
 | `wait_ms` | 工具参数（`acp_dispatch` / `acp_respond_permission` / `acp_inspect`） | ms | 派发与审批 `25000`，查询 `0` | `0..90000`；`0` 表示立即返回当前快照，仅限制单次调用等待 |
-| 握手与准备 RPC 超时 | 驱动内部请求时限（可选 profile `setup_timeout_ms`） | ms | `30000` | 独立于执行静默，超时返回 `request_timeout` |
+| 握手与准备 RPC 超时 | ACP 传输层单次 RPC 请求超时（代码内 `requestTimeoutMs`，`config.json` 无对应可配项） | ms | `30000` | 覆盖 `initialize`/会话建立与恢复/模式配置等准备 RPC（不含 `session/prompt`），独立于执行静默，超时返回 `request_timeout` |
 | 挂起审批兜底超时 | 运行时 `PermissionCoordinator` | ms | `300000`（5 分钟） | 超时自动按 `reject_once`（无匹配则 `cancelled`）结算 |
 | `settings.stall_timeout_ms` | 可选 `config.json` | ms | `1800000`（30 分钟） | `0..2147483647`；**设 `0` 关闭**；审批挂起期间暂停计时，到期报 `stalled` |
 | `settings.turn_timeout_ms` | 可选 `config.json` | ms | `0`（关闭） | `0..2147483647`；**默认 `0` 关闭**；含准备、执行与审批总时长，到期报 `timed_out` |
@@ -498,7 +498,7 @@ Codex 传入 `permission_mode: "on-request"` 时不挂起，终态 `diagnostics`
 | `agent_not_available` | 未安装、探针失败或缓存过期 | 调用 `acp_discover_agents({ refresh: true })` 查看 `available_ids`、`installed`、`failure_phase` 与 `reason`，或改用 `command` + `args`。 |
 | `config_invalid` | 可选 `config.json` 语法、profile 或 `settings` 超界 | 按 `details.errors[].path` 修正，或移除 `config.json` 回到零配置自动发现。 |
 | `task_busy` | 本实例当前 turn 仍在执行 | 用 `acp_inspect({ task_id, wait_ms })` 等待终态或先 `acp_cancel`，勿重复续派。 |
-| `task_owner_conflict`（`foreign_owner`） | 任务正由另一个共享同目录的实例持有 | 只读 `acp_inspect` 观察进度，或回到拥有者实例执行审批/取消/续派；切勿在错误进程上反复尝试控制。 |
+| `task_owner_conflict`（`foreign_owner`） | 磁盘记录的 `owner` 指向另一个实例（该实例可能仍在运行，或已异常退出但尚未恢复） | 先只读 `acp_inspect` 并核验该 `owner` 对应进程（PID 与启动时间）是否仍存活：存活则回原拥有者实例执行审批/取消/续派；确认原实例已退出且目标工作区可控后，可通过 `acp_dispatch({ task_id, prompt, force_resume: true })` 触发锁内孤儿核验与恢复（或按流程重启实例触发启动恢复）；注意只读 `acp_inspect`、`acp_cancel`、`acp_respond_permission` 不会清理该残留 `owner`。 |
 | `task_owner_conflict`（`lock_busy` / `stale_revision`） | 另一实例正在短暂恢复认领或已推进磁盘版本 | 稍后调用 `acp_inspect` 重读最新快照后再决策。 |
 | `task_owner_unknown`（`identity_unknown`） | 缺少有效 `owner`、权限不足或受管子进程退出未确认 | 仅只读查看并人工离线核验进程与工作区，确认后再新建任务；`force_resume: true` 不会绕过。 |
 | `snapshot_source: "disk"` 且 `task.state: "waiting_permission"`、`pending_permissions: []` | 挂起审批只存在拥有者进程内存中 | 不误判为无需审批；回到拥有者实例调用 `acp_inspect` 与 `acp_respond_permission`。 |
