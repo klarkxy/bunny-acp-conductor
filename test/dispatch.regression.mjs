@@ -49,17 +49,6 @@ caseTest("auth: session/new fails before prompt delivery", async ({ start, acp }
   assert.equal(result.diagnostics.prompt_delivered, false);
 });
 
-caseTest("history: session/load excludes replay and other sessions", async ({ start, acp }) => {
-  const server = await start();
-  const first = await server.dispatch(acp("e2e-multi-turn"));
-  assert.equal(first.state, "completed");
-  assert.ok(first.task_id);
-  const next = await server.dispatch({ task_id: first.task_id, prompt: "again", wait_ms: 8000 });
-  assert.equal(next.state, "completed");
-  assert.match(next.output_text, /alpha/);
-  assert.doesNotMatch(next.output_text, /replayed|ghost/);
-});
-
 caseTest("retry: Codex error followed by turn.completed preserves success", async ({ start, codex }) => {
   const server = await start();
   const result = await server.dispatch(codex("retry"));

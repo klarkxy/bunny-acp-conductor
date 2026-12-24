@@ -991,3 +991,42 @@ test("CodexDriver still rejects real forbidden flags adjacent to safe config val
     removeTempDir(dir);
   }
 });
+
+test("AcpDriver validates replay drain bounds and completes cleanly when requestTimeoutMs is smaller than default quiet window", async () => {
+  assert.throws(
+    () => new AcpDriver({
+      launchPlan: { spawnCommand: process.execPath, spawnArgs: [], spawnOptions: {} },
+      replayDrainQuietMs: 300,
+      replayDrainMaxMs: 200
+    }),
+    TypeError
+  );
+  const dir = createTempDir("bac-acp-drain-short-");
+  const fakeAcpAgentPath = path.resolve(path.dirname(fakeCodexPath), "fake-acp-agent.mjs");
+  const driver = new AcpDriver({
+    launchPlan: {
+      command: process.execPath,
+      args: [fakeAcpAgentPath, "--scenario", "e2e-multi-turn"],
+      env: mergeEnv()
+    },
+    requestTimeoutMs: 200
+  });
+  try {
+    const events = [];
+    const result = await driver.runTurn({
+      cwd: dir,
+      promptBlocks: normalizePromptBlocks("after short drain"),
+      externalSessionId: "short-drain-session",
+      permissionMode: "workspace-write",
+      onSessionUpdate: (event) => events.push(event)
+    });
+    assert.equal(result.stopReason, "end_turn");
+    const postLoad = events.find((event) => event.payload?.content?.text === "post-load");
+    assert.ok(postLoad);
+    assert.equal(postLoad.late, true);
+    assert.equal(postLoad.replay, false);
+  } finally {
+    await driver.close();
+    removeTempDir(dir);
+  }
+});
