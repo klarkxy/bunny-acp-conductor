@@ -3058,6 +3058,7 @@ function v2PublicAgentSnapshot(agent) {
     ...(typeof agent.probe_level === "string" ? { probe_level: agent.probe_level } : {}),
     ...(isPlainObject(agent.readiness) ? { readiness: agent.readiness } : {}),
     ...(agent.failure_phase !== undefined ? { failure_phase: typeof agent.failure_phase === "string" ? agent.failure_phase : null } : {}),
+    ...(agent.skipped === true ? { skipped: true } : {}),
     version: typeof agent.version === "string" ? agent.version : null,
     capabilities: isPlainObject(agent.capabilities) ? agent.capabilities : null,
     auth_status: authStatus,

@@ -127,6 +127,31 @@ function findForbiddenCodexFlag(argv) {
   return null;
 }
 
+function tokenizeCommandLine(value) {
+  const tokens = [];
+  const pattern = /"((?:[^"]|"")*)"|(\S+)/g;
+  let match;
+  while ((match = pattern.exec(value)) !== null) {
+    const token = match[1] !== undefined ? match[1].replace(/""/g, '"') : match[2];
+    if (token.length > 0) tokens.push(token);
+  }
+  return tokens;
+}
+
+function findForbiddenCodexFlagInLaunch(launch, rawArgs) {
+  const fromRaw = findForbiddenCodexFlag(rawArgs);
+  if (fromRaw !== null) return fromRaw;
+  const spawnArgs = Array.isArray(launch?.spawnArgs) ? launch.spawnArgs : [];
+  if (launch?.shimType === "cmd-wrapper" && spawnArgs.length > 0) {
+    const fromPrefix = findForbiddenCodexFlag(spawnArgs.slice(0, -1));
+    if (fromPrefix !== null) return fromPrefix;
+    const last = spawnArgs[spawnArgs.length - 1];
+    if (typeof last === "string") return findForbiddenCodexFlag(tokenizeCommandLine(last));
+    return null;
+  }
+  return findForbiddenCodexFlag(spawnArgs);
+}
+
 export function looksLikeCodexVersion(text) {
   if (typeof text !== "string") return false;
   const firstLine = text.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0) ?? "";
@@ -154,7 +179,7 @@ function fileIdentity(filePath) {
     const resolved = path.resolve(filePath);
     const stat = fs.statSync(resolved);
     if (!stat.isFile()) return null;
-    return { path: resolved, mtime_ms: Math.trunc(stat.mtimeMs), size: stat.size };
+    return { path: resolved, mtime_ms: stat.mtimeMs, size: stat.size };
   } catch {
     return null;
   }
@@ -170,7 +195,7 @@ function matchesFileIdentity(expected) {
 function statToken(filePath) {
   try {
     const stat = fs.statSync(filePath);
-    return { exists: true, mtime_ms: Math.trunc(stat.mtimeMs), size: stat.size };
+    return { exists: true, mtime_ms: stat.mtimeMs, size: stat.size };
   } catch (error) {
     return { exists: false, code: error?.code ?? "ENOENT" };
   }
@@ -776,6 +801,14 @@ async function cleanupProbeChild(child, platform, probeTimeoutMs) {
   } catch {
     // Termination is best effort; streams are destroyed below.
   }
+  // On POSIX detached process groups, ensure surviving grandchildren are signalled even if the leader already exited.
+  if (pid !== null && platform !== "win32") {
+    try {
+      killProcessTreeSync(pid, { platform, processGroup: true });
+    } catch {
+      // Group already empty or gone.
+    }
+  }
   unregisterProbeChild(child);
   for (const stream of [child.stdin, child.stdout, child.stderr]) {
     try {
@@ -962,7 +995,11 @@ async function probeAcp(launch, { env, platform, probeTimeoutMs, sessionPrefligh
   child.stdout.once("end", () => {
     stdoutEnded = true;
     flushBufferedLines(true);
-    if (exitInfo) failOnExitAfterDrain();
+    if (exitInfo) {
+      failOnExitAfterDrain();
+    } else if (pending.size > 0) {
+      rejectAllPending(probeError("probe_stdout_closed", "ACP probe closed stdout before responding."));
+    }
   });
 
   const sendRequest = (id, method, params, phase) => {
@@ -1275,7 +1312,7 @@ async function runCodexProbeCommand(launch, extraArgs, { env, platform, timeoutM
   }
 }
 
-async function probeCodex(launch, { env, platform, probeTimeoutMs, sessionPreflight = false, cwd = null }) {
+async function probeCodex(launch, { env, platform, probeTimeoutMs, sessionPreflight = false, cwd = null, rawArgs = [] }) {
   const deadline = Date.now() + Math.max(1, probeTimeoutMs);
   const preflightNotice = sessionPreflight
     ? {
@@ -1290,8 +1327,8 @@ async function probeCodex(launch, { env, platform, probeTimeoutMs, sessionPrefli
       }
     : {};
 
-  // Reject forbidden Codex flags (-a, --full-auto) before spawning.
-  const forbiddenFlag = findForbiddenCodexFlag(launch.spawnArgs);
+  // Reject forbidden Codex flags (-a, --full-auto) before spawning (covers native, shim, and cmd-wrapper args).
+  const forbiddenFlag = findForbiddenCodexFlagInLaunch(launch, rawArgs);
   if (forbiddenFlag !== null) {
     return failedProbe(
       `Forbidden codex exec flag: ${forbiddenFlag}.`,
@@ -1503,10 +1540,26 @@ async function probeSpec(spec, { env, platform, probeTimeoutMs, sessionPreflight
   let entryIdentity = launch.summary?.entry && launch.summary.entry !== launch.summary?.target
     ? fileIdentity(launch.summary.entry)
     : null;
-  if (!entryIdentity && launch.spawnCommand === process.execPath && Array.isArray(launch.spawnArgs) && typeof launch.spawnArgs[0] === "string") {
-    const scriptId = fileIdentity(launch.spawnArgs[0]);
-    if (scriptId && (!resolvedIdentity || scriptId.path !== resolvedIdentity.path)) {
-      entryIdentity = scriptId;
+  if (!entryIdentity && launch.spawnCommand === process.execPath && Array.isArray(launch.spawnArgs)) {
+    const valueFlags = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "-e", "--eval", "-p", "--print", "-C", "--conditions", "--env-file"]);
+    let skipNext = false;
+    for (const arg of launch.spawnArgs) {
+      if (skipNext) {
+        skipNext = false;
+        continue;
+      }
+      if (typeof arg !== "string") continue;
+      if (arg === "--") continue;
+      if (valueFlags.has(arg)) {
+        skipNext = true;
+        continue;
+      }
+      if (arg.startsWith("-")) continue;
+      const scriptId = fileIdentity(arg);
+      if (scriptId && (!resolvedIdentity || scriptId.path !== resolvedIdentity.path)) {
+        entryIdentity = scriptId;
+      }
+      break;
     }
   }
   const installedBase = {
@@ -1539,7 +1592,8 @@ async function probeSpec(spec, { env, platform, probeTimeoutMs, sessionPreflight
       platform,
       probeTimeoutMs,
       sessionPreflight,
-      cwd
+      cwd,
+      rawArgs: spec.args
     });
   } else {
     probeResult = failedProbe("Unsupported driver: " + String(spec.driver), "unknown", "unsupported_driver", "unsupported_driver");
@@ -1552,10 +1606,19 @@ async function probeSpec(spec, { env, platform, probeTimeoutMs, sessionPreflight
   };
 }
 
+function envFingerprint(env) {
+  if (!env || typeof env !== "object") return "";
+  const entries = Object.entries(env)
+    .filter(([, value]) => typeof value === "string")
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
+
 function probeSpecShared(spec, { dataDir, contextFingerprint, env, platform, probeTimeoutMs, sessionPreflight = false, cwd = null }) {
   const key = createHash("sha256").update(JSON.stringify({
     dataDir,
     contextFingerprint,
+    envHash: envFingerprint(env),
     id: spec.id,
     driver: spec.driver,
     command: spec.command,
@@ -1592,9 +1655,11 @@ async function runWithConcurrency(items, concurrency, worker) {
   return results;
 }
 
-function updateSingleCachedAgent(cachePath, customAgentsPath, probed, contextFingerprint) {
+function updateSingleCachedAgent(cachePath, customAgentsPath, probed, contextFingerprint, cacheTtlMs) {
   const existing = readCacheFile(cachePath);
-  const reusable = existing !== null && (typeof existing.cache_fingerprint !== "string" || existing.cache_fingerprint === contextFingerprint);
+  const existingAge = existing ? Date.now() - Date.parse(existing.discovered_at) : Infinity;
+  const freshExisting = existing !== null && existingAge >= 0 && existingAge <= cacheTtlMs;
+  const reusable = freshExisting && (typeof existing.cache_fingerprint !== "string" || existing.cache_fingerprint === contextFingerprint);
   if (!reusable) {
     // Preserve any legacy cached custom entries when custom-agents.json does not exist yet.
     const legacyCustom = !fs.existsSync(customAgentsPath) && existing !== null
@@ -1650,7 +1715,7 @@ export async function discoverAgents({
   env = process.env,
   platform = process.platform,
   probeTimeoutMs = DEFAULT_PROBE_TIMEOUT_MS,
-  totalTimeoutMs = DEFAULT_DISCOVERY_TIMEOUT_MS,
+  totalTimeoutMs = null,
   concurrency = DEFAULT_PROBE_CONCURRENCY,
   cacheTtlMs = DEFAULT_CACHE_TTL_MS
 } = {}) {
@@ -1751,7 +1816,7 @@ export async function discoverAgents({
       cwd: preflightCwd
     });
     if (!preflight) {
-      updateSingleCachedAgent(cachePath, paths.customAgents, probed, contextFingerprint);
+      updateSingleCachedAgent(cachePath, paths.customAgents, probed, contextFingerprint, ttlMs);
     }
     return {
       discovered_at: new Date().toISOString(),
@@ -1859,15 +1924,18 @@ export async function discoverAgents({
       env,
       platform
     });
-    const isComplete = !hadBudgetSkip && missingConcurrent.length === 0;
+    const configChangedDuringScan = customSpec === null && updatedFingerprint !== contextFingerprint;
+    const isComplete = !hadBudgetSkip && !configChangedDuringScan && missingConcurrent.length === 0;
     const discoveredAt = new Date().toISOString();
-    writeCacheAtomically(cachePath, {
-      schema_version: CACHE_SCHEMA_VERSION,
-      discovered_at: discoveredAt,
-      cache_fingerprint: updatedFingerprint,
-      complete: isComplete,
-      agents
-    });
+    if (!configChangedDuringScan) {
+      writeCacheAtomically(cachePath, {
+        schema_version: CACHE_SCHEMA_VERSION,
+        discovered_at: discoveredAt,
+        cache_fingerprint: updatedFingerprint,
+        complete: isComplete,
+        agents
+      });
+    }
     return {
       discovered_at: discoveredAt,
       from_cache: false,
@@ -1880,7 +1948,7 @@ export async function discoverAgents({
     return runFullScan();
   }
 
-  const scanKey = `${dataDir}\0${configPath}\0${contextFingerprint}\0${refresh ? "refresh" : "scan"}\0${timeoutMs}\0${overallTimeoutMs}\0${maxConcurrency}`;
+  const scanKey = `${dataDir}\0${configPath}\0${contextFingerprint}\0${envFingerprint(env)}\0${refresh ? "refresh" : "scan"}\0${timeoutMs}\0${overallTimeoutMs}\0${maxConcurrency}`;
   const existingScan = inFlightFullDiscoveries.get(scanKey);
   if (existingScan) return existingScan;
   const promise = runFullScan().finally(() => {
