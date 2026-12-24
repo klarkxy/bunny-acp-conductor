@@ -3,6 +3,14 @@ import { spawn } from "node:child_process";
 
 const args = process.argv.slice(2);
 const env = process.env;
+if (args.includes("--version")) {
+  process.stdout.write("codex-cli 0.172.0\n");
+  process.exit(0);
+}
+if (args.includes("exec") && args.includes("--help")) {
+  process.stdout.write("Usage: codex exec [OPTIONS]\n  --json\n  --skip-git-repo-check\n  -s, --sandbox <MODE>\n  -C, --cd <DIR>\n");
+  process.exit(0);
+}
 const scenario = env.FAKE_CODEX_SCENARIO || "normal";
 const execIndex = args.indexOf("exec");
 const codexArgs = execIndex === -1 ? null : args.slice(execIndex);

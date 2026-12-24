@@ -91,6 +91,7 @@ function codexWrapperSource() {
     'import { spawn } from "node:child_process";',
     'const args = process.argv.slice(2);',
     'if (args.includes("--version")) { process.stdout.write("codex-cli 0.172.0" + String.fromCharCode(10)); process.exit(0); }',
+    'if (args.includes("exec") && args.includes("--help")) { process.stdout.write("Usage: codex exec [OPTIONS]\\n  --json\\n  --skip-git-repo-check\\n  -s, --sandbox <MODE>\\n  -C, --cd <DIR>\\n"); process.exit(0); }',
     'const child = spawn(process.execPath, [' + JSON.stringify(FAKE_CODEX) + ', ...args], { stdio: "inherit" });',
     'child.on("exit", (code, signal) => { if (signal) { process.kill(process.pid, signal); return; } process.exit(code ?? 0); });'
   ].join(LF);
