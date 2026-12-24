@@ -35,13 +35,21 @@ import { createError } from './errors.mjs';
 const tracked = ['PATH', 'PATHEXT', 'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'APPDATA',
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
   'NODE_EXTRA_CA_CERTS', 'REQUESTS_CA_BUNDLE', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'];
+const posixProxyKeys = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']);
 
 function argLooksSensitive(value) {
   if (valueLooksSensitive(value)) return true;
-  const match = /^--?([^=\s]+)(?:=|$)/.exec(value);
-  if (!match) return false;
-  const flagName = match[1].replace(/([a-z0-9])([A-Z])/g, '$1-$2');
-  return SENSITIVE_KEY_PATTERN.test(flagName);
+  const flagMatch = /^--?([^=\s]+)(?:=|$)/.exec(value);
+  if (flagMatch) {
+    const flagName = flagMatch[1].replace(/([a-z0-9])([A-Z])/g, '$1-$2');
+    if (SENSITIVE_KEY_PATTERN.test(flagName)) return true;
+  }
+  const pairMatch = /^([A-Za-z_][A-Za-z0-9._-]*)\s*[:=]/.exec(value);
+  if (pairMatch) {
+    const keyName = pairMatch[1].replace(/([a-z0-9])([A-Z])/g, '$1-$2');
+    if (SENSITIVE_KEY_PATTERN.test(keyName)) return true;
+  }
+  return false;
 }
 
 export function checkLaunchInput({ command, args = [], env }) {
@@ -58,8 +66,10 @@ export function launchEnvironment(spec, host, platform) {
   const normalize = key => platform === 'win32' ? key.toUpperCase() : key;
   const explicit = new Map(Object.entries(constants).map(([key, value]) => [normalize(key), value]));
   for (const key of tracked) {
-    const actual = Object.keys(env).find(name => normalize(name) === key);
-    environment[key] = { present: Boolean(actual && env[actual].trim()), source: explicit.has(key) ? 'explicit' : actual ? 'host' : 'missing' };
+    const candidates = platform !== 'win32' && posixProxyKeys.has(key) ? [key, key.toLowerCase()] : [key];
+    const actual = candidates.map(candidate => Object.keys(env).find(name => normalize(name) === candidate)).find(Boolean);
+    const hasExplicit = candidates.some(candidate => explicit.has(candidate));
+    environment[key] = { present: Boolean(actual && env[actual].trim()), source: hasExplicit ? 'explicit' : actual ? 'host' : 'missing' };
   }
   return { env, environment, explicit };
 }

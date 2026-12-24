@@ -3011,6 +3011,8 @@ function v2PublicAgentSnapshot(agent) {
     auth_status: authStatus,
     auth_methods: Array.isArray(agent.auth_methods) ? agent.auth_methods.map(String) : [],
     source,
+    ...(typeof agent.shim_type === "string" ? { shim_type: agent.shim_type } : {}),
+    ...(typeof agent.signature === "string" ? { signature: agent.signature } : {}),
     launch: agent.launch ?? null,
     error_message: typeof agent.error_message === "string" ? agent.error_message : null,
     ...(typeof agent.error_code === "string" ? { error_code: agent.error_code } : {})
@@ -3589,9 +3591,10 @@ class ConductorCoreV2 {
     }
     if (!spec) throw unavailable('Profile missing.');
     let plan;
+    const resolvedCwd = v2ValidateCwd(cwd);
     try {
       plan = resolveAgentLaunchPlan({ ...spec, source: saved.source ?? 'legacy' }, {
-        cwd: v2ValidateCwd(cwd), base: !saved.source || saved.source === 'direct' ? cwd : process.cwd(),
+        cwd: resolvedCwd, base: !saved.source || saved.source === 'direct' ? resolvedCwd : process.cwd(),
         env: this.#env(), platform: this.#platform()
       });
     } catch (error) {
@@ -4314,6 +4317,7 @@ class ConductorCoreV2 {
     this.#validatePromptForDriver(prompt, driverName);
     const launchPlan = this.#resolveStoredLaunch(record, record.cwd);
     const draft = structuredClone(record);
+    draft.cwd = launchPlan.cwd;
     if (!draft.launch || typeof draft.launch !== "object") {
       draft.launch = { command: "", args: [] };
     }

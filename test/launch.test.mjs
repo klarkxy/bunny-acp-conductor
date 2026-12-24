@@ -380,7 +380,135 @@ test('checkLaunchInput rejects compound credential flag names while allowing nor
 
   assert.doesNotThrow(() => checkLaunchInput({
     command: 'agent',
-    args: ['--acp', '--scenario', 'e2e-multi-turn', '--max-tokens=4096', '--model=gpt-5'],
-    env: { LAUNCH_MARK: 'ok' }
+    args: ['--acp', '--scenario', 'e2e-multi-turn', '--max-tokens=4096', '--model=gpt-5', '--repo', 'ssh://git@github.com/org/repo'],
+    env: { LAUNCH_MARK: 'ok', GIT_REMOTE: 'ssh://git@github.com/org/repo' }
   }));
+
+  for (const args of [
+    ['--header', 'Authorization: Basic dXNlcjpwYXNz'],
+    ['--header', 'Cookie: session=abc123'],
+    ['OPENAI_API_KEY=plain-value'],
+    ['http://token@proxy.local:8080']
+  ]) {
+    assert.throws(
+      () => checkLaunchInput({ command: 'agent', args, env: {} }),
+      { code: 'invalid_params' },
+      `expected rejection for ${JSON.stringify(args)}`
+    );
+  }
+});
+
+test('POSIX lowercase proxy variables are reported in environment diagnostics', () => {
+  const plan = resolveAgentLaunchPlan(
+    { command: process.execPath, args: [] },
+    { cwd: process.cwd(), base: process.cwd(), env: { https_proxy: 'http://127.0.0.1:8080', no_proxy: 'localhost' }, platform: 'linux' }
+  );
+  assert.deepEqual(plan.summary.environment.HTTPS_PROXY, { present: true, source: 'host' });
+  assert.deepEqual(plan.summary.environment.NO_PROXY, { present: true, source: 'host' });
+  assert.deepEqual(plan.summary.environment.HTTP_PROXY, { present: false, source: 'missing' });
+});
+
+caseTest('custom-agents.json refuses corrupt overwrite, honors deletion without cache resurrection, and rejects config profile id conflicts', async ({ start, dir, acp }) => {
+  const request = acp('e2e-multi-turn');
+  const dataDir = join(dir, 'data');
+  const customRegPath = join(dataDir, 'custom-agents.json');
+  const server = await start();
+
+  // Register a custom agent and verify shim_type/signature are exposed in acp_discover_agents.
+  const firstReg = await server.send('discover_agents', {
+    custom_agent: { id: 'reg-one', command: process.execPath, args: request.args }
+  });
+  assert.equal(firstReg.ok, true, JSON.stringify(firstReg));
+  const regAgent = firstReg.agents.find(a => a.id === 'reg-one');
+  assert.equal(typeof regAgent.shim_type, 'string');
+  assert.equal(typeof regAgent.signature, 'string');
+
+  // Deleting reg-one from custom-agents.json must not resurrect it from discovery-cache.json on refresh.
+  writeFileSync(customRegPath, JSON.stringify({ schema_version: 1, updated_at: new Date().toISOString(), agents: [] }));
+  const afterDelete = await server.send('discover_agents', { refresh: true });
+  assert.equal(afterDelete.ok, true, JSON.stringify(afterDelete));
+  assert.equal(afterDelete.agents.some(a => a.id === 'reg-one'), false);
+
+  // Corrupt custom-agents.json must not be overwritten by a subsequent registration.
+  const corruptContent = '{ not-valid-json';
+  writeFileSync(customRegPath, corruptContent);
+  const corruptRes = await server.send('discover_agents', {
+    custom_agent: { id: 'reg-two', command: process.execPath, args: request.args }
+  });
+  assert.equal(corruptRes.ok, false);
+  assert.equal(corruptRes.error.code, 'config_invalid');
+  assert.equal(readFileSync(customRegPath, 'utf8'), corruptContent);
+
+  // Explicit custom_agent conflicting with an existing config.json profile must be rejected.
+  rmSync(customRegPath, { force: true });
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({
+    schemaVersion: 1,
+    profiles: [{
+      profile_id: 'shared-id',
+      display_name: 'Shared Config Profile',
+      command: process.execPath,
+      args: request.args,
+      env_passthrough: [],
+      permission: { default: 'deny', allow: [] }
+    }]
+  }));
+  const conflict = await server.send('discover_agents', {
+    custom_agent: { id: 'shared-id', command: process.execPath, args: request.args }
+  });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.error.code, 'invalid_params');
+  assert.equal(conflict.error.details.reason, 'config_profile_conflict');
+});
+
+caseTest('legacy task without source or cwd resumes with resolved cwd and persists launch summary', async ({ start, dir, acp }) => {
+  const request = acp('e2e-multi-turn');
+  const tasksDir = join(dir, 'data', 'tasks');
+  mkdirSync(tasksDir, { recursive: true });
+  writeFileSync(join(tasksDir, 'task_legacy_nocwd.json'), JSON.stringify({
+    schema_version: 2,
+    task_id: 'task_legacy_nocwd',
+    agent_id: 'node',
+    profile_id: 'node',
+    driver: 'acp',
+    launch: { command: process.execPath, args: request.args },
+    external_session_id: 'sess-legacy-nocwd',
+    lifecycle_state: 'completed',
+    permission_mode: 'workspace-write',
+    model: null,
+    mode: null,
+    forced_cancel: false,
+    metadata: { bunny_item_id: null, bunny_task_id: null },
+    active_child: null,
+    active_turn_id: null,
+    latest_turn_id: 'turn_1',
+    last_error: null,
+    created_at: '2026-12-20T00:00:00.000Z',
+    updated_at: '2026-12-20T00:00:01.000Z',
+    turns: [{
+      turn_id: 'turn_1',
+      turn_index: 1,
+      prompt: 'one',
+      state: 'completed',
+      stop_reason: 'end_turn',
+      output_text: 'ok',
+      tool_calls_summary: [],
+      usage: null,
+      error: null,
+      diagnostics: null,
+      forced_cancel: false,
+      started_at: '2026-12-20T00:00:00.000Z',
+      completed_at: '2026-12-20T00:00:01.000Z'
+    }]
+  }));
+
+  const server = await start();
+  const resumed = await server.dispatch({ task_id: 'task_legacy_nocwd', prompt: 'two', wait_ms: 8000 });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal(resumed.state, 'completed');
+  assert.equal(resumed.cwd, realpathSync(dir));
+  assert.ok(resumed.launch?.environment);
+
+  const inspected = await server.send('inspect', { task_id: 'task_legacy_nocwd' });
+  assert.equal(inspected.ok, true, JSON.stringify(inspected));
+  assert.ok(inspected.task.launch.summary?.environment, 'legacy launch.summary should persist and appear in inspect');
 });

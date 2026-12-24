@@ -180,20 +180,31 @@ function readCustomAgentsFile(customAgentsPath) {
   let text;
   try {
     text = fs.readFileSync(customAgentsPath, "utf8");
-  } catch {
-    return [];
+  } catch (error) {
+    if (error && error.code === "ENOENT") {
+      return { ok: true, exists: false, agents: [] };
+    }
+    return { ok: false, exists: true, reason: `Cannot read custom-agents.json (${error?.code ?? "read_error"}).` };
   }
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
   let parsed;
   try {
     parsed = JSON.parse(text);
-  } catch {
-    return [];
+  } catch (error) {
+    return { ok: false, exists: true, reason: `Invalid JSON in custom-agents.json: ${error.message}` };
   }
   if (!isPlainObject(parsed) || parsed.schema_version !== CUSTOM_AGENTS_SCHEMA_VERSION || !Array.isArray(parsed.agents)) {
-    return [];
+    return {
+      ok: false,
+      exists: true,
+      reason: `Unsupported or invalid custom-agents.json schema (expected schema_version ${CUSTOM_AGENTS_SCHEMA_VERSION}).`
+    };
   }
-  return parsed.agents.map(normalizePersistedCustomSpec).filter((agent) => agent !== null);
+  return {
+    ok: true,
+    exists: true,
+    agents: parsed.agents.map(normalizePersistedCustomSpec).filter((agent) => agent !== null)
+  };
 }
 
 function writeJsonAtomically(targetPath, tempPrefix, payload) {
@@ -242,7 +253,15 @@ function serializePersistedCustomSpec(spec) {
 }
 
 function saveCustomAgentRegistration(customAgentsPath, spec) {
-  const existing = readCustomAgentsFile(customAgentsPath).filter((entry) => entry.id !== spec.id);
+  const loaded = readCustomAgentsFile(customAgentsPath);
+  if (!loaded.ok) {
+    process.stderr.write(`[bunny-acp-conductor] refusing to overwrite corrupt/unsupported ${path.basename(customAgentsPath)}: ${loaded.reason}\n`);
+    throw createError("config_invalid", `Cannot save custom agent registration: ${loaded.reason}`, {
+      retryable: false,
+      details: { reason: "custom_agents_invalid", path: customAgentsPath }
+    });
+  }
+  const existing = loaded.agents.filter((entry) => entry.id !== spec.id);
   const agents = [...existing, spec].map(serializePersistedCustomSpec);
   writeJsonAtomically(customAgentsPath, ".custom-agents", {
     schema_version: CUSTOM_AGENTS_SCHEMA_VERSION,
@@ -253,10 +272,16 @@ function saveCustomAgentRegistration(customAgentsPath, spec) {
 
 function loadPersistedCustomSpecs(dataDir) {
   const paths = getDataPaths(dataDir);
-  const byId = new Map();
-  for (const spec of readCustomAgentsFile(paths.customAgents)) {
-    byId.set(spec.id, spec);
+  const loaded = readCustomAgentsFile(paths.customAgents);
+  if (!loaded.ok) {
+    process.stderr.write(`[bunny-acp-conductor] skipping corrupt/unsupported ${path.basename(paths.customAgents)}: ${loaded.reason}\n`);
+    return [];
   }
+  if (loaded.exists) {
+    return loaded.agents;
+  }
+  // Legacy fallback: only when custom-agents.json does not exist yet.
+  const byId = new Map();
   const cached = readCacheFile(paths.discoveryCache);
   if (cached) {
     for (const agent of cached.agents) {
@@ -311,6 +336,13 @@ function buildCandidateSpecs({ dataDir, configPath, customSpec }) {
   }
 
   if (customSpec !== null && customSpec !== undefined) {
+    if (loaded.profiles && Object.prototype.hasOwnProperty.call(loaded.profiles, customSpec.id)) {
+      throw createError(
+        "invalid_params",
+        `customAgent.id "${customSpec.id}" conflicts with a profile in config.json. Use a distinct id or update config.json.`,
+        { retryable: false, details: { agent_id: customSpec.id, reason: "config_profile_conflict" } }
+      );
+    }
     upsert({ ...customSpec, explicitCustom: true });
   }
   return specs;

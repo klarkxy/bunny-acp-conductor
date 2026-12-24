@@ -41,15 +41,17 @@ export const PROFILE_DEFAULTS = Object.freeze({
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 const INTERNAL_ENV_KEY_PATTERN = /^(BUNNY_ACP_|MINIMAX_|NODE_TEST_)/i;
-export const SENSITIVE_KEY_PATTERN = /(?:^|[._-])(?:api[._-]?key|apikey|token|secret|passwd|password|passphrase|credential|credentials|authorization|private[._-]?key|access[._-]?key|client[._-]?secret)(?:$|[._-])/i;
+export const SENSITIVE_KEY_PATTERN = /(?:^|[._-])(?:api[._-]?key|apikey|token|secret|passwd|password|passphrase|cookie|credential|credentials|authorization|private[._-]?key|access[._-]?key|client[._-]?secret)(?:$|[._-])/i;
 const SENSITIVE_VALUE_PATTERNS = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\bBearer\s+[A-Za-z0-9._~+/-]{8,}/,
+  /\bBasic\s+[A-Za-z0-9+/=]{6,}/,
+  /^\s*(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie)\s*:/i,
   /\bsk-[A-Za-z0-9_-]{8,}/,
   /\bgh[pousr]_[A-Za-z0-9]{20,}/,
   /\bgithub_pat_[A-Za-z0-9_]{20,}/,
   /\bAKIA[0-9A-Z]{16}\b/,
-  /[a-z][a-z0-9+.-]*:\/\/[^/\s@]*@/i
+  /(?:https?|socks[45]h?):\/\/[^/\s@]+@|[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i
 ];
 
 export function isAbsolutePath(value) {

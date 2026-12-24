@@ -65,9 +65,9 @@ function normalizeLaunch(launch) {
       source: launch.source,
       driver: launch.driver,
       signature: launch.signature,
-      cwd_source: launch.cwd_source,
-      summary: launch.summary
+      cwd_source: launch.cwd_source
     } : {}),
+    ...(isPlainObject(launch.summary) ? { summary: launch.summary } : {}),
     command: typeof launch.command === "string" ? launch.command : "",
     args: Array.isArray(launch.args) ? launch.args.map((arg) => String(arg)) : []
   };
