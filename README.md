@@ -55,7 +55,7 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 
 黑盒测试通过 stdio 启动 `server.mjs`，完成 MCP 握手后派发本地模拟 Agent。每例独占临时任务库，同一用例中的两个服务共享该库。无需登录或模型账号。
 
-首轮、#43 双实例归属、#44 跨实例快照、#45 幂等、#49 Codex 重试与 #50 回放回归已进入默认套件。其余回归用 `npm run test:regressions` 执行（保留原 Codex 重试入口），表中保留未迁入用例在 `f2a55f3` 上的 Windows Node 26.10.0 基线。修复对应问题时，将该用例移入默认套件并更新下表。
+首轮、#43 双实例归属、#44 跨实例快照、#45 幂等、#46 鉴权、#49 Codex 重试与 #50 回放回归均已进入默认套件（原 #46 与 #49 回归入口保留在 `npm run test:regressions` 中）。
 
 | 用例 | 单独运行 | 实测 |
 | --- | --- | --- |
@@ -63,10 +63,14 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 | ACP 双实例 #43 | `node --test --test-name-pattern=acp-owner test/dispatch-owner.test.mjs` | 通过，第二读者只读查询不干扰原服务 |
 | Codex 双实例 #43 | `node --test --test-name-pattern=codex-owner test/dispatch-owner.test.mjs` | 通过，第二读者只读查询不干扰原服务 |
 | 旧快照 #44 | `node --test --test-name-pattern=snapshot test/dispatch-snapshot.test.mjs` | 通过，提前打开的读者刷新并读到相同终态、turn_id、正文与分页 |
-| 鉴权 #46 | `node --test --test-name-pattern=auth test/dispatch.regression.mjs` | 失败，建会话失败后 prompt_delivered 为 true |
+| 鉴权 #46 | `node --test --test-name-pattern=auth test/dispatch.regression.mjs` | 通过，建会话鉴权失败时 prompt_delivered 为 false |
 | 回放 #50 | `node --test --test-name-pattern=history test/dispatch.test.mjs` | 通过，续派回答只含本轮正文 |
 | 幂等 #45 | `node --test --test-name-pattern=idempotency test/dispatch.test.mjs` | 通过，同键并发仅创建一个任务 |
 | Codex 重试 #49 | `node --test test/dispatch-retry.test.mjs test/dispatch-codex.test.mjs` | 通过，单次执行返回 completed、recovered 和一条脱敏告警 |
+
+运行 `node --test test/dispatch-delivery.test.mjs` 检查派发阶段、审批等待、断连和 CLI 退出诊断。派发和审批响应顶层、查询的 `task` 与历史列表提供 `phase`、`last_activity_at`、`silent_for_ms` 和 `elapsed_ms`。终态将这些字段保存在该轮 `diagnostics`。
+
+`diagnostics.prompt_delivered` 为 `false` 表示确定未发出，为 `"unknown"` 表示缺少确认，为 `true` 表示已收到本轮 ACP 成功响应或 Codex 的 `turn.started`。送达不明时先检查工作区，避免重复执行。
 
 ### 直接运行 MCP Server
 

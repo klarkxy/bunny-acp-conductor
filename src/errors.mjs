@@ -26,6 +26,7 @@ export const ERROR_CODES = Object.freeze({
   CREATE_RETRY_NOT_ALLOWED: "create_retry_not_allowed",
   CONDUCTOR_INSTANCE_LOCKED: "conductor_instance_locked",
   RESULT_NOT_READY: "result_not_ready",
+  TASK_PERSIST_FAILED: "task_persist_failed",
   NOT_IMPLEMENTED: "not_implemented",
   INTERNAL_ERROR: "internal_error"
 });
@@ -58,6 +59,7 @@ export const RETRYABLE_BY_CODE = Object.freeze({
   create_retry_not_allowed: false,
   conductor_instance_locked: true,
   result_not_ready: true,
+  task_persist_failed: false,
   not_implemented: false,
   internal_error: false
 });

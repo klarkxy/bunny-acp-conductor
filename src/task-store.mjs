@@ -127,12 +127,36 @@ function deriveHydratedReason(state, diagnostics) {
   return null;
 }
 
-function hydrateTurn(raw, index, taskId, externalSessionId) {
+function hydrateTurn(raw, index, taskId, externalSessionId, requireDeliveryEvidence) {
   const state = typeof raw.state === "string" ? raw.state : "starting";
   const phase = phaseFromState(state);
-  const diagnostics = isPlainObject(raw.diagnostics) ? clone(raw.diagnostics) : null;
+  let diagnostics = isPlainObject(raw.diagnostics) ? clone(raw.diagnostics) : null;
   const forcedCancelFlag = raw.forced_cancel === true;
-  const promptDelivered = deriveHydratedPromptDelivered(state, forcedCancelFlag, diagnostics);
+  // Legacy tools freeze their own results. The five-tool runtime used to infer delivery from state.
+  if (requireDeliveryEvidence) {
+    if (diagnostics) {
+      if (diagnostics.prompt_delivered !== false &&
+          !(diagnostics.prompt_delivered === true && ["turn.started", "session/prompt.result"].includes(diagnostics.delivery_evidence))) {
+        diagnostics.prompt_delivered = "unknown";
+      }
+      diagnostics.retry_safe = diagnostics.prompt_delivered === false;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "phase")) diagnostics.phase = null;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "last_activity_at")) diagnostics.last_activity_at = null;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "silent_for_ms")) diagnostics.silent_for_ms = null;
+      if (!Object.prototype.hasOwnProperty.call(diagnostics, "elapsed_ms")) diagnostics.elapsed_ms = null;
+    } else {
+      diagnostics = {
+        phase: null,
+        last_activity_at: null,
+        silent_for_ms: null,
+        elapsed_ms: null,
+        prompt_delivered: "unknown",
+        retry_safe: false
+      };
+    }
+  }
+  const promptDelivered = requireDeliveryEvidence ? diagnostics?.prompt_delivered ?? "unknown"
+    : deriveHydratedPromptDelivered(state, forcedCancelFlag, diagnostics);
   const turnIndex = Number.isInteger(raw.turn_index) ? raw.turn_index : index + 1;
   return {
     turn_id: raw.turn_id,
@@ -423,6 +447,7 @@ export class TaskStore {
   #probe;
   #stderr;
   #recoverOnOpen;
+  #requireDeliveryEvidence;
   #tasks = new Map();
   #turnIndex = new Map();
   #eventMeta = new Map();
@@ -439,6 +464,7 @@ export class TaskStore {
     logger = null,
     processProbe = null,
     stderr = process.stderr,
+    requireDeliveryEvidence = false,
     recoverOnOpen = true
   } = {}) {
     this.#paths = paths ?? getDataPaths(dataDir);
@@ -453,6 +479,7 @@ export class TaskStore {
       process_started_at: hasCustomOwnStart ? this.#readOwnStartTime() : null
     };
     this.#stderr = stderr && typeof stderr.write === "function" ? stderr : process.stderr;
+    this.#requireDeliveryEvidence = requireDeliveryEvidence;
     this.#recoverOnOpen = recoverOnOpen !== false;
   }
 
@@ -674,7 +701,7 @@ export class TaskStore {
     const externalSessionId = normalizeOptionalText(raw.external_session_id);
     const turns = raw.turns
       .filter((turn) => isPlainObject(turn) && typeof turn.turn_id === "string")
-      .map((turn, index) => hydrateTurn(turn, index, raw.task_id, externalSessionId));
+      .map((turn, index) => hydrateTurn(turn, index, raw.task_id, externalSessionId, this.#requireDeliveryEvidence));
     const latest = turns.length > 0 ? turns[turns.length - 1] : null;
     const lifecycle = typeof raw.lifecycle_state === "string" && (
       TERMINAL_LIFECYCLE_STATES.has(raw.lifecycle_state) || ACTIVE_LIFECYCLE_STATES.has(raw.lifecycle_state)
@@ -1401,7 +1428,6 @@ export class TaskStore {
         }
         continue;
       }
-
       if (this.#recoveringTasks.has(taskId)) continue;
       this.#recoveringTasks.add(taskId);
       let recoveryFinished = false;
@@ -1464,8 +1490,22 @@ export class TaskStore {
           turn.completed_at = timestamp;
           turn.diagnostics = {
             ...(isPlainObject(turn.diagnostics) ? turn.diagnostics : {}),
-            interrupted_reason: "host_restarted"
+            interrupted_reason: "host_restarted",
+            ...(this.#requireDeliveryEvidence
+              ? {
+                  prompt_delivered: turn.diagnostics?.prompt_delivered === false
+                    ? false
+                    : (turn.diagnostics?.prompt_delivered === true &&
+                        ["turn.started", "session/prompt.result"].includes(turn.diagnostics?.delivery_evidence)
+                      ? true
+                      : "unknown"),
+                  retry_safe: turn.diagnostics?.prompt_delivered === false
+                }
+              : {})
           };
+          if (this.#requireDeliveryEvidence) {
+            turn.prompt_delivered = turn.diagnostics.prompt_delivered;
+          }
           interruptedTurnIds.push(turn.turn_id);
           lastTurnReason = legacyReason;
         }

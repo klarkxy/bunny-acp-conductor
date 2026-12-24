@@ -170,7 +170,7 @@
 
 | 字段 | 说明 |
 | - | - |
-| `timed_out` | 等待到期且未发生目标变化时为 `true`。外部只读任务在 `wait_ms > 0` 时按剩余预算异步退避重读磁盘，状态或修订号变化、进入终态或确认原 owner 退出时提前返回。 |
+| `timed_out` | 等待到期且未发生目标变化时为 `true`。外部只读任务在 `wait_ms > 0` 时按剩余预算异步退避重读磁盘，状态、轮次或拥有者变化、进入终态或确认原 owner 退出时提前返回。 |
 | `task` | `TaskSummary`，字段见下表，并附运行期生成的 `snapshot_source`（`"local"` 表示本地运行快照，`"disk"` 表示磁盘快照，不写入任务文件）。 |
 | `pending_permissions` | 始终返回；无挂起时为 `[]`。**注意**：当 `task.snapshot_source === "disk"` 时，挂起审批仅存在于拥有者内存，因此 `pending_permissions: []` 不代表无需审批；应结合 `task.state === "waiting_permission"` 判断并回到拥有者实例处理。 |
 | `events` | 仅 `include_events: true` 时出现：`{ events: [{ cursor, turn_id, seq, kind, replay, late, payload, created_at }], next_cursor, has_more }`。当 `task.snapshot_source === "disk"` 时，外部实例内存中没有该任务的流式事件，返回空页且 `next_cursor` 保持 `after_cursor`。`replay: true` 表示 `session/load` 恢复历史回放，`late: true` 表示真实 `session/prompt` 窗口外的更新（此时 `turn_id` 为 `null`）；正文、工具摘要、usage 与活跃时间戳只统计本轮且 `replay === false && late === false` 的事件。 |
