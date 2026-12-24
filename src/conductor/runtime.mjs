@@ -4032,7 +4032,10 @@ class ConductorCoreV2 {
         }
         if (run.method) errorPlain.details.method = run.method;
         if (errorPlain.code === "process_exited") errorPlain.code = "agent_process_exited";
-        if (terminalState === "cancelled" && errorPlain.details?.reason === "cancelled_before_write") {
+        if (terminalState === "cancelled" && (
+          errorPlain.details?.reason === "cancelled_before_write" ||
+          (run.cancelRequested && run.turn.prompt_delivered === false && errorPlain.code === "agent_process_exited")
+        )) {
           errorPlain = null;
         } else if (
           !run.cancelRequested &&
