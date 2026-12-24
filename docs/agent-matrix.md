@@ -7,7 +7,7 @@
 - v2 默认不需要静态 `config.json`：`acp_discover_agents` 自动探测本机内置 CLI，`acp_dispatch` 按 `agent_id` 或直接 `command` + `args` 派发，`acp_inspect` 检查状态与结果，`acp_respond_permission` 处理 `on-request` 挂起审批，`acp_cancel` 取消任务并结算挂起请求。
 - 标准 ACP 轨道由 `AcpDriver` 接入 `opencode`、`claude-agent-acp`、`gemini`、`kimi`；非标轨道由 `CodexDriver` 适配 Codex CLI 的非交互 `codex exec --json`。
 - Windows 上 npm / pnpm / yarn 生成的 `.cmd` shim 由可执行解析器识别并解包为“当前 Node.js 进程直接启动目标脚本”，无需再手工指向包内原生可执行文件；通用 `.cmd` / `.bat` 通过转义后的 `cmd.exe` 包装启动，`.ps1` 通过 PowerShell 启动。
-- `scripts/run-agent-matrix.mjs` 已迁移到 v2 五工具契约与零配置自动发现：未安装或探测不可用的 CLI 标记为 `skipped`，已安装但登录态缺失的 CLI 标记为 `auth_required`，不会误报脚本崩溃，也不代替用户登录。
+- `scripts/run-agent-matrix.mjs` 与纯判定模块 `scripts/agent-matrix-eval.mjs` 已升级为 v2.1 分场景判定与严格模式：按 `discovery`、`create`、`idempotency`、`follow_up`、`restore`、`cancel`、`permission`、`cleanup` 分别输出 `passed` / `failed` / `skipped` / `auth_required` / `unsupported` 与可辨分类，支持进程内 `runtime` 与真实 stdio MCP 服务（`--stdio`）双模式，阻止会话换号、空输出、漏记上下文、审批超时、取消未确认或残留进程被误判为通过。
 - 首轮真实 Agent 联调（2026-12-19，v1 工具面）的事实仍可作为 v2 兼容背景参考：OpenCode 1.19.0 与 Claude Agent ACP 0.85.1 通过当时的规定场景；Gemini CLI 0.68.0 与 Kimi Code CLI 2.4.1 在 `session/new` 返回认证要求，映射为 `auth_required`。本次文档与脚本升级没有重新执行真实 CLI 联调，详见下文“已实测背景”。
 
 ## 双轨支持矩阵
@@ -42,44 +42,49 @@ Windows 搜索顺序按 `PATH`（或 `Path`）分割，扩展名不区分大小�
 
 ## 联调脚本 `scripts/run-agent-matrix.mjs`
 
-脚本只依赖本机已安装的 CLI 与仓库运行时，不安装插件、不修改 MiniMax Code 配置、不创建 release/tag，也不代替用户登录。
+脚本只依赖本机已安装的 CLI 与仓库运行时，不安装插件、不修改 MiniMax Code 配置、不创建 release/tag，也不代替用户登录。默认 CI 只通过假 CLI 夹具验证脚本逻辑，禁止使用真实账号或发起远程付费调用。
 
 ### 运行方式
 
 ```powershell
 node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json
-node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --only opencode,codex
-node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --cwd <工作区父目录> --timeout-ms 90000
+node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --only opencode,codex --stdio --strict
+node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --require opencode,codex --cwd <工作区父目录> --timeout-ms 90000
 ```
 
-- `--out` 必填，写入结构化 JSON 报告。
-- `--only` 可选，逗号分隔的 `agent_id` 过滤列表；未发现的 ID 也会以 `skipped`（`not_discovered`）写入报告。
-- `--cwd` 可选，指定工作区父目录；脚本仍为每个 Agent 在临时根目录下创建独立 `workspaces/<agent_id>/`。
+- `--out` 必填，写入结构化 JSON 报告（即使初始化或发现阶段失败仍会落盘报告并清理临时目录）。
+- `--only` 可选，逗号分隔的 `agent_id` 过滤列表；未发现的 ID 会以 `skipped`（`classification: "not_installed"`）写入报告。
+- `--require` 可选，逗号分隔的必选目标列表；任一必选目标未达到 `passed` 即令总体 `failed` 且退出码为 `1`。
+- `--cwd` 可选，指定临时工作区父目录；脚本为每个目标创建独立的 `targets/<agent_id>/workspace/` 与 `targets/<agent_id>/data/`，互不串库。
 - `--timeout-ms` 可选，默认 `90000`，控制每个任务等待终态或审批的总窗口。
+- `--transport <runtime|stdio>`（或 `--stdio` 简写）：默认 `runtime`（进程内 `createConductorRuntime`）；`stdio` 启动真实 `node server.mjs` 通过 MCP JSON-RPC stdio 调用五工具并记录服务 PID。
+- `--strict`：严格模式；全部跳过、未产生任何 `passed` 目标或缺少必选目标时判定总体 `failed` 并返回退出码 `1`。
+- `--config <config.json>`：可选配置文件路径，会被复制到发现与各目标独立临时数据目录中（用于本地假 CLI 联调验证，报告不保留原始路径）。
 
-### 执行链路
+### 分场景判定与执行链路
 
-1. 启动一个临时数据目录上的 `ConductorRuntime`，调用 `acp_discover_agents({ refresh: true })` 枚举内置与可选配置中的 CLI。
-2. 对每个已安装且可用的 Agent：
-   - `lifecycle`：`acp_dispatch` 以 `agent_id` 新建任务并等待终态；`acp_inspect` 读取任务摘要、事件与结果；用相同 `metadata.idempotency_key` 再派发验证同任务命中；`acp_inspect({ list_history: true })` 验证历史；再以 `task_id` 调 `acp_dispatch` 做第二轮续派并检查 `external_session_id` 保持一致。
-   - `restore`：关闭并重新打开同一数据目录上的 runtime（模拟宿主重启后的任务记录恢复），再以 `task_id` 续派观察 `session/load`（ACP）或 `resume <thread_id>`（Codex）是否恢复同一外部会话。
-   - `cancel`：派发长文本任务后调用 `acp_cancel`，记录受理状态、是否已经终态、最终终态与 `forced_cancel`。
-   - `permission`：ACP Agent 使用 `permission_mode: "on-request"` 派发需要 shell 工具的短任务；若进入 `waiting_permission`，读取 `pending_permissions` 并通过 `acp_respond_permission` 下发决定（首条 `allow_once`，后续 `reject_once`），随后用 `acp_inspect` 跟踪终态。Codex 使用 `on-request` 派发纯文本任务，验证 `diagnostics.permission_mode_fallback`、挂起数为 0，并验证 `acp_respond_permission` 返回 `permission_request_not_found`。
-3. 未安装或探测不可用的条目直接写入 `status: "skipped"` 与 `skip_reason`；派发任务终态错误为 `auth_required` 的 Agent 写入 `status: "auth_required"`，不继续场景且不误报崩溃。
-4. 结束前关闭 runtime、记录受管进程计数、删除临时数据目录与工作区。报告中的路径经 home/临时目录替换，错误与预览经脱敏并限长；不保存 token、凭据或原始日志。
+1. `discovery`：在独立 `discovery-data/` 调用 `acp_discover_agents({ refresh: true })`。未安装记 `skipped`（`not_installed`），环境阻断记 `skipped`（`env_blocked`），认证缺失记 `auth_required`，已安装但探针/初始化失败记 `failed`（`case_failed`）。
+2. `create`：为每个目标生成随机 `createNonce` 与 `memoryToken`，验证终态 `completed`、`result.final === true`、非空 `external_session_id`、非空正文同时包含两个标记，且任务出现在 `acp_inspect({ list_history: true })`。
+3. `idempotency`：使用相同 `metadata.idempotency_key` 重放派发，验证命中原 `task_id` 与原 `turn_id`。
+4. `follow_up`：在同任务续派，prompt 只包含新随机 `followNonce`（**不含** `memoryToken`），要求同时满足 `completed`、`same_external_session === true`、`turn_changed === true` 且正文包含 `followNonce` 与首轮 `memoryToken`。
+5. `restore`：关闭当前 runtime / stdio 服务后，仅复用该目标的 `data/` 重新启动新服务实例，记录新服务 PID，再续派并要求回忆首轮 `memoryToken`、保持原 `external_session_id` 且轮次递增。
+6. `cancel`：派发长文本任务后调用 `acp_cancel`，验证 `accepted === true`、未超时且终态确认为 `cancelled`（忽略取消直接完成、提前终态或 `unknown` 均判 `failed`）。
+7. `permission`：
+   - 标准 ACP Agent：使用 `permission_mode: "on-request"` 派发需要 shell 工具的短任务；若触发审批则响应 `allow_once`（后续 `reject_once`）并验证完成、无残留挂起项与无超时（通过记 `passed`，超时或响应失败记 `failed`）；未触发审批且能力表未强制要求时记 `skipped`（`permission_not_triggered`），与无能力/失败清晰区分。
+   - Codex（及无交互审批能力目标）：验证 `on-request` 降级诊断 `permission_mode_fallback`、挂起数为 0，且 `acp_respond_permission` 必须返回 `permission_request_not_found`（预期报错却成功记 `failed`）；降级全部验证通过时记为 **`unsupported`**（`codex_on_request_fallback`），**不计作审批 `passed`**。
+8. `cleanup`：关闭服务（`stdio` 模式检查服务退出码与存活状态，`runtime` 模式检查 `getTrackedProcessCount()`），核查观测到的子进程 PID 无残留，并删除临时目录；任一清理异常均记 `cleanup=failed` 并令总体失败。
 
-### 报告结构
+### 报告结构与退出码
 
 | 字段 | 说明 |
 | - | - |
-| `schemaVersion`、`startedAt`、`finishedAt`、`node`、`platform` | 报告元数据。 |
-| `options` | 本次运行的 `timeoutMs` 与 `only` 过滤。 |
-| `discovery` | `discovered_at`、`from_cache`、`available_ids` 与脱敏后的 Agent 列表（不含本机绝对路径）。 |
-| `summary` | `discovered`、`passed`、`skipped`、`auth_required`、`failed` 计数。 |
-| `agents[]` | 每个 Agent 的 `id`、`name`、`driver`、`source`、`installed`、`available`、`version`、`auth_status`、`status`（`passed` / `skipped` / `auth_required` / `failed`）、`skipped`、`skip_reason`、`auth_required`、`scenarios` 与 `error`。 |
-| `tracked_processes_after_close`、`cleanup` | 关闭 runtime 后的受管进程计数与临时目录清理结果。 |
-
-`status: "passed"` 表示 `lifecycle` 的创建与二轮续派都到达 `completed`；其他场景的详细观察仍记录在 `scenarios` 中供排查。
+| `schemaVersion`、`startedAt`、`finishedAt`、`duration_ms`、`node`、`platform`、`transport` | 报告元数据（当前 `schemaVersion: 3`）。 |
+| `options` | 本次运行的 `timeoutMs`、`only`、`require`、`strict` 与 `transport`。 |
+| `discovery` | `server_pid`、`discovered_at`、`duration_ms`、`from_cache`、`available_ids` 与脱敏后的 Agent 列表。 |
+| `summary` | `discovered`、`passed`、`failed`、`skipped`、`auth_required`、`unsupported` 计数。 |
+| `overall` | `{ status, exit_code, reason, strict, failed_targets, missing_required_targets, cleanup_failed, duration_ms }`；任一必测场景失败、清理失败、缺必选目标或严格模式下无已验证目标均令 `status: "failed"`、`exit_code: 1`。 |
+| `agents[]` | 每个目标的 `id`、`driver`、`capabilities`、`server_pids`、`status`、`classification`、`reason`、`failed_scenarios`、`duration_ms` 与按场景组织的 `scenarios.{discovery,create,idempotency,follow_up,restore,cancel,permission,cleanup}`（含 `status`、`classification`、`phase`、`duration_ms`、`failed_checks`、`diagnostics`）。 |
+| `tracked_processes_after_close`、`residual_processes`、`cleanup` | 全局清理核查结果；报告经路径、凭据脱敏且不包含完整 prompt 或原始环境变量。 |
 
 ## 已实测背景（2026-12-19，v1 工具面）
 
