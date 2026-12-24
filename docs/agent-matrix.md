@@ -98,25 +98,27 @@ node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --require ope
 node scripts/run-agent-matrix.mjs --transport stdio --only opencode,claude-agent-acp,gemini,kimi,codex --timeout-ms 90000 --out <临时报告路径>\matrix-stdio-results.json
 ```
 
-总耗时 `164.8s`（发现耗时 `12.2s`），5 款 CLI 均完成协议探测（`protocol_ready: true`），全部目标退出后**残留进程数为 `0`**、临时目录已删除。逐目标结论如下：
+运行窗口 `startedAt: 2026-12-24T22:28:37.479Z` 至 `finishedAt: 2026-12-24T22:31:22.306Z`，总耗时 `164.8s`（全局共享发现阶段耗时 `12.2s`）；报告顶层汇总 `summary: { discovered: 5, passed: 3, failed: 1, skipped: 0, auth_required: 1, unsupported: 0 }`、`overall: { status: "failed", reason: "target_scenarios_failed", exit_code: 1, failed_targets: ["claude-agent-acp"], cleanup_failed: false }`（命令退出码为 `1`）。5 款 CLI 均完成协议探测（`protocol_ready: true`），全部目标退出后**残留进程数为 `0`**、临时目录已删除。
 
-| `agent_id` | 驱动 | 实测版本 | 总体判定 | 分类 | 耗时 | 逐场景结果与脱敏诊断 |
+注：下表 `耗时` 对应报告 `record.duration_ms`（不含共享发现耗时 `12.2s`，包含目标内两次 `server.mjs` 启停、`cleanup` 以及完整执行轮次的 `permission` 场景耗时；即使 `permission` 最终被判为 `skipped` 或 `unsupported`，脚本仍真实派发并执行了一轮以核验触发/降级行为）。`classification` 列为脚本原始枚举值，人工归因单列在明细中说明。
+
+| `agent_id` | 驱动 | 实测版本 | `status` | `classification` | 耗时 | 逐场景结果与脱敏诊断 |
 | - | - | - | - | - | - | - |
-| `opencode` | `acp` | `1.19.6` | **passed** | `verified`（已验证） | `60.0s` | `discovery` ✅、`create` ✅（`16.8s`，双随机标记命中）、`idempotency` ✅（`1ms`）、`follow_up` ✅（`12.8s`，同会话召回首轮记忆标记）、`restore` ✅（`13.7s`，重启新 `server.mjs` 后同会话召回）、`cancel` ✅（`2.2s`，`forced_cancel: false`）、`permission` `skipped`（`permission_not_triggered`，Agent 直接完成未发起权限请求）、`cleanup` ✅（0 残留，退出码 0）。 |
-| `kimi` | `acp` | `2.4.1` | **passed** | `verified`（已验证） | `17.8s` | `discovery` ✅、`create` ✅（`5.4s`，双随机标记命中）、`idempotency` ✅（`1ms`）、`follow_up` ✅（`3.0s`，同会话召回）、`restore` ✅（`3.4s`，重启新 `server.mjs` 后同会话召回）、`cancel` ✅（`1.2s`，`forced_cancel: false`）、`permission` `skipped`（`permission_not_triggered`）、`cleanup` ✅（0 残留，退出码 0）。 |
-| `codex` | `codex` | `codex-cli 0.179.0` | **passed** | `verified`（已验证） | `50.6s` | `discovery` ✅、`create` ✅（`14.3s`，双随机标记命中）、`idempotency` ✅（`1ms`）、`follow_up` ✅（`11.4s`，同 `thread_id` 召回）、`restore` ✅（`12.1s`，重启新 `server.mjs` 后同 `thread_id` 召回）、`cancel` ✅（`0.6s`，`forced_cancel: false`）、`permission` `unsupported`（`codex_on_request_fallback` 已核验：降级 `workspace-write` 且 `acp_respond_permission` 返回 `permission_request_not_found`）、`cleanup` ✅（0 残留，退出码 0）。 |
-| `gemini` | `acp` | `0.74.1` | **auth_required** | 环境受阻（0 产品缺陷） | `14.5s` | `discovery` ✅（`protocol_ready: true`）、`create` 返回 `auth_required`（`14.3s`，`session/new` 阶段 JSON-RPC `-32000`，`prompt_delivered: false`，上游返回个人版客户端停止支持提示），后续场景按前置规则跳过、`cleanup` ✅（0 残留，退出码 0）。 |
-| `claude-agent-acp` | `acp` | `0.85.1` | **failed**（环境配置受阻） | 环境受阻（0 产品缺陷） | `9.6s` | `discovery` ✅（`protocol_ready: true`）、`session/new` 成功、`cancel` ✅（`1.1s`，`forced_cancel: false`）、`cleanup` ✅（0 残留，退出码 0）；`create`（`5.3s`）与 `permission`（`2.9s`）在 `session/prompt` 返回 JSON-RPC `-32603`（`agent_error`），原因为测试机本机 Claude CLI 默认配置的自定义模型（`<redacted-local-model>`）不被上游服务端接受，按验收规则未擅自改写用户本机配置。 |
+| `opencode` | `acp` | `1.19.6` | **passed** | `verified` | `60.0s` | `discovery` ✅、`create` ✅（`16.8s`，双随机标记命中）、`idempotency` ✅（`1ms`）、`follow_up` ✅（`12.8s`，同会话召回首轮记忆标记）、`restore` ✅（`13.7s`，重启新 `server.mjs` 后同会话召回）、`cancel` ✅（`2.2s`，`forced_cancel: false`）、`permission` `skipped`（`14.0s`，`permission_not_triggered`，Agent 直接完成未发起权限请求）、`cleanup` ✅（`18ms`，0 残留，退出码 0）。 |
+| `kimi` | `acp` | `2.4.1` | **passed** | `verified` | `17.8s` | `discovery` ✅、`create` ✅（`5.4s`，双随机标记命中）、`idempotency` ✅（`1ms`）、`follow_up` ✅（`3.0s`，同会话召回）、`restore` ✅（`3.4s`，重启新 `server.mjs` 后同会话召回）、`cancel` ✅（`1.2s`，`forced_cancel: false`）、`permission` `skipped`（`4.4s`，`permission_not_triggered`）、`cleanup` ✅（`19ms`，0 残留，退出码 0）。 |
+| `codex` | `codex` | `codex-cli 0.179.0` | **passed** | `verified` | `50.6s` | `discovery` ✅、`create` ✅（`14.3s`，双随机标记命中）、`idempotency` ✅（`1ms`）、`follow_up` ✅（`11.4s`，同 `thread_id` 召回）、`restore` ✅（`12.1s`，重启新 `server.mjs` 后同 `thread_id` 召回）、`cancel` ✅（`0.6s`，`forced_cancel: false`）、`permission` `unsupported`（`11.9s`，`codex_on_request_fallback` 已核验：降级 `workspace-write` 且 `acp_respond_permission` 返回 `permission_request_not_found`）、`cleanup` ✅（`14ms`，0 残留，退出码 0）。 |
+| `gemini` | `acp` | `0.74.1` | **auth_required** | `auth_required` | `14.5s` | **人工归因：环境受阻（0 产品缺陷）**。`discovery` ✅（`protocol_ready: true`）、`create` 返回 `auth_required`（`14.3s`，`session/new` 阶段 JSON-RPC `-32000`，`prompt_delivered: false`，`result.error.details.agent_message` 摘要：`"This client is no longer supported for Gemini Code Assist for individuals. To continue using Gemini, please migrate to the Antigravity suite of products..."`）；`idempotency`、`follow_up`、`restore`、`cancel`、`permission` 均按 `auth_required` 规则记为 `skipped`（`prerequisite_skipped`）、`cleanup` ✅（`3ms`，0 残留，退出码 0）。 |
+| `claude-agent-acp` | `acp` | `0.85.1` | **failed** | `case_failed` | `9.6s` | **人工归因：本机默认模型配置环境受阻（0 产品缺陷）**。`failed_scenarios: ["create", "permission"]`；`discovery` ✅（`protocol_ready: true`）、`session/new` 成功；`create` `failed`（`5.3s`，`create_state_failed`、`missing_output_markers:2`），`idempotency` / `follow_up` / `restore` 均 `skipped`（`prerequisite_skipped` / `create_not_passed`）；重启第二个 `server.mjs` 后新派发的 `cancel` ✅（`1.1s`，`forced_cancel: false`），`permission` `failed`（`2.9s`，`permission_turn_state_failed`），`cleanup` ✅（`18ms`，0 残留，退出码 0）。`create` 与 `permission` 的 `result.error` / `diagnostics.acp_error` 均为 `session/prompt` 返回 JSON-RPC `-32603`（`agent_error`，`agent_message`: `"Internal error: There's an issue with the selected model (<redacted-local-model>). It may not exist or you may not have access to it."`），原因为测试机 Claude CLI 默认配置的自定义模型不被上游接受，按验收规则未修改用户本机配置。 |
 
-### 2. 受控双 MCP 实例与 ADR 0003 §7 升级 / 回退 / 禁用复用演练（真实 `server.mjs` stdio）
+### 2. 受控双 MCP 实例与 ADR 0003 §7 升级 / 模拟回退 / 禁用复用演练（真实 `server.mjs` stdio + 受控夹具）
 
-在同一隔离环境中启动真实 `node server.mjs` 进程，共享临时 `BUNNY_ACP_DATA_DIR`（以下以匿名哈希标识）：
+在同一 Windows 隔离环境中，通过真实 `node server.mjs` 进程配合仓库内置受控夹具 `test/fixtures/fake-acp-agent.mjs`（非真实外部 CLI），共享临时 `BUNNY_ACP_DATA_DIR`（以下以匿名哈希标识）执行；同类跨实例不误杀、无旧快照、同键幂等去重与升级回退契约亦由仓库自动化套件 `test/v2-stdio-migration.test.mjs` 与 `test/unified-runtime.test.mjs` 可重复复现（`node --test test/v2-stdio-migration.test.mjs test/unified-runtime.test.mjs`）：
 
-| 演练场景 | 匿名数据目录 ID | 耗时 | 服务退出码 | 残留子进程 | 关键断言与结果 |
-| - | - | - | - | - | - |
-| 双实例先查询后派发（`read_before_dispatch`） | `3d28346e2bf3` | `2,992ms` | A=`0`, B=`0` | `0` | **passed**：B 先拉取历史后 A 派发运行中任务；B 读取 `snapshot_source: "disk"` 未误杀 A 子进程；B 调用 `acp_cancel` 被拒（`task_owner_conflict` / `foreign_owner`）；A 完成后 B 立即看到 `completed` 与正文（无旧快照粘滞）。 |
-| 双实例先派发后查询（`read_after_dispatch`） | `674e068e4cbf` | `2,372ms` | A=`0`, B=`0` | `0` | **passed**：A 派发运行中任务后新启 B；B 启动恢复保护 A 活动子进程不误杀；外部控制被 `task_owner_conflict` 拒绝；A 完成后 B 观测到 `completed` 与正文。 |
-| 旧数据升级、回退与禁用复用（ADR 0003 §7） | `ec2067b05110` | `1,429ms` | S1=`0`, S2=`0` | `0` | **passed**：预置旧版 schema v2 `interrupted` 记录、不支持的 `schema_version: 99` 与损坏 JSON；只读 `acp_inspect` 不批量改写且隔离告警、不覆盖坏文件；未传 `force_resume` 续派被 `task_resume_confirmation_required` 拦截；传 `force_resume: true` 成功复用会话并写 `revision: 5`；默认 `acp_idle_unload_ms: 0` 终态后 `active_child` 与 `idle_child` 均为 `null`；恢复升级前备份目录后完整还原原始 `interrupted` 记录。 |
+| 演练场景 | 派发目标 | 匿名数据目录 ID | 耗时 | 服务退出码 | 残留子进程 | 关键断言与结果 |
+| - | - | - | - | - | - | - |
+| 双实例先查询后派发（`read_before_dispatch`） | `fake-acp-agent.mjs`（`streaming-slow`） | `3d28346e2bf3` | `2,992ms` | A=`0`, B=`0` | `0` | **passed**：B 先拉取历史后 A 派发运行中任务；B 读取 `snapshot_source: "disk"` 未误杀 A 子进程；B 调用 `acp_cancel` 被拒（`task_owner_conflict` / `foreign_owner`）；A 完成后 B 立即看到 `completed` 与正文（无旧快照粘滞）。同键并发无重复执行由 `test/v2-stdio-migration.test.mjs` 与 `test/conductor-v2.test.mjs` 同步覆验。 |
+| 双实例先派发后查询（`read_after_dispatch`） | `fake-acp-agent.mjs`（`streaming-slow`） | `674e068e4cbf` | `2,372ms` | A=`0`, B=`0` | `0` | **passed**：A 派发运行中任务后新启 B；B 启动恢复保护 A 活动子进程不误杀；外部控制被 `task_owner_conflict` 拒绝；A 完成后 B 观测到 `completed` 与正文。 |
+| 旧数据升级、备份恢复与禁用复用（ADR 0003 §7） | `fake-acp-agent.mjs`（`resume-session-supported`） | `ec2067b05110` | `1,429ms` | S1=`0`, S2=`0` | `0` | **passed（快照恢复由当前 v2.1 `server.mjs` 校验，未启动旧版二进制包）**：预置旧版 schema v2 `interrupted` 记录、不支持的 `schema_version: 99` 与损坏 JSON；只读 `acp_inspect` 不批量改写且隔离告警、不覆盖坏文件；未传 `force_resume` 续派被 `task_resume_confirmation_required` 拦截；传 `force_resume: true` 成功复用会话并写 `revision: 5`；默认 `acp_idle_unload_ms: 0` 终态后 `active_child` 与 `idle_child` 均为 `null`；将升级前备份目录还原到干净目录并用当前 `server.mjs` 读取后完整还原原始 `interrupted` 记录（旧版二进制与旧序列化器降级兼容待人工按运维文档另行复核）。 |
 
 ### 3. Windows MiniMax Code 宿主实机状态（待人工桌面端确认）
 
@@ -138,9 +140,9 @@ node scripts/run-agent-matrix.mjs --transport stdio --only opencode,claude-agent
 
 - **Codex 非交互限制**：`codex exec` 无法挂起权限审批，`on-request` 会回退为 `workspace-write` 并在 `diagnostics.permission_mode_fallback` 说明；对 Codex 任务调用 `acp_respond_permission` 返回 `permission_request_not_found`。需要逐条审批时优先使用支持 ACP `session/request_permission` 的标准 ACP CLI。
 - **Agent 权限行为差异**：`permission_mode` 的判定只在 Agent 通过 ACP 发起权限请求时生效；本轮实测中 OpenCode `1.19.6` 与 Kimi `2.4.1` 均未在测试 prompt 中发起 `session/request_permission`（报告记为 `skipped` / `permission_not_triggered`）。若某个 ACP Agent 不请求权限而直接执行工具，conductor 无法拦截，部署时应结合具体 Agent 的权限行为与自身沙箱评估风险。
-- **探测不等于登录**：`auth_status` 为 `unknown` 是正常结果；登录与默认模型配置由外部 CLI 自己负责，脚本遇到任务终态 `auth_required` 或上游模型拒绝会原样回传结构化诊断并跳过后续场景。
+- **探测不等于登录**：`auth_status` 为 `unknown` 是正常结果；登录与默认模型配置由外部 CLI 自己负责。联调脚本仅在终态为 `auth_required` 时跳过其后未执行的场景；若因非鉴权错误（如上游模型拒绝返回 `-32603` / `agent_error`）导致 `create` 失败，则跳过 `idempotency`、`follow_up` 与 `restore`，仍会在重启后的第二个 `server.mjs` 上执行 `cancel` 与 `permission`，并回传经白名单筛选、脱敏与截断的 `diagnostics` 及 `result.error` 摘要。
 - **Windows 包装限制**：通用 `.cmd` 包装参数不能含回车、换行或 NUL；Codex 经 `.cmd` 包装启动时参数还不能含 `%` 或 `!`。npm node shim 解包路径绕开这些限制。
-- **尚未实机触发的专项组合**：强制终止、宿主重启中断恢复、连接丢失、挂起权限超时以及显式参数适配（OpenCode `provider/model`、Claude `session/set_model` / `configOptions`、Kimi 选模型后刷新 `configOptions`、Gemini `< 0.33.0` `--experimental-acp` 运行期适配）目前由自动化模拟契约覆盖；真实 CLI 的实机交互审批、Gemini 有效商业账号与 Claude 默认可用模型实测标记为**待验**（另因内置发现探针固定使用 `gemini --acp`，若目标机安装 `< 0.33.0` 旧版 Gemini 导致探测失败，可通过直接 `command` 或 `config.json` 覆盖启动参数绕行）。
+- **尚未实机触发的专项组合**：`scripts/run-agent-matrix.mjs` 仅包含 8 个固定场景（无独立超时场景，`--timeout-ms` 仅控制等待窗口），因此真实 CLI 下的静默超时（`stall_timeout_ms`）与整轮总时限（`turn_timeout_ms`）、强制终止、宿主重启中断恢复、连接丢失、挂起权限超时以及显式参数适配（OpenCode `provider/model`、Claude `session/set_model` / `configOptions`、Kimi 选模型后刷新 `configOptions`、Gemini `< 0.33.0` `--experimental-acp` 运行期适配）目前由自动化模拟契约（`test/turn-timeouts.test.mjs`、`test/v2-stdio-migration.test.mjs` 等）覆盖；真实 CLI 下的超时触发、实机交互审批、Gemini 有效商业账号与 Claude 默认可用模型实测标记为**待验**（另因内置发现探针固定使用 `gemini --acp`，若目标机安装 `< 0.33.0` 旧版 Gemini 导致探测失败，可通过直接 `command` 或 `config.json` 覆盖启动参数绕行）。
 - **未验证宿主与平台**：Windows `MiniMax Code 3.1.30.266` 桌面端 UI 实机生命周期观测（新会话 / 并行会话 / 刷新 / 宿主重启）待人工确认；macOS 实机尚未验证。
 
 ## 本地验证命令

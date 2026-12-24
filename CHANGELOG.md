@@ -20,7 +20,7 @@
 
 ### 已知限制与未决事项
 
-- **本轮真实外部 CLI 与宿主实机待验**：历史 v1 联调记录（2026-12-19，OpenCode 1.19.0 与 Claude Agent ACP 0.85.1）仅作参考背景；v2.1 的五款真实 CLI 实机矩阵、MiniMax Code 桌面端多实例实测与最终发布结论待后续实机验收补充。
+- **实机验证范围与待人工确认项**：已在 Windows x64 完成五款真实 CLI 的 `scripts/run-agent-matrix.mjs --transport stdio` 矩阵联调（`opencode` `1.19.6`、`kimi` `2.4.1`、`codex` `0.179.0` 全部通过首轮、幂等、同会话续派、重启恢复、取消与零残留清理；`gemini` `0.74.1` 因上游个人版客户端停用返回 `auth_required`、`claude-agent-acp` `0.85.1` 因本机默认自定义模型被上游拒绝返回 `-32603`，均属环境受阻，0 产品缺陷；详见 [docs/agent-matrix.md](./docs/agent-matrix.md)）。Windows MiniMax Code 桌面端 UI 实机加载与会话/刷新/重启生命周期观测、`gemini`/`claude-agent-acp` 有效环境完整续派、真实 CLI 超时/交互审批、真实旧版二进制包降级以及 macOS 实机验证仍待人工确认。
 - **Codex 非交互限制**：`codex exec` 无法挂起交互式权限审批，`on-request` 自动降级为 `workspace-write`，调用 `acp_respond_permission` 返回 `permission_request_not_found`。
 - **权限判定边界**：`permission_mode` 仅在 Agent 通过 ACP 发出 `session/request_permission` 时生效，无法替代外部 Agent 自身与操作系统的沙箱边界。
 - **数据治理与日志**：运行时不内置自动清理或日志文件轮转，运行日志以脱敏 JSON 行输出到 stderr，历史任务文件 `<data-dir>/tasks/*.json` 默认保留直至手工清理。
