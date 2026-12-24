@@ -1,4 +1,6 @@
-import { existsSync, renameSync, watch, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import { appendFileSync, existsSync, renameSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 if (process.argv.includes("--version")) {
@@ -13,10 +15,20 @@ if (process.argv.includes("exec") && process.argv.includes("--help")) {
 const [, , mode, dir] = process.argv;
 const send = (event) => console.log(JSON.stringify(event));
 for await (const chunk of process.stdin) { /* Drain the prompt through EOF. */ }
+appendFileSync(join(dir, "exec.log"), mode + "\n");
+if (mode === "startup" || mode === "auth") {
+  console.error(mode === "auth" ? "401 Unauthorized" : "codex startup failed: invalid config");
+  process.exit(2);
+}
 send({ type: "thread.started", thread_id: "thread-test" });
 send({ type: "turn.started" });
 if (mode === "retry") send({ type: "error", message: "retryable" });
-if (mode === "hold") {
+const message = (id, text, phase) => ({ type: "item.completed", item: { id, type: "agent_message", text, phase } });
+const recovered = message("msg-1", "recovered");
+const completed = { type: "turn.completed", usage: { input_tokens: 3, output_tokens: 1 } };
+const warning = { type: "error", message: "retryable" };
+if (mode === "draft" || mode === "hold") {
+  if (mode === "draft") send(message("draft", "first draft longer than the final answer"));
   const ready = join(dir, "codex.ready");
   const finish = join(dir, "finish");
   await new Promise((resolve, reject) => {
@@ -35,5 +47,72 @@ if (mode === "hold") {
     check();
   });
 }
-send({ type: "item.completed", item: { id: "msg-1", type: "agent_message", text: "recovered" } });
-send({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
+switch (mode) {
+  case "batch":
+  case "split": {
+    const data = [warning, recovered, completed].map(event => JSON.stringify(event)).join("\n");
+    if (mode === "batch") process.stdout.write(data + "\n");
+    else {
+      const cut = data.indexOf("recovered") + 3;
+      process.stdout.write(data.slice(0, cut));
+      await delay(50);
+      process.stdout.write(data.slice(cut));
+    }
+    break;
+  }
+  case "delayed":
+    send(warning);
+    // Windows closes Node's named pipe with the parent even when inherited.
+    if (process.platform === "win32") {
+      await delay(200);
+      send(recovered);
+      process.stdout.write(JSON.stringify(completed));
+      break;
+    }
+    // Keep the stdout pipe open past the CLI's exit and omit the final newline.
+    spawn(process.execPath, ["-e", "setTimeout(() => process.stdout.write(process.argv[1]), 200)",
+      JSON.stringify(recovered) + "\n" + JSON.stringify(completed)], {
+      stdio: ["ignore", "inherit", "ignore"], windowsHide: true
+    }).unref();
+    break;
+  case "double":
+  case "explicit":
+    send(message("1", "first draft", mode === "explicit" ? "final_answer" : undefined));
+    send({ type: "item.completed", item: { id: "2", type: "file_change", changes: [{ path: "a.py", kind: "add" }] } });
+    send({ ...message("3", "tw"), type: "item.updated" });
+    send(message("3", "two"));
+    send(message("3", "two"));
+    send(message("1", "first draft"));
+    send(completed);
+    break;
+  case "completed-alive":
+    send(warning);
+    send(recovered);
+    send(completed);
+    await delay(20000);
+    break;
+  case "failed-alive":
+    send({ type: "turn.failed", error: { message: "401 Unauthorized" } });
+    await delay(20000);
+    break;
+  case "failed":
+    send({ type: "turn.failed", error: { message: "quota exceeded" } });
+    send({ type: "error", message: "boom" });
+    send(completed);
+    process.exitCode = 1;
+    break;
+  case "error":
+    send({ type: "error", message: "boom" });
+    break;
+  case "incomplete":
+    send(recovered);
+    break;
+  case "warnings":
+    for (let i = 0; i < 20; i++) send({ type: "error", message: i + " https://example.invalid/?access_token=DEMO_MARKER Bearer abcdef1234567890 " + "x".repeat(2000) });
+    send(recovered);
+    send(completed);
+    break;
+  default:
+    send(recovered);
+    send(completed);
+}
