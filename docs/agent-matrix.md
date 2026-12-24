@@ -8,7 +8,7 @@
 - 标准 ACP 轨道由 `AcpDriver` 接入 `opencode`、`claude-agent-acp`、`gemini`、`kimi`；非标轨道由 `CodexDriver` 适配 Codex CLI 的非交互 `codex exec --json`。
 - Windows 上 npm / pnpm / yarn 生成的 `.cmd` shim 由可执行解析器识别并解包为“当前 Node.js 进程直接启动目标脚本”，无需再手工指向包内原生可执行文件；通用 `.cmd` / `.bat` 通过转义后的 `cmd.exe` 包装启动，`.ps1` 通过 PowerShell 启动。
 - `scripts/run-agent-matrix.mjs` 与纯判定模块 `scripts/agent-matrix-eval.mjs` 已升级为 v2.1 分场景判定与严格模式：按 `discovery`、`create`、`idempotency`、`follow_up`、`restore`、`cancel`、`permission`、`cleanup` 分别输出 `passed` / `failed` / `skipped` / `auth_required` / `unsupported` 与可辨分类，支持进程内 `runtime` 与真实 stdio MCP 服务（`--stdio`）双模式，阻止会话换号、空输出、漏记上下文、审批超时、取消未确认或残留进程被误判为通过。
-- 首轮真实 Agent 联调（2026-12-19，v1 工具面）的事实仍可作为 v2 兼容背景参考：OpenCode 1.19.0 与 Claude Agent ACP 0.85.1 通过当时的规定场景；Gemini CLI 0.68.0 与 Kimi Code CLI 2.4.1 在 `session/new` 返回认证要求，映射为 `auth_required`。本次文档与脚本升级没有重新执行真实 CLI 联调，详见下文“已实测背景”。
+- **历史 v1 联调记录（2026-12-19，v1 工具面）**与**本轮 v2.1 验证状态**严格区分：OpenCode 1.19.0 与 Claude Agent ACP 0.85.1 的真机联调记录来自 2026-12-19 的 v1 阶段（Gemini CLI 0.68.0 与 Kimi Code CLI 2.4.1 当时在 `session/new` 返回 `auth_required`）；本轮 v2.1 仅通过假 ACP / 假 Codex 夹具与 `test/agent-matrix.test.mjs` 验证了五工具契约与分场景判定，**尚未在本轮重新执行真实外部 CLI 或 MiniMax Code 宿主实机联调**（留待最终实机验收补充）。
 
 ## 双轨支持矩阵
 
@@ -86,9 +86,9 @@ node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --require ope
 | `agents[]` | 每个目标的 `id`、`driver`、`capabilities`、`server_pids`、`status`、`classification`、`reason`、`failed_scenarios`、`duration_ms` 与按场景组织的 `scenarios.{discovery,create,idempotency,follow_up,restore,cancel,permission,cleanup}`（含 `status`、`classification`、`phase`、`duration_ms`、`failed_checks`、`diagnostics`）。 |
 | `tracked_processes_after_close`、`residual_processes`、`cleanup` | 全局清理核查结果；报告经路径、凭据脱敏且不包含完整 prompt 或原始环境变量。 |
 
-## 已实测背景（2026-12-19，v1 工具面）
+## 历史 v1 实测记录（2026-12-19，非本轮 v2.1 真机结果）
 
-以下事实来自首轮真实 Agent 联调，用于说明各 CLI 的协议能力、登录边界与权限行为差异；v2 文档升级没有重新运行真实 CLI 联调，目标机器上的最新结论以 `scripts/run-agent-matrix.mjs` 生成的报告为准。
+以下事实仅属于 2026-12-19 的历史 v1 首轮真实 Agent 联调，不能等同于本轮 v2.1 实机验收结论；目标机器上的 v2.1 真实结论须以 `scripts/run-agent-matrix.mjs`（含 `--stdio`）最新报告为准。
 
 | Agent | 版本 | 当时的探测与登录情况 | 结果 |
 | - | - | - | - |
@@ -97,7 +97,7 @@ node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --require ope
 | Gemini CLI | 0.68.0 | 握手成功；OAuth 凭据存在但 `session/new` 被服务端拒绝（返回 JSON-RPC `-32000`） | 映射为 `auth_required`，未计入通过矩阵；未尝试登录或修改账号配置。 |
 | Kimi Code CLI | 2.4.1 | 握手成功；`session/new` 返回认证要求 `Authentication required`，本机 provider 无可用凭据 | 映射为 `auth_required`，未计入通过矩阵；未尝试登录或修改配置。 |
 
-这些记录说明：ACP 握手能力解析、`session/load` 或 `session/resume` 类恢复路径与 `auth_required` 错误映射在真实 CLI 上可用；v2 统一改为每轮独立子进程并以 `session/load` 恢复，相关路径由假 ACP 与假 Codex 夹具的自动化用例覆盖。Codex 非标轨道的 JSONL 事件翻译、`resume` 续派、`--sandbox` 映射与 `on-request` 回退由 `test/codex-driver.test.mjs` 与 `test/conductor-v2.test.mjs` 覆盖；本次没有记录真实 Codex CLI 的联调结果。
+这些历史记录仅说明 ACP 握手能力解析、会话恢复路径与 `auth_required` 错误映射曾在 v1 真实 CLI 上观测到；v2.1 已统一为五工具单运行时（默认逐轮独立子进程、按协商能力优先 `session/resume` 并在 `-32601` 时回退 `session/load`，可选空闲连接复用），目前均由假 ACP 与假 Codex 夹具的自动化用例覆盖。Codex 非标轨道的 JSONL 事件翻译、`resume` 续派、`--sandbox` 映射与 `on-request` 回退由 `test/codex-driver.test.mjs`、`test/dispatch-codex.test.mjs` 与 `test/conductor-v2.test.mjs` 覆盖；尚未记录本轮 v2.1 的真实外部 CLI 联调结果。
 
 ## 已知限制与注意事项
 

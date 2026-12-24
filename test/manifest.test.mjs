@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateConfig } from "../src/profiles.mjs";
+import { validateToolInput } from "../src/tools.mjs";
 import { validatePackage } from "../scripts/validate-package.mjs";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -32,8 +33,11 @@ const LEGACY_TOOL_NAMES = [
 const V2_CONTRACT_FILES = [
   "skills/acp-conductor/SKILL.md",
   "README.md",
+  "CHANGELOG.md",
   "docs/tool-reference.md",
   "docs/agent-matrix.md",
+  "docs/security-and-operations.md",
+  "docs/release-checklist.md",
   "scripts/run-agent-matrix.mjs"
 ];
 
@@ -143,6 +147,28 @@ test("v2 contract docs and matrix script use all five v2 tools and no legacy too
     }
     assert.doesNotMatch(text, /[A-Za-z]:[\\/]Users[\\/]/i, relativePath + " must not contain a local Windows user path");
     assert.doesNotMatch(text, /\/Users\/[A-Za-z0-9._-]+\//, relativePath + " must not contain a local macOS user path");
+  }
+});
+
+test("JSON tool-call examples in README and tool-reference parse and pass v2 schema validation", () => {
+  const checked = [];
+  for (const relativePath of ["README.md", "docs/tool-reference.md"]) {
+    const text = readText(relativePath);
+    const blocks = [...text.matchAll(/^[ \t]*```json\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*$/gm)];
+    assert.ok(blocks.length > 0, relativePath + " should contain JSON examples");
+    for (const [, raw] of blocks) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && typeof parsed.name === "string" && parsed.arguments && typeof parsed.arguments === "object") {
+        assert.ok(V2_TOOL_NAMES.includes(parsed.name), `${relativePath}: unexpected tool example ${parsed.name}`);
+        const validation = validateToolInput(parsed.name, parsed.arguments);
+        assert.equal(validation.ok, true, `${relativePath} ${parsed.name}: ${JSON.stringify(validation.error)}`);
+        checked.push(`${relativePath}:${parsed.name}`);
+      }
+    }
+  }
+  assert.ok(checked.length >= 10, `expected at least 10 validated tool call examples, got ${checked.length}`);
+  for (const toolName of V2_TOOL_NAMES) {
+    assert.ok(checked.some((entry) => entry.endsWith(":" + toolName)), `missing validated JSON example for ${toolName}`);
   }
 });
 

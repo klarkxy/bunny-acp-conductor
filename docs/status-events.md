@@ -1,5 +1,7 @@
 # 状态回传与事件流查询
 
+> **历史版本说明（v1 实现归档）**：本文记录的是早期 v1 阶段 JSONL 落盘事件与旧状态/等待接口的设计归档。当前 v2.1 统一由 `acp_inspect` 提供内存增量事件、有界等待、`snapshot_source` 与外部磁盘快照语义，详见 [tool-reference.md](./tool-reference.md) 与 [ADR 0003](./adr/0003-v2-1-task-ownership.md)。
+
 本文记录 Issue #7 落地的状态摘要、事件归一化与持久化、游标分页和有界等待实现：`acp_get_status`、`acp_list_events`、`acp_wait`。语义依据见 [ADR 0001](./adr/0001-v1-architecture.md) 第 6、7.6、9.5、10 节；存储基础见 [storage.md](./storage.md)，创建与续派见 [conductor.md](./conductor.md)，连接层见 [acp-connection.md](./acp-connection.md)。
 
 ## 模块

@@ -1,5 +1,7 @@
 # ACP 连接层（ACP v1）
 
+> **历史版本说明（v1 基础归档）**：本文记录的是 Issue #3 阶段建立的底层连接层设计（核心传输模块 `src/acp/` 仍沿用，但配置/权限/进程治理已随 v2.1 演进，新增 `AcpDriver`、`CodexDriver`、`.cmd` shim 解包与可选空闲复用）。当前运行时整体契约见 [ADR 0002](./adr/0002-v2-thin-substrate.md)、[ADR 0003](./adr/0003-v2-1-task-ownership.md) 与 [agent-matrix.md](./agent-matrix.md)。
+
 本文记录 Issue #3 落地的 ACP Client 连接层：JSON-RPC 2.0 over stdio 传输、`initialize` 与能力协商、按 profile 管理外部 Agent 子进程、会话基础方法封装与 `session/update` 路由。协议边界以 [ADR 0001](./adr/0001-v1-architecture.md) 第 7、8、11 节为准；任务映射、业务 MCP 工具与结果回传由后续 Issue 实现；权限策略、取消协同与未支持 Client 能力处理由 Issue #6 实现，见 [permissions.md](./permissions.md)。
 
 ## 模块

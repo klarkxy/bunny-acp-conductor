@@ -286,26 +286,223 @@
 | `config_invalid` | false | 可选 `config.json` 存在但 JSON 语法或 schema 非法；`details.errors` 给出精确路径。 |
 | `task_not_found` | false | 指定 `task_id` 不存在。核对 ID 与数据目录。 |
 | `task_busy` | true | 任务已有活跃 turn；`details` 含 `task_id`、`turn_id` 与 `pending_permissions`。先用 `acp_inspect` 等待终态。 |
+| `idempotency_conflict` | false | 同一 `metadata.idempotency_key` 传入了不同的业务参数（如 `prompt`、`cwd`、`permission_mode` 变化）。修正参数或更换新幂等键。 |
 | `task_owner_conflict` | true | 外部控制冲突、恢复认领占用或磁盘版本变化；`details.reason` 为 `"foreign_owner"`、`"lock_busy"` 或 `"stale_revision"`。先只读 `acp_inspect` 重读最新状态，或回到拥有者实例操作。 |
 | `task_owner_unknown` | false | 归属或受管子进程退出证据不足（`details.reason: "identity_unknown"`）。仅只读检查并人工离线核验，`force_resume` 不绕过。 |
+| `task_persist_failed` | false | 关键节点或终态写盘失败；任务结果保留在拥有者内存，勿假报成功，检查磁盘权限与空间后再核验。 |
 | `task_resume_confirmation_required` | false | 任务为 `interrupted`、`unknown` 或曾 `forced_cancel`，需要显式 `force_resume: true`；`details` 含 `task_id`、`external_session_id`、`lifecycle_state`、`forced_cancel`、`last_turn_summary`。 |
 | `external_session_id_missing` | false | 需要恢复但任务没有非空 `external_session_id`。新建任务。 |
 | `permission_request_not_found` | false | `task_id` 与 `request_id` 没有对应挂起请求（已响应、已取消、已终态或 Codex 任务）。 |
 | `internal_error` | false | 未归类内部错误、运行时正在关闭（`details.reason: "runtime_closing"`）或存储层错误（查看 `details.store_code`）。 |
 
-运行期诊断错误（位于任务终态的 `error.code` 或 `diagnostics.error_class`）常见值：`auth_required`、`agent_error`、`agent_process_exited`、`session_resume_unsupported`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`。
+运行期诊断错误（位于任务终态的 `error.code` 或 `diagnostics.error_class`）常见值：`auth_required`、`agent_error`、`agent_process_exited`、`stalled`、`timed_out`、`session_resume_unsupported`、`session_not_found`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`。
 
-`diagnostics` 常见字段：`phase`、`error_class`、`error_message`、`acp_error`、`stderr_summary`、`prompt_delivered`、`forced_cancel`、`cancel_reason`、`permission_mode_fallback`、`mode_ignored`、`interrupted_reason`。`stderr_summary`、`error_message`、`acp_error` 与 `cancel_reason` 等插件诊断字段会做限长脱敏；`output_text`、`tool_calls_summary` 与任务记录业务字段按原样返回与保存。
+`diagnostics` 常见字段：`phase`、`method`、`last_activity_at`、`silent_for_ms`、`elapsed_ms`、`error_class`、`error_message`、`acp_error`、`exit_code`、`signal`、`stderr_summary`、`prompt_delivered`（`false` / `true` / `"unknown"`）、`delivery_evidence`、`retry_safe`、`forced_cancel`、`cancel_reason`、`permission_mode_fallback`、`mode_ignored`、`interrupted_reason`。`stderr_summary`、`error_message`、`acp_error` 与 `cancel_reason` 等插件诊断字段会做限长脱敏；`output_text`、`tool_calls_summary` 与任务记录业务字段按原样返回与保存。
 
-### 常见失败处理
+### 六类计时参数与可关闭项
 
-| 现象 | 处理 |
-| - | - |
-| `agent_not_available` | 调用 `acp_discover_agents({ refresh: true })` 查看 `available_ids` 与各条目的 `installed` / `reason`；确认已安装并通过探测，或改用 `command` + `args` 直接启动。 |
-| 任务终态 `failed` 且 `error.code` 为 `auth_required` | 用外部 Agent 自己的 CLI 完成登录并确认可独立运行后，新建任务重试；插件与仓库不保存或注入凭据。 |
-| `config_invalid` | 可选 `config.json` 存在但非法；按 `details.errors[].path` 修正，或移除该文件回到零配置自动发现。 |
-| `task_busy` | 用 `acp_inspect({ task_id, wait_ms })` 等待当前 turn 终态，或先 `acp_cancel`；不要重复续派。 |
-| `task_resume_confirmation_required` | 检查目标 `cwd` 的 `git status` / `git diff`；适合沿用上下文时传 `force_resume: true`，否则新建任务。 |
-| 任务终态 `unknown` 或 `interrupted` | 结果不确定，读取 `diagnostics` 排查；不自动重放 prompt，按工作区状态新建任务或显式恢复。 |
-| `permission_request_not_found` | 重新 `acp_inspect` 查看最新 `pending_permissions`；若任务使用 Codex，挂起审批不可用，改用 `workspace-write` / `readonly` / `full-auto` 的沙箱语义。 |
-| 输出被截断 | 使用返回的 `next_result_cursor` 作为 `acp_inspect.result_cursor` 继续读取，直到 `has_more: false`。 |
+| 配置 / 参数 | 位置 | 单位 | 默认值 | 允许范围与关闭方式 |
+| - | - | - | - | - |
+| `wait_ms` | 工具参数（`acp_dispatch` / `acp_respond_permission` / `acp_inspect`） | ms | 派发与审批 `25000`，查询 `0` | `0..90000`；`0` 表示立即返回当前快照，仅限制单次调用等待 |
+| 握手与准备 RPC 超时 | 驱动内部请求时限（可选 profile `setup_timeout_ms`） | ms | `30000` | 独立于执行静默，超时返回 `request_timeout` |
+| 挂起审批兜底超时 | 运行时 `PermissionCoordinator` | ms | `300000`（5 分钟） | 超时自动按 `reject_once`（无匹配则 `cancelled`）结算 |
+| `settings.stall_timeout_ms` | 可选 `config.json` | ms | `1800000`（30 分钟） | `0..2147483647`；**设 `0` 关闭**；审批挂起期间暂停计时，到期报 `stalled` |
+| `settings.turn_timeout_ms` | 可选 `config.json` | ms | `0`（关闭） | `0..2147483647`；**默认 `0` 关闭**；含准备、执行与审批总时长，到期报 `timed_out` |
+| `settings.acp_idle_unload_ms` | 可选 `config.json` | ms | `0`（关闭，逐轮退出） | `0..2147483647`；**默认 `0` 关闭**；仅健康 ACP 轮次生效，Codex 始终逐轮退出 |
+
+### 关键分支可校验示例（请求与响应摘录）
+
+以下命令对象均可直接通过 `src/tool-schemas.mjs` 校验，路径均使用占位目录：
+
+1. **显式单目标预检（仅发现不够时验证会话就绪）**
+
+```json
+{
+  "name": "acp_discover_agents",
+  "arguments": {
+    "agent_id": "opencode",
+    "session_preflight": true,
+    "cwd": "/absolute/path/to/workspace"
+  }
+}
+```
+
+典型返回摘录（仅发现时 `auth_status` 常为 `"unknown"`，预检成功才为 `"ready"`）：
+
+```json
+{
+  "ok": true,
+  "from_cache": false,
+  "available_ids": ["opencode"],
+  "agents": [
+    {
+      "id": "opencode",
+      "driver": "acp",
+      "installed": true,
+      "available": true,
+      "probe_level": "session",
+      "readiness": { "installed": true, "protocol_ready": true, "session_ready": true },
+      "auth_status": "ready",
+      "session_preflight": { "checked": true, "ready": true, "supported": true, "cwd": "/absolute/path/to/workspace" }
+    }
+  ]
+}
+```
+
+2. **挂起审批与 Codex 降级**
+
+```json
+{
+  "name": "acp_dispatch",
+  "arguments": {
+    "agent_id": "claude-agent-acp",
+    "cwd": "/absolute/path/to/workspace",
+    "prompt": "Run the unit tests and summarize failures.",
+    "permission_mode": "on-request",
+    "wait_ms": 25000
+  }
+}
+```
+
+ACP 挂起返回（顶层 `state: "waiting_permission"`、`snapshot_source: "local"`）与响应审批：
+
+```json
+{
+  "ok": true,
+  "task_id": "task_00000000-0000-4000-8000-000000000010",
+  "turn_id": "turn_00000000-0000-4000-8000-000000000011",
+  "state": "waiting_permission",
+  "snapshot_source": "local",
+  "phase": "waiting_permission",
+  "pending_permissions": [
+    {
+      "request_id": "perm_1",
+      "kind": "execute",
+      "title": "Run npm test",
+      "available_decisions": [
+        { "option_id": "allow-once", "kind": "allow_once", "name": "Allow once" },
+        { "option_id": "reject-once", "kind": "reject_once", "name": "Reject once" }
+      ]
+    }
+  ]
+}
+```
+
+```json
+{
+  "name": "acp_respond_permission",
+  "arguments": {
+    "task_id": "task_00000000-0000-4000-8000-000000000010",
+    "request_id": "perm_1",
+    "decision": "allow_once",
+    "wait_ms": 25000
+  }
+}
+```
+
+Codex 传入 `permission_mode: "on-request"` 时不挂起，终态 `diagnostics` 附降级说明：
+
+```json
+{
+  "ok": true,
+  "task_id": "task_00000000-0000-4000-8000-000000000012",
+  "state": "completed",
+  "snapshot_source": "disk",
+  "output_text": "All tests passed.",
+  "diagnostics": {
+    "phase": "execute",
+    "prompt_delivered": true,
+    "permission_mode_fallback": "codex exec runs non-interactively; downgraded on-request to workspace-write"
+  }
+}
+```
+
+3. **外部磁盘快照、等待超时与分页续读**
+
+```json
+{
+  "name": "acp_inspect",
+  "arguments": {
+    "task_id": "task_00000000-0000-4000-8000-000000000010",
+    "wait_ms": 500,
+    "include_events": true,
+    "after_cursor": 0,
+    "result_cursor": "0",
+    "max_chars": 32000
+  }
+}
+```
+
+非拥有者实例读到的磁盘快照（`pending_permissions: []` 不代表无需审批，需看 `task.state`）：
+
+```json
+{
+  "ok": true,
+  "timed_out": true,
+  "task": {
+    "task_id": "task_00000000-0000-4000-8000-000000000010",
+    "state": "waiting_permission",
+    "snapshot_source": "disk"
+  },
+  "pending_permissions": [],
+  "events": { "events": [], "next_cursor": 0, "has_more": false },
+  "result": { "final": false, "turn_id": "turn_00000000-0000-4000-8000-000000000011", "state": "waiting_permission", "output_text": "", "result_cursor": "0", "next_result_cursor": "0", "has_more": false }
+}
+```
+
+4. **鉴权失败、断连送达不明与 `force_resume` 显式恢复**
+
+建会话鉴权失败（确定未送达，`prompt_delivered: false`，`retry_safe: true`）：
+
+```json
+{
+  "ok": true,
+  "task_id": "task_00000000-0000-4000-8000-000000000013",
+  "state": "failed",
+  "error": { "code": "auth_required", "message": "Authentication required.", "retryable": false, "details": {} },
+  "diagnostics": { "phase": "session_new", "method": "session/new", "prompt_delivered": false, "retry_safe": true }
+}
+```
+
+写出 prompt 后断连（结果与送达均不明，`state: "unknown"`，**禁止自动重放**）：
+
+```json
+{
+  "ok": true,
+  "task_id": "task_00000000-0000-4000-8000-000000000014",
+  "state": "unknown",
+  "error": { "code": "agent_process_exited", "message": "Agent process exited before completing the turn.", "retryable": false, "details": {} },
+  "diagnostics": { "phase": "execute", "method": "session/prompt", "exit_code": 23, "prompt_delivered": "unknown", "retry_safe": false }
+}
+```
+
+检查目标 `cwd` 工作区改动确认安全后，显式恢复原外部会话：
+
+```json
+{
+  "name": "acp_dispatch",
+  "arguments": {
+    "task_id": "task_00000000-0000-4000-8000-000000000014",
+    "prompt": "Summarize current workspace edits without making additional changes.",
+    "force_resume": true,
+    "wait_ms": 25000
+  }
+}
+```
+
+### 常见失败与多实例排障表
+
+| 现象 / 错误 | 根因 | 处理步骤（避免重复写入） |
+| - | - | - |
+| 仅发现 `available: true` 但派发失败 `auth_required` | 默认发现不做登录校验（`auth_status: "unknown"`） | 用外部 Agent 自己的 CLI 完成登录并单独验证后重派；必要时先用单目标 `session_preflight: true` 核验。 |
+| `agent_not_available` | 未安装、探针失败或缓存过期 | 调用 `acp_discover_agents({ refresh: true })` 查看 `available_ids`、`installed`、`failure_phase` 与 `reason`，或改用 `command` + `args`。 |
+| `config_invalid` | 可选 `config.json` 语法、profile 或 `settings` 超界 | 按 `details.errors[].path` 修正，或移除 `config.json` 回到零配置自动发现。 |
+| `task_busy` | 本实例当前 turn 仍在执行 | 用 `acp_inspect({ task_id, wait_ms })` 等待终态或先 `acp_cancel`，勿重复续派。 |
+| `task_owner_conflict`（`foreign_owner`） | 任务正由另一个共享同目录的实例持有 | 只读 `acp_inspect` 观察进度，或回到拥有者实例执行审批/取消/续派；切勿在错误进程上反复尝试控制。 |
+| `task_owner_conflict`（`lock_busy` / `stale_revision`） | 另一实例正在短暂恢复认领或已推进磁盘版本 | 稍后调用 `acp_inspect` 重读最新快照后再决策。 |
+| `task_owner_unknown`（`identity_unknown`） | 缺少有效 `owner`、权限不足或受管子进程退出未确认 | 仅只读查看并人工离线核验进程与工作区，确认后再新建任务；`force_resume: true` 不会绕过。 |
+| `snapshot_source: "disk"` 且 `task.state: "waiting_permission"`、`pending_permissions: []` | 挂起审批只存在拥有者进程内存中 | 不误判为无需审批；回到拥有者实例调用 `acp_inspect` 与 `acp_respond_permission`。 |
+| `task_resume_confirmation_required` | 任务处于 `interrupted`、`unknown` 或 `forced_cancel: true` | 检查目标 `cwd` 的 `git status` / `git diff`；适合沿用上下文时传 `force_resume: true`，否则新建任务。 |
+| 任务终态 `failed`（`stalled` / `timed_out`）或 `unknown` | 静默超时、整轮超时或写出后断连 | 读取 `diagnostics`（`phase`、`prompt_delivered`、`retry_safe`、`exit_code`、`stderr_summary`）并检查工作区；送达不明时严禁自动重放写入。 |
+| `permission_request_not_found` | 请求已响应/已取消/任务终态，或目标为 Codex 驱动 | 重新 `acp_inspect` 确认 `pending_permissions`；Codex 不支持挂起审批，改用沙箱模式。 |
+| 输出被截断（`truncated: true` / `has_more: true`） | 超过单次 `max_chars` 限制 | 核对 `result.turn_id` 后原样传入 `next_result_cursor` 作为 `acp_inspect.result_cursor` 续读直到 `has_more: false`。 |
