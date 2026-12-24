@@ -1303,3 +1303,85 @@ test("finishRecovery lock contention releases or self-heals leaked recovery_owne
   assert.equal(store.requireRecord("finish_conflict").owner, null);
   await store.close();
 });
+
+// Adapted from Fei-Craft/Agent-Bridge tests/test_registry.py @ 50f154f21fb7df37aaf65dfa0883a8b771e91911.
+test("sibling TaskStore refreshes external records from disk without caching foreign ownership", async (t) => {
+  const dataDir = tempDir(t);
+  const a = new TaskStore({ dataDir });
+  const b = new TaskStore({ dataDir });
+  await b.open();
+  assert.deepEqual(b.listTasks(), []);
+  await a.open();
+
+  const doc = makeStoredTaskDocument("sibling_refresh", { state: "running" });
+  a.persistRecord(doc);
+  a.putRecord(structuredClone(doc));
+
+  // B reads the active task while A owns it; B must NOT cache it as locally controllable.
+  const bRunning = b.requireRecord("sibling_refresh");
+  assert.equal(bRunning.lifecycle_state, "running");
+  assert.equal(bRunning.revision, 1);
+  assert.equal(b.isOwnedBySelf(bRunning), false);
+  assert.equal(b.listTasks()[0].state, "running");
+
+  // A emits events on turn 1 before completing; after B takes over turn 2, A's disk snapshot must NOT leak turn 1 events.
+  a.appendEvent({ task_id: "sibling_refresh", turn_id: doc.turns[0].turn_id, type: "agent_message_chunk", payload: { text: "from turn 1" } });
+
+  // A completes and releases ownership. B immediately reads revision 2 in both getRecord and listTasks.
+  doc.lifecycle_state = "completed";
+  doc.turns[0].state = "completed";
+  doc.turns[0].output_text = "final answer";
+  a.persistRecord(doc);
+  a.putRecord(structuredClone(doc));
+  a.retainTerminalEvents("sibling_refresh");
+
+  // Same-instance completed task still serves its own retained events.
+  const aOwnEvents = a.listEventsForRecord(a.requireRecord("sibling_refresh"), { after_cursor: 0, limit: 20 });
+  assert.equal(aOwnEvents.events.length, 1);
+
+  const bDone = b.requireRecord("sibling_refresh");
+  assert.equal(bDone.lifecycle_state, "completed");
+  assert.equal(bDone.revision, 2);
+  assert.equal(bDone.turns[0].output_text, "final answer");
+  assert.equal(b.listTasks()[0].state, "completed");
+
+  // B takes over for turn 2; A (which had cached its own completed copy with owner=null) sees B's new turn from disk.
+  const nextDraft = structuredClone(bDone);
+  nextDraft.lifecycle_state = "running";
+  nextDraft.turns.push({ ...nextDraft.turns[0], turn_id: "turn-2", turn_index: 2, state: "running", output_text: "" });
+  nextDraft.latest_turn_id = "turn-2";
+  nextDraft.active_turn_id = "turn-2";
+  b.persistRecord(nextDraft);
+  b.putRecord(structuredClone(nextDraft));
+
+  const aRefreshed = a.requireRecord("sibling_refresh");
+  assert.equal(aRefreshed.revision, 3);
+  assert.equal(aRefreshed.lifecycle_state, "running");
+  assert.equal(aRefreshed.latest_turn_id, "turn-2");
+  assert.equal(a.listTasks()[0].state, "running");
+  assert.deepEqual(a.listEventsForRecord(aRefreshed, { after_cursor: 0, limit: 20 }).events, []);
+  assert.equal(a.listEventsForRecord(aRefreshed, { after_cursor: 7, limit: 20 }).next_cursor, 7);
+  assert.throws(() => a.persistRecord(aRefreshed), { code: "task_owner_conflict", retryable: true, details: { reason: "foreign_owner" } });
+
+  // Active recovery_owner claim reports retryable lock_busy rather than foreign_owner.
+  const withClaim = { ...aRefreshed, recovery_owner: { instance_id: "claimer-c", pid: 999999, process_started_at: doc.created_at } };
+  assert.throws(() => a.assertOwnership(withClaim), { code: "task_owner_conflict", retryable: true, details: { reason: "lock_busy" } });
+
+  // Local metadata (reopened_for_force_resume + turn prompt_sha256) survives sibling revision updates.
+  const reopenDoc = makeStoredTaskDocument("sibling_reopen_meta", { state: "interrupted" });
+  reopenDoc.external_session_id = "sess-reopen";
+  reopenDoc.turns[0].prompt_sha256 = sha("keep-me");
+  a.persistRecord(reopenDoc);
+  a.putRecord(structuredClone(reopenDoc));
+  a.reopenTaskForForceResume("sibling_reopen_meta");
+  const bCopy = b.requireRecord("sibling_reopen_meta");
+  bCopy.last_error = null;
+  b.persistRecord(bCopy);
+  const aAfterSiblingBump = a.requireRecord("sibling_reopen_meta");
+  assert.equal(aAfterSiblingBump.revision, bCopy.revision);
+  assert.equal(aAfterSiblingBump.reopened_for_force_resume, true);
+  assert.equal(aAfterSiblingBump.turns[0].prompt_sha256, sha("keep-me"));
+
+  await a.close();
+  await b.close();
+});

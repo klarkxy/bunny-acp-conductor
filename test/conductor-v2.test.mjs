@@ -1212,3 +1212,191 @@ test("v2 child identity fallback respects timeout and persists in-flight capture
   const saved = JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", sent.task_id + ".json"), "utf8"));
   assert.equal(saved.active_child?.process_started_at, childBirth);
 });
+
+test("external inspect wait discards stale gone probe when revision advances and exits early when owner departs", async (t) => {
+  const dataDir = tempDir(t);
+  const taskId = "task_ext_double_read";
+  const taskFile = path.join(dataDir, "tasks", taskId + ".json");
+  const now = "2026-12-20T00:00:00.000Z";
+  const baseDoc = {
+    schema_version: 2,
+    task_id: taskId,
+    revision: 1,
+    owner: { instance_id: "owner-a", pid: 2123456789, process_started_at: now },
+    agent_id: "opencode",
+    profile_id: "opencode",
+    driver: "acp",
+    launch: { command: "opencode", args: ["acp"] },
+    cwd: dataDir,
+    external_session_id: "sess-ext",
+    lifecycle_state: "running",
+    permission_mode: "workspace-write",
+    model: null,
+    mode: null,
+    forced_cancel: false,
+    metadata: { bunny_item_id: null, bunny_task_id: null },
+    active_child: null,
+    active_turn_id: "turn_1",
+    latest_turn_id: "turn_1",
+    last_error: null,
+    created_at: now,
+    updated_at: now,
+    turns: [{
+      turn_id: "turn_1",
+      turn_index: 1,
+      prompt: "work",
+      state: "running",
+      stop_reason: null,
+      output_text: "",
+      tool_calls_summary: [],
+      usage: null,
+      error: null,
+      diagnostics: null,
+      forced_cancel: false,
+      started_at: now,
+      completed_at: null
+    }]
+  };
+  fs.mkdirSync(path.dirname(taskFile), { recursive: true });
+  fs.writeFileSync(taskFile, JSON.stringify(baseDoc, null, 2));
+
+  // 1. Stale "gone" probe during revision change: owner commits completed while probe runs -> inspect returns completed!
+  let commitDuringProbe = true;
+  const reader = createConductorRuntime({
+    dataDir,
+    logger: silentLogger,
+    recoverOnOpen: false,
+    processProbe: {
+      isAlive: (pid) => {
+        if (pid === 2123456789 && commitDuringProbe) {
+          commitDuringProbe = false;
+          const completed = structuredClone(baseDoc);
+          completed.revision = 2;
+          completed.owner = null;
+          completed.lifecycle_state = "completed";
+          completed.active_turn_id = null;
+          completed.turns[0].state = "completed";
+          completed.turns[0].stop_reason = "end_turn";
+          completed.turns[0].output_text = "committed before exit";
+          completed.turns[0].completed_at = now;
+          fs.writeFileSync(taskFile, JSON.stringify(completed, null, 2));
+        }
+        return false;
+      },
+      getStartTime: () => now
+    }
+  });
+  t.after(() => reader.close());
+  const detail = await reader.handlers.acp_inspect({ task_id: taskId, wait_ms: 4000 });
+  assert.equal(detail.timed_out, false);
+  assert.equal(detail.task.state, "completed");
+  assert.equal(detail.task.snapshot_source, "disk");
+  assert.equal(detail.result.output_text, "committed before exit");
+
+  // 2. Owner exits without committing: wait stops early (well under 5000ms) and does not mutate disk.
+  const crashedId = "task_ext_owner_gone";
+  const crashedFile = path.join(dataDir, "tasks", crashedId + ".json");
+  const crashedDoc = { ...baseDoc, task_id: crashedId };
+  const crashedRaw = JSON.stringify(crashedDoc, null, 2);
+  fs.writeFileSync(crashedFile, crashedRaw);
+  const started = Date.now();
+  const crashedDetail = await reader.handlers.acp_inspect({ task_id: crashedId, wait_ms: 5000 });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2500, `expected early return on gone owner, took ${elapsed}ms`);
+  assert.equal(crashedDetail.timed_out, false);
+  assert.equal(crashedDetail.task.state, "running");
+  assert.equal(crashedDetail.task.snapshot_source, "disk");
+  assert.equal(fs.readFileSync(crashedFile, "utf8"), crashedRaw);
+
+  // 2b. Even a short wait_ms (150ms < 375ms) probes a departed owner and returns early with timed_out=false.
+  const shortDetail = await reader.handlers.acp_inspect({ task_id: crashedId, wait_ms: 150 });
+  assert.equal(shortDetail.timed_out, false);
+  assert.equal(shortDetail.task.state, "running");
+  assert.equal(shortDetail.task.snapshot_source, "disk");
+  assert.equal(fs.readFileSync(crashedFile, "utf8"), crashedRaw);
+
+  // 2c. Explicit force_resume on a task whose owner departed triggers on-demand recovery (never stuck in foreign_owner).
+  const departedNoSessId = "task_ext_departed_recover";
+  const departedNoSessFile = path.join(dataDir, "tasks", departedNoSessId + ".json");
+  fs.writeFileSync(departedNoSessFile, JSON.stringify({ ...baseDoc, task_id: departedNoSessId, external_session_id: null }, null, 2));
+  const resumeDead = await reader.handlers.acp_dispatch({ task_id: departedNoSessId, prompt: "recover", force_resume: true, wait_ms: 0 });
+  assert.equal(resumeDead.ok, false);
+  assert.equal(resumeDead.error.code, "external_session_id_missing");
+  const recoveredOnDisk = JSON.parse(fs.readFileSync(departedNoSessFile, "utf8"));
+  assert.equal(recoveredOnDisk.lifecycle_state, "interrupted");
+  assert.equal(recoveredOnDisk.owner, null);
+
+  // 3. wait_ms=0 with include_events=true reads disk once, and waiting on an external task does not block concurrent inspect of another task.
+  const liveId = "task_ext_live_nonblock";
+  const liveFile = path.join(dataDir, "tasks", liveId + ".json");
+  const liveDoc = { ...baseDoc, task_id: liveId, owner: { instance_id: "owner-live", pid: process.pid, process_started_at: now } };
+  fs.writeFileSync(liveFile, JSON.stringify(liveDoc, null, 2));
+  const otherId = "task_ext_other";
+  const otherFile = path.join(dataDir, "tasks", otherId + ".json");
+  fs.writeFileSync(otherFile, JSON.stringify({ ...baseDoc, task_id: otherId, owner: null, lifecycle_state: "completed" }, null, 2));
+  const liveReader = createConductorRuntime({
+    dataDir,
+    logger: silentLogger,
+    recoverOnOpen: false,
+    processProbe: { isAlive: () => true, getStartTime: () => now }
+  });
+  t.after(() => liveReader.close());
+  const origReadFileSync = fs.readFileSync;
+  let zeroReads = 0;
+  t.mock.method(fs, "readFileSync", (target, ...rest) => {
+    if (target === liveFile) zeroReads += 1;
+    return origReadFileSync(target, ...rest);
+  });
+  const zeroRes = await liveReader.handlers.acp_inspect({ task_id: liveId, wait_ms: 0, include_events: true, after_cursor: 3 });
+  assert.equal(zeroRes.timed_out, false);
+  assert.equal(zeroRes.task.snapshot_source, "disk");
+  assert.deepEqual(zeroRes.events.events, []);
+  assert.equal(zeroRes.events.next_cursor, 3);
+  assert.equal(zeroReads, 1);
+  t.mock.restoreAll();
+
+  // Live foreign owner still rejects force_resume without mutating disk.
+  const liveBefore = fs.readFileSync(liveFile, "utf8");
+  const liveResume = await liveReader.handlers.acp_dispatch({ task_id: liveId, prompt: "steal", force_resume: true, wait_ms: 0 });
+  assert.equal(liveResume.ok, false);
+  assert.equal(liveResume.error.code, "task_owner_conflict");
+  assert.equal(liveResume.error.details.reason, "foreign_owner");
+  assert.equal(fs.readFileSync(liveFile, "utf8"), liveBefore);
+
+  const waitPromise = liveReader.handlers.acp_inspect({ task_id: liveId, wait_ms: 600 });
+  const t0 = Date.now();
+  const otherRes = await liveReader.handlers.acp_inspect({ task_id: otherId, wait_ms: 0 });
+  assert.equal(otherRes.task.state, "completed");
+  assert.ok(Date.now() - t0 < 300, "other inspect must not be blocked by external wait");
+  const waited = await waitPromise;
+  assert.equal(waited.timed_out, true);
+  assert.equal(waited.task.snapshot_source, "disk");
+
+  // 4. Closing runtime during an in-flight external owner probe returns cleanly without internal_error.
+  let probeEntered;
+  const probeEnteredPromise = new Promise((resolve) => { probeEntered = resolve; });
+  let releaseProbe;
+  const probeGate = new Promise((resolve) => { releaseProbe = resolve; });
+  const closingReader = createConductorRuntime({
+    dataDir,
+    logger: silentLogger,
+    recoverOnOpen: false,
+    processProbe: {
+      isAlive: () => true,
+      getStartTime: async () => {
+        probeEntered();
+        await probeGate;
+        return now;
+      }
+    }
+  });
+  const inflightInspect = closingReader.handlers.acp_inspect({ task_id: liveId, wait_ms: 5000, include_events: true, after_cursor: 2 });
+  await probeEnteredPromise;
+  await closingReader.close();
+  releaseProbe();
+  const closeResult = await inflightInspect;
+  assert.equal(closeResult.ok, true);
+  assert.equal(closeResult.task.snapshot_source, "disk");
+  assert.deepEqual(closeResult.events.events, []);
+  assert.equal(closeResult.events.next_cursor, 2);
+});
