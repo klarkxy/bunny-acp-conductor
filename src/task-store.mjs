@@ -813,8 +813,10 @@ export class TaskStore {
     list.push(entry);
     this.#activeEventsByTask.set(task_id, list);
     record.last_event_seq = seq;
-    record.last_event_at = ts;
-    record.updated_at = ts;
+    if (!entry.replay && !entry.late) {
+      record.last_event_at = ts;
+      record.updated_at = ts;
+    }
 
     const taskTerminal = TERMINAL_LIFECYCLE_STATES.has(record.status ?? record.lifecycle_state);
     let maxEvents = Number.isInteger(maxEventsPerTask) && maxEventsPerTask >= 0 ? maxEventsPerTask : DEFAULT_MAX_EVENTS_PER_TASK;

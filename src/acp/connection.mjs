@@ -430,7 +430,7 @@ export class AcpConnection {
     return this.request(
       "session/new",
       { cwd: sessionCwd, mcpServers },
-      { phase: "session_new", ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
+      { phase: "session_new", onSyncResult: opts.onSyncResult, ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
     );
   }
 
@@ -455,7 +455,7 @@ export class AcpConnection {
     return this.request(
       "session/load",
       { sessionId: opts.sessionId, cwd: sessionCwd, mcpServers },
-      { phase: "session_load", ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
+      { phase: "session_load", onSyncResult: opts.onSyncResult, ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
     );
   }
 

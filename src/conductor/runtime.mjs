@@ -3797,45 +3797,40 @@ class ConductorCoreV2 {
   #onDriverUpdate(run, event) {
     if (!run || !isPlainObject(event) || typeof event.type !== "string") return;
     const payload = isPlainObject(event.payload) ? event.payload : {};
-    if ((event.type === "tool_call" || event.type === "tool_call_update") && run.permissions) {
-      const sessionId = run.sessionId ?? run.record.external_session_id ?? "";
-      if (typeof sessionId === "string" && sessionId.length > 0) {
-        try {
-          run.permissions.observeSessionUpdate(sessionId, { sessionUpdate: event.type, ...payload }, { replay: false });
-        } catch {
-          // Cache observation is best effort.
-        }
-      }
-    }
-    const late = run.finalized === true || run.finalizing === true;
+    const replay = event.replay === true;
+    const late = event.late === true || run.finalized === true || run.finalizing === true;
     const entry = {
       type: event.type,
       payload,
-      turn_id: run.turnId,
-      replay: false,
+      turn_id: late ? null : run.turnId,
+      replay,
       late,
       unknown: event.unknown === true
     };
-    run.events.push(entry);
-    if (event.type === "agent_message_chunk") {
-      const text = extractEventText(payload);
-      if (typeof text === "string" && text.length > 0) run.outputChunks.push(text);
-    }
-    if (event.type === "end_turn" && !late) {
-      // Buffer the end_turn event until finalization so waiters observe the terminal state and event together.
-      run.deferredEvents.push(entry);
-      return;
+    if (!replay && !late) {
+      if ((event.type === "tool_call" || event.type === "tool_call_update") && run.permissions) {
+        const sessionId = run.sessionId ?? run.record.external_session_id ?? "";
+        if (typeof sessionId === "string" && sessionId.length > 0) {
+          try {
+            run.permissions.observeSessionUpdate(sessionId, { sessionUpdate: event.type, ...payload }, { replay });
+          } catch {
+            // Cache observation is best effort.
+          }
+        }
+      }
+      run.events.push(entry);
+      if (event.type === "agent_message_chunk") {
+        const text = extractEventText(payload);
+        if (typeof text === "string" && text.length > 0) run.outputChunks.push(text);
+      }
+      if (event.type === "end_turn") {
+        // Buffer the end_turn event until finalization so waiters observe the terminal state and event together.
+        run.deferredEvents.push(entry);
+        return;
+      }
     }
     try {
-      this.#store.appendEvent({
-        task_id: run.taskId,
-        turn_id: late ? null : run.turnId,
-        type: entry.type,
-        payload: entry.payload,
-        unknown: entry.unknown === true,
-        replay: false,
-        late
-      });
+      this.#store.appendEvent({ task_id: run.taskId, ...entry });
     } catch {
       // Streaming events are best effort in the in-memory buffer.
     }
@@ -4631,6 +4626,8 @@ class ConductorCoreV2 {
           turn_id: event.turn_id ?? null,
           seq: event.seq,
           kind: event.type,
+          replay: event.replay === true,
+          late: event.late === true,
           payload: event.payload ?? {},
           created_at: event.ts
         })),
