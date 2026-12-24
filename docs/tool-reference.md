@@ -170,15 +170,15 @@
 
 | 字段 | 说明 |
 | - | - |
-| `timed_out` | 等待到期且未发生目标变化时为 `true`。 |
-| `task` | `TaskSummary`，字段见下表。 |
-| `pending_permissions` | 始终返回；无挂起时为 `[]`。 |
-| `events` | 仅 `include_events: true` 时出现：`{ events: [{ cursor, turn_id, seq, kind, replay, late, payload, created_at }], next_cursor, has_more }`。`replay: true` 表示 `session/load` 恢复历史回放，`late: true` 表示真实 `session/prompt` 窗口外的更新（此时 `turn_id` 为 `null`）；正文、工具摘要、usage 与活跃时间戳只统计本轮且 `replay === false && late === false` 的事件。 |
-| `result` | 仅 `include_result: true` 时出现：`{ final, turn_id, state, stop_reason, output_text, result_cursor, next_result_cursor, has_more, truncated, tool_calls_summary, usage, diagnostics, error }`。非终态时 `final: false`，ACP 驱动下 `output_text` 为当前部分输出并按 `max_chars` 分页；Codex 驱动在运行期将过程消息保留在 `events` 中，`output_text` 保持 `""`、`next_result_cursor` 保持 `"0"`，避免草稿长度推进结果游标导致漏读较短的最终答复。终态时 `final: true`，从任务记录的 `output_text` 按 `result_cursor` / `max_chars` 切片（Codex 仅返回选定的最终答复）。 |
+| `timed_out` | 等待到期且未发生目标变化时为 `true`。外部只读任务在 `wait_ms > 0` 时按剩余预算异步退避重读磁盘，状态或修订号变化、进入终态或确认原 owner 退出时提前返回。 |
+| `task` | `TaskSummary`，字段见下表，并附运行期生成的 `snapshot_source`（`"local"` 表示本地运行快照，`"disk"` 表示磁盘快照，不写入任务文件）。 |
+| `pending_permissions` | 始终返回；无挂起时为 `[]`。**注意**：当 `task.snapshot_source === "disk"` 时，挂起审批仅存在于拥有者内存，因此 `pending_permissions: []` 不代表无需审批；应结合 `task.state === "waiting_permission"` 判断并回到拥有者实例处理。 |
+| `events` | 仅 `include_events: true` 时出现：`{ events: [{ cursor, turn_id, seq, kind, replay, late, payload, created_at }], next_cursor, has_more }`。当 `task.snapshot_source === "disk"` 时，外部实例内存中没有该任务的流式事件，返回空页且 `next_cursor` 保持 `after_cursor`。`replay: true` 表示 `session/load` 恢复历史回放，`late: true` 表示真实 `session/prompt` 窗口外的更新（此时 `turn_id` 为 `null`）；正文、工具摘要、usage 与活跃时间戳只统计本轮且 `replay === false && late === false` 的事件。 |
+| `result` | 仅 `include_result: true` 时出现：`{ final, turn_id, state, stop_reason, output_text, result_cursor, next_result_cursor, has_more, truncated, tool_calls_summary, usage, diagnostics, error }`。非终态时 `final: false`，ACP 驱动下拥有者内存中的 `output_text` 为当前部分输出并按 `max_chars` 分页，外部磁盘快照（`snapshot_source === "disk"`）下为 `""`；Codex 驱动在运行期将过程消息保留在 `events` 中，`output_text` 保持 `""`、`next_result_cursor` 保持 `"0"`，避免草稿长度推进结果游标导致漏读较短的最终答复。终态时 `final: true`，从任务记录的 `output_text` 按 `result_cursor` / `max_chars` 切片（Codex 仅返回选定的最终答复）。 |
 
-`TaskSummary` 字段：`task_id`、`agent_id`、`profile_id`、`driver`、`launch`（基础 `{ command, args }`，v2.1 可选扩展含 `source`、`driver`、`signature`、`cwd_source`、`summary`）、`cwd`、`external_session_id`、`state`、`permission_mode`、`model`、`mode`、`metadata`（固定含 `bunny_item_id`、`bunny_task_id`）、`active_child`（`{ pid, started_at, command }` 或 `null`）、`active_turn_id`、`latest_turn_id`、`forced_cancel`、`last_error`、`created_at`、`updated_at`、`turns[]`（每项含 `turn_id`、`turn_index`、`state`、`stop_reason`、`error`、`diagnostics`、`forced_cancel`、`started_at`、`completed_at`）。
+`TaskSummary` 字段：`task_id`、`agent_id`、`profile_id`、`driver`、`launch`（基础 `{ command, args }`，v2.1 可选扩展含 `source`、`driver`、`signature`、`cwd_source`、`summary`）、`cwd`、`external_session_id`、`state`、`snapshot_source`（`"local"` 或 `"disk"`，按读取来源生成，不落盘）、`permission_mode`、`model`、`mode`、`metadata`（固定含 `bunny_item_id`、`bunny_task_id`）、`active_child`（`{ pid, started_at, command }` 或 `null`）、`active_turn_id`、`latest_turn_id`、`forced_cancel`、`last_error`、`created_at`、`updated_at`、`turns[]`（每项含 `turn_id`、`turn_index`、`state`、`stop_reason`、`error`、`diagnostics`、`forced_cancel`、`started_at`、`completed_at`）。
 
-**错误**：任务不存在返回 `task_not_found`；`result_cursor` 非法或参数越界返回 `invalid_params`。
+**错误**：任务不存在返回 `task_not_found`；`result_cursor` 非法或参数越界返回 `invalid_params`。外部控制操作（`acp_cancel`、`acp_respond_permission`、外部活跃任务的 `acp_dispatch` 续派/恢复）返回 `task_owner_conflict`（`details.reason: "foreign_owner"` / `"stale_revision"` / `"lock_busy"`）或 `task_owner_unknown`（`details.reason: "identity_unknown"`），不改写任务文件也不向进程发信号。
 
 ## acp_respond_permission
 
@@ -199,7 +199,7 @@
 
 **成功返回**
 
-`ok`、`task_id`、`request_id`、`applied: true`、`state`、`timed_out`、`pending_permissions`、`next_cursor`。终态时内联与 `acp_dispatch` 相同的终态结果字段（`stop_reason`、`output_text`、`truncated`、`next_result_cursor`、`tool_calls_summary`、`usage`、`diagnostics`、`error`）；非终态时附 `partial_output_text`。`wait_ms` 等待在任务完结或触发下一个待审批请求时提前返回，超时返回当前快照且不视为错误。
+`ok`、`task_id`、`request_id`、`applied: true`、`state`、`snapshot_source`、`timed_out`、`pending_permissions`、`next_cursor`。终态时内联与 `acp_dispatch` 相同的终态结果字段（`stop_reason`、`output_text`、`truncated`、`next_result_cursor`、`tool_calls_summary`、`usage`、`diagnostics`、`error`）；非终态时附 `partial_output_text`。`wait_ms` 等待在任务完结或触发下一个待审批请求时提前返回，超时返回当前快照且不视为错误。
 
 挂起项默认 300000ms 未响应时按 `reject_once` 结算（无该选项时返回 `cancelled` outcome）。`acp_cancel` 会先将该任务所有挂起请求以 `cancelled` 结算并清理定时器。
 

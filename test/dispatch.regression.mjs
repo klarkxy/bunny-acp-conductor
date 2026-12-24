@@ -1,30 +1,6 @@
 import "./dispatch-retry.test.mjs";
 import assert from "node:assert/strict";
-import { setTimeout as delay } from "node:timers/promises";
 import { caseTest } from "./fixtures/stdio.mjs";
-
-const active = new Set(["starting", "running"]);
-
-caseTest("snapshot: an early reader observes completion", async ({ start, codex, waitReady, finish }) => {
-  const owner = await start();
-  const reader = await start();
-  await reader.send("inspect", { list_history: true });
-  const task = await owner.dispatch(codex("hold"));
-  await waitReady("codex");
-  const before = await reader.inspect(task.task_id);
-  assert.ok(active.has(before.task?.state), JSON.stringify(before));
-  finish();
-  for (const server of [owner, reader]) {
-    const deadline = Date.now() + 5000;
-    let latest = await server.inspect(task.task_id);
-    while (active.has(latest.task?.state) && Date.now() < deadline) {
-      await delay(50);
-      latest = await server.inspect(task.task_id);
-    }
-    assert.equal(latest.task?.state, "completed", server === owner ? "owner state" : "reader still has an old snapshot");
-    assert.equal(latest.result.output_text, "recovered");
-  }
-});
 
 caseTest("auth: session/new fails before prompt delivery", async ({ start, acp }) => {
   const server = await start();

@@ -163,7 +163,7 @@ const TOOL_LIST = [
   },
   {
     name: "acp_inspect",
-    description: "Inspect a task (state, pending permissions, incremental events, paged result) or list recent task history.",
+    description: "Inspect a task (state, snapshot_source, pending permissions, incremental events, paged result) or list recent task history. When snapshot_source is \"disk\", live streaming text, events, and pending permissions exist only in the owning instance's memory.",
     inputSchema: {
       type: "object",
       properties: {

@@ -385,7 +385,16 @@ function matchesTask(current, expected) {
 
 function ownershipError(reason) {
   const code = reason === "identity_unknown" ? "task_owner_unknown" : "task_owner_conflict";
-  return new StoreError(code, "Task ownership could not be acquired.", { retryable: true, details: { reason } });
+  const messages = {
+    foreign_owner: "Task is owned by another conductor instance; inspect read-only or operate from the owning instance.",
+    stale_revision: "Task state changed on disk; re-read the latest snapshot before retrying.",
+    lock_busy: "Task lock is busy; retry shortly.",
+    identity_unknown: "Task ownership or child process exit could not be verified; inspect read-only and verify offline before resuming."
+  };
+  return new StoreError(code, messages[reason] ?? "Task ownership could not be acquired.", {
+    retryable: reason === "stale_revision" || reason === "lock_busy",
+    details: { reason }
+  });
 }
 
 const MAX_CLOSED_LOCAL_INSTANCES = 1024;
@@ -416,6 +425,7 @@ export class TaskStore {
   #recoverOnOpen;
   #tasks = new Map();
   #turnIndex = new Map();
+  #eventMeta = new Map();
   #activeEventsByTask = new Map();
   #activeRuntimeByTask = new Map();
   #createIdempotency = new Map();
@@ -496,10 +506,35 @@ export class TaskStore {
     return false;
   }
 
-  async #observeOwner(owner) {
+  async #observeOwner(owner, { timeoutMs } = {}) {
     if (!owner?.instance_id) return "unknown";
     if (owner.pid === process.pid && closedLocalInstances.has(owner.instance_id)) return "gone";
-    return observeProcessIncarnation(owner, this.#probe);
+    const probe = Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? { ...this.#probe, timeoutMs: Math.min(this.#probe.timeoutMs ?? timeoutMs, timeoutMs) }
+      : this.#probe;
+    return observeProcessIncarnation(owner, probe);
+  }
+
+  async observeOwner(owner, options = {}) {
+    return this.#observeOwner(owner, options);
+  }
+
+  isOwnedBySelf(record) {
+    return Boolean(record?.owner && sameOwner(record.owner, this.#owner) && !record.recovery_owner);
+  }
+
+  #applyEventMeta(record) {
+    if (!record) return record;
+    const meta = this.#eventMeta.get(record.task_id);
+    if (!meta) return record;
+    if (meta.last_event_seq > (record.last_event_seq ?? 0)) {
+      record.last_event_seq = meta.last_event_seq;
+      record.last_event_at = meta.last_event_at;
+      record.earliest_available_seq = meta.earliest_available_seq;
+    } else if (meta.earliest_available_seq > (record.earliest_available_seq ?? 1)) {
+      record.earliest_available_seq = meta.earliest_available_seq;
+    }
+    return record;
   }
 
   #isReleasedTerminalDocument(raw) {
@@ -524,11 +559,18 @@ export class TaskStore {
     if (this.#isReleasedTerminalDocument(raw) ||
         (raw.owner && !sameOwner(raw.owner, snapshot.owner))) {
       this.#unknown.delete(taskId);
-      return this.#cacheRecord(this.#hydrateRecord(raw));
+      const hydrated = this.#applyEventMeta(this.#hydrateRecord(raw));
+      if (this.isOwnedBySelf(hydrated)) return this.#cacheRecord(hydrated);
+      this.#tasks.delete(taskId);
+      return hydrated;
     }
     if (!matchesTask(raw, snapshot)) {
       this.#unknown.set(taskId, versionOf(raw));
-      if (this.#tasks.has(taskId)) this.#cacheRecord(this.#hydrateRecord(raw));
+      if (this.#tasks.has(taskId)) {
+        const hydrated = this.#applyEventMeta(this.#hydrateRecord(raw));
+        if (this.isOwnedBySelf(hydrated)) this.#cacheRecord(hydrated);
+        else this.#tasks.delete(taskId);
+      }
     }
     return null;
   }
@@ -567,6 +609,7 @@ export class TaskStore {
     this.#recoveringTasks.clear();
     this.#tasks.clear();
     this.#turnIndex.clear();
+    this.#eventMeta.clear();
     this.#activeEventsByTask.clear();
     this.#activeRuntimeByTask.clear();
     this.#createIdempotency.clear();
@@ -682,6 +725,7 @@ export class TaskStore {
   }
 
   #cacheRecord(record) {
+    this.#applyEventMeta(record);
     const cached = this.#tasks.get(record.task_id);
     if (cached && cached.last_event_seq > (record.last_event_seq ?? 0)) {
       record.last_event_seq = cached.last_event_seq;
@@ -695,16 +739,30 @@ export class TaskStore {
     return record;
   }
 
-  getRecord(taskId) {
+  // Adapted from Fei-Craft/Agent-Bridge src/agent_bridge/registry.py
+  // _task_from_disk / _require_task @ 50f154f21fb7df37aaf65dfa0883a8b771e91911.
+  getRecord(taskId, { refresh = false } = {}) {
     if (typeof taskId !== "string" || !TASK_ID_PATTERN.test(taskId)) return null;
     if (this.#unknown.has(taskId)) {
       const refreshed = this.#reconcileUnknown(taskId);
       if (refreshed) return refreshed;
     }
-    if (this.#tasks.has(taskId)) return this.#tasks.get(taskId);
+    const cached = this.#tasks.get(taskId);
+    if (cached && !refresh && this.isOwnedBySelf(cached)) return cached;
     const raw = this.#readTaskDocument(taskId);
-    if (!raw) return null;
-    return this.#cacheRecord(this.#hydrateRecord(raw));
+    if (!raw) {
+      const exists = fs.existsSync(this.#paths.taskFile(taskId));
+      if (cached && !cached.committed && !exists) return cached;
+      if (cached && !exists) this.#tasks.delete(taskId);
+      return null;
+    }
+    const fresh = this.#applyEventMeta(this.#hydrateRecord(raw));
+    if (cached && !this.isOwnedBySelf(cached)) {
+      if (matchesTask(raw, cached)) return cached;
+      this.#tasks.delete(taskId);
+    }
+    if (this.isOwnedBySelf(fresh)) return this.#cacheRecord(fresh);
+    return fresh;
   }
 
   requireRecord(taskId) {
@@ -811,13 +869,17 @@ export class TaskStore {
     for (const name of names) {
       const taskId = name.slice(0, -".json".length);
       if (!TASK_ID_PATTERN.test(taskId)) continue;
-      if (this.#tasks.has(taskId)) {
-        records.push(this.#tasks.get(taskId));
+      if (this.#unknown.has(taskId)) this.#reconcileUnknown(taskId);
+      const cached = this.#tasks.get(taskId);
+      if (cached && this.isOwnedBySelf(cached)) {
+        records.push(cached);
         continue;
       }
       const raw = this.#readTaskDocument(taskId);
       if (!raw) continue;
-      records.push(this.#hydrateRecord(raw));
+      const fresh = this.#applyEventMeta(this.#hydrateRecord(raw));
+      if (cached && !matchesTask(raw, cached)) this.#tasks.delete(taskId);
+      records.push(fresh);
     }
     return records;
   }
@@ -1023,6 +1085,11 @@ export class TaskStore {
     let maxEvents = Number.isInteger(maxEventsPerTask) && maxEventsPerTask >= 0 ? maxEventsPerTask : DEFAULT_MAX_EVENTS_PER_TASK;
     if (taskTerminal) maxEvents = Math.min(maxEvents, MAX_TERMINAL_EVENT_BUFFER);
     this.#trimBuffer(record, task_id, maxEvents);
+    this.#eventMeta.set(task_id, {
+      last_event_seq: record.last_event_seq,
+      last_event_at: record.last_event_at,
+      earliest_available_seq: record.earliest_available_seq
+    });
 
     const runtime = this.#activeRuntimeByTask.get(task_id) ?? { currentOutputChunks: [], toolCallsMap: new Map() };
     if (!entry.replay && !entry.late) {
@@ -1048,10 +1115,14 @@ export class TaskStore {
     if (kept.length === 0) {
       this.#activeEventsByTask.set(taskId, []);
       record.earliest_available_seq = (record.last_event_seq ?? 0) + 1;
+      const meta = this.#eventMeta.get(taskId);
+      if (meta) meta.earliest_available_seq = record.earliest_available_seq;
       return;
     }
     this.#activeEventsByTask.set(taskId, kept);
     record.earliest_available_seq = kept[0].seq;
+    const meta = this.#eventMeta.get(taskId);
+    if (meta) meta.earliest_available_seq = record.earliest_available_seq;
   }
 
   trimEventsForTask(taskId, maxEventsPerTask) {

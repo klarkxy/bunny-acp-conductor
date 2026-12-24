@@ -3068,6 +3068,7 @@ class ConductorCoreV2 {
   #closing = null;
   #closeRequested = false;
   #background = new Set();
+  #closeWaiters = new Set();
   #activeRuns = new Map();
   #uncommittedFinals = new Map();
   #reservations = new DispatchReservations();
@@ -3186,6 +3187,14 @@ class ConductorCoreV2 {
   async close() {
     if (this.#closing) return this.#closing;
     this.#closeRequested = true;
+    for (const wake of [...this.#closeWaiters]) {
+      try {
+        wake();
+      } catch {
+        // Close notification is best effort.
+      }
+    }
+    this.#closeWaiters.clear();
     this.#reservations.clear(v2Error(ERROR_CODES.INTERNAL_ERROR, "Conductor runtime is closing.", {
       details: { reason: "runtime_closing" }
     }));
@@ -3383,8 +3392,61 @@ class ConductorCoreV2 {
     return local && local.latest_turn_id === record.latest_turn_id ? structuredClone(local) : record;
   }
 
+  #ownerKey(owner) {
+    if (!owner || typeof owner !== "object") return "";
+    return `${owner.instance_id ?? ""}|${owner.pid ?? ""}|${owner.process_started_at ?? ""}`;
+  }
+
+  #readTaskSnapshot(store, taskId) {
+    const stored = store.getRecord(taskId);
+    if (!stored) return null;
+    const local = this.#uncommittedFinals.get(taskId);
+    if (local && local.latest_turn_id === stored.latest_turn_id) {
+      return { record: structuredClone(local), source: "local" };
+    }
+    if (this.#activeRuns.has(taskId)) {
+      return { record: stored, source: "local" };
+    }
+    return { record: stored, source: "disk" };
+  }
+
+  #snapshotSourceFor(record, { turnId = null, fromUncommitted = false } = {}) {
+    if (!record) return "local";
+    const current = turnId === null || turnId === record.latest_turn_id;
+    if (!current) return "disk";
+    if (fromUncommitted) return "local";
+    const local = this.#uncommittedFinals.get(record.task_id);
+    if (local && local.latest_turn_id === record.latest_turn_id) return "local";
+    const run = this.#activeRuns.get(record.task_id);
+    if (run && (turnId === null || run.turnId === turnId)) return "local";
+    return "disk";
+  }
+
+  #sleepInspect(ms) {
+    if (!(ms > 0) || this.#closeRequested) return Promise.resolve("closed");
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const finish = (reason) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        this.#closeWaiters.delete(onClose);
+        resolve(reason);
+      };
+      const onClose = () => finish("closed");
+      this.#closeWaiters.add(onClose);
+      timer = setTimeout(() => finish("timeout"), ms);
+    });
+  }
+
   #buildDispatchSnapshot(record, turn, maxChars, keyed) {
-    record = this.#readOutcome(record);
+    const uncommitted = this.#uncommittedFinals.get(record.task_id);
+    const fromUncommitted = Boolean(uncommitted && uncommitted.latest_turn_id === record.latest_turn_id);
+    if (fromUncommitted) record = structuredClone(uncommitted);
     turn = (turn?.turn_id ? record.turns.find((item) => item.turn_id === turn.turn_id) : null) ?? this.#latestTurn(record);
     const current = turn.turn_id === record.latest_turn_id;
     const state = current ? record.lifecycle_state : turn.state;
@@ -3395,6 +3457,7 @@ class ConductorCoreV2 {
       turn_id: turn.turn_id,
       external_session_id: turn.external_session_id ?? (current ? record.external_session_id : null),
       state,
+      snapshot_source: this.#snapshotSourceFor(record, { turnId: turn.turn_id, fromUncommitted }),
       cwd: record.cwd,
       cwd_source: record.launch?.cwd_source ?? 'stored',
       ...(record.launch?.cwd_source === 'service' ? { cwd_hint: 'Pass cwd explicitly to run in your project workspace.' } : {}),
@@ -4682,12 +4745,12 @@ class ConductorCoreV2 {
     };
   }
 
-  #buildInspectDetail(record, args, timedOut, parsedResultCursor) {
-    const pending = this.#coordinator.listPending(record.task_id);
+  #buildInspectDetail(record, args, timedOut, parsedResultCursor, snapshotSource = this.#snapshotSourceFor(record)) {
+    const pending = snapshotSource === "local" ? this.#coordinator.listPending(record.task_id) : [];
     const response = {
       ok: true,
       timed_out: timedOut === true,
-      task: toTaskSummary(record),
+      task: { ...toTaskSummary(record), snapshot_source: snapshotSource },
       pending_permissions: pending
     };
     if (args.include_events === true) {
@@ -4716,66 +4779,120 @@ class ConductorCoreV2 {
     return response;
   }
 
+  // Adapted from openclaw/acpx src/session/watch.ts runningOwner @ efc2088abc49b0cb4fb867b4df9707b5ce90f72e.
   async #inspect(args) {
     this.#assertOpen();
     const store = await this.#ensureStore();
     if (args.task_id === undefined || args.list_history === true) {
       const tasks = store.listTasks({ limit: args.limit ?? 20 }).map((task) => {
-        const outcome = this.#readOutcome(task);
-        return outcome === task ? task : toTaskSummary(outcome);
+        const local = this.#uncommittedFinals.get(task.task_id);
+        const fromUncommitted = Boolean(local && local.latest_turn_id === task.latest_turn_id);
+        const summary = fromUncommitted ? toTaskSummary(structuredClone(local)) : task;
+        const snapshotSource = (fromUncommitted || this.#activeRuns.has(task.task_id)) ? "local" : "disk";
+        return { ...summary, snapshot_source: snapshotSource };
       });
       return { ok: true, tasks };
     }
     const taskId = args.task_id;
-    let record = store.getRecord(taskId);
-    if (!record) {
+    let snapshot = this.#readTaskSnapshot(store, taskId);
+    if (!snapshot) {
       throw v2Error(ERROR_CODES.TASK_NOT_FOUND, "Conductor task " + taskId + " was not found.", {
         retryable: false,
         details: { task_id: taskId }
       });
     }
-    record = this.#readOutcome(record);
+    let { record, source } = snapshot;
     const parsedResultCursor = args.include_result !== false || args.result_cursor !== undefined
       ? this.#parseInspectResultCursor(record, args.result_cursor)
       : undefined;
     const waitMs = args.wait_ms ?? 0;
-    if (waitMs <= 0 || v2TerminalPhase(record.lifecycle_state) || record.lifecycle_state === "waiting_permission") {
-      return this.#buildInspectDetail(record, args, false, parsedResultCursor);
+    if (waitMs <= 0 || v2TerminalPhase(record.lifecycle_state) ||
+        (source === "local" && record.lifecycle_state === "waiting_permission")) {
+      return this.#buildInspectDetail(record, args, false, parsedResultCursor, source);
     }
     const baseline = {
+      revision: record.revision ?? 0,
       state: record.lifecycle_state,
+      latestTurnId: record.latest_turn_id ?? null,
+      activeTurnId: record.active_turn_id ?? null,
+      ownerKey: this.#ownerKey(record.owner),
       cursor: record.last_event_seq ?? 0,
-      pending: this.#pendingSignature(taskId)
+      pending: source === "local" ? this.#pendingSignature(taskId) : ""
+    };
+    const isChanged = (current, currentSource) => {
+      const state = current.lifecycle_state;
+      if (v2TerminalPhase(state)) return true;
+      if (currentSource === "local" && state === "waiting_permission") return true;
+      if (state !== baseline.state) return true;
+      if ((current.latest_turn_id ?? null) !== baseline.latestTurnId) return true;
+      if ((current.active_turn_id ?? null) !== baseline.activeTurnId) return true;
+      if (this.#ownerKey(current.owner) !== baseline.ownerKey) return true;
+      if (currentSource === "local") {
+        if ((current.last_event_seq ?? 0) !== baseline.cursor) return true;
+        if (this.#pendingSignature(taskId) !== baseline.pending) return true;
+      }
+      return false;
     };
     const deadline = Date.now() + waitMs;
     let timedOut = false;
+    let backoffMs = 25;
+    let lastOwnerProbeAt = Date.now();
     for (;;) {
       if (this.#closeRequested) break;
-      record = this.#readOutcome(store.getRecord(taskId) ?? record);
-      const state = record.lifecycle_state;
-      const pendingSig = this.#pendingSignature(taskId);
-      const changed = v2TerminalPhase(state) ||
-        state === "waiting_permission" ||
-        state !== baseline.state ||
-        (record.last_event_seq ?? 0) !== baseline.cursor ||
-        pendingSig !== baseline.pending;
-      if (changed) break;
+      snapshot = this.#readTaskSnapshot(store, taskId);
+      if (!snapshot) break;
+      record = snapshot.record;
+      source = snapshot.source;
+      if (isChanged(record, source)) break;
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         timedOut = true;
         break;
       }
       const run = this.#activeRuns.get(taskId);
-      if (!run) break;
-      const signal = await this.#awaitRunSignal(run, remaining);
-      if (signal === "closed") break;
-      if (signal === "timeout") {
-        timedOut = true;
-        break;
+      if (run) {
+        const signal = await this.#awaitRunSignal(run, remaining);
+        if (signal === "closed") break;
+        if (signal === "timeout") {
+          timedOut = true;
+          break;
+        }
+        continue;
       }
+      const nowMs = Date.now();
+      if (record.owner?.instance_id && nowMs - lastOwnerProbeAt >= 250) {
+        const beforeRevision = record.revision ?? 0;
+        const beforeOwnerKey = this.#ownerKey(record.owner);
+        const ownerState = await store.observeOwner(record.owner, { timeoutMs: Math.min(remaining, 1500) });
+        lastOwnerProbeAt = Date.now();
+        if (this.#closeRequested) break;
+        const afterSnapshot = this.#readTaskSnapshot(store, taskId);
+        if (afterSnapshot) {
+          record = afterSnapshot.record;
+          source = afterSnapshot.source;
+        }
+        if ((record.revision ?? 0) !== beforeRevision || this.#ownerKey(record.owner) !== beforeOwnerKey) {
+          if (isChanged(record, source)) break;
+          continue;
+        }
+        if (ownerState === "gone") break;
+        if (Date.now() >= deadline) {
+          timedOut = true;
+          break;
+        }
+      }
+      const sleepMs = Math.min(backoffMs, Math.max(1, deadline - Date.now()));
+      backoffMs = Math.min(backoffMs * 2, 250);
+      const signal = await this.#sleepInspect(sleepMs);
+      if (signal === "closed") break;
     }
-    record = store.getRecord(taskId) ?? record;
-    return this.#buildInspectDetail(this.#readOutcome(record), args, timedOut, parsedResultCursor);
+    const finalSnapshot = this.#readTaskSnapshot(store, taskId);
+    if (finalSnapshot) {
+      record = finalSnapshot.record;
+      source = finalSnapshot.source;
+    }
+    if (timedOut && isChanged(record, source)) timedOut = false;
+    return this.#buildInspectDetail(record, args, timedOut, parsedResultCursor, source);
   }
 
   async #respondPermission(args) {
@@ -4813,13 +4930,16 @@ class ConductorCoreV2 {
         request_id: args.request_id,
         applied: true,
         state: "running",
+        snapshot_source: "local",
         timed_out: timedOut,
         pending_permissions: [],
         next_cursor: 0,
         partial_output_text: ""
       };
     }
-    record = this.#readOutcome(record);
+    const uncommitted = this.#uncommittedFinals.get(record.task_id);
+    const fromUncommitted = Boolean(uncommitted && uncommitted.latest_turn_id === record.latest_turn_id);
+    if (fromUncommitted) record = structuredClone(uncommitted);
     const state = record.lifecycle_state;
     const pending = this.#coordinator.listPending(args.task_id);
     const base = {
@@ -4828,6 +4948,7 @@ class ConductorCoreV2 {
       request_id: args.request_id,
       applied: true,
       state,
+      snapshot_source: this.#snapshotSourceFor(record, { fromUncommitted }),
       timed_out: timedOut,
       pending_permissions: pending,
       next_cursor: record.last_event_seq ?? 0
