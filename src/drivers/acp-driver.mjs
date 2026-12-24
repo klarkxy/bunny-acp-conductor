@@ -8,6 +8,7 @@ import {
   applySessionConfigResponse,
   applySessionConfigUpdate,
   createSessionConfigState,
+  findConfigOption,
   getModeConfigMeta,
   getModelConfigMeta,
   isMethodNotFoundError,
@@ -484,11 +485,11 @@ export class AcpDriver {
       if (!resumed) {
         progress("session_new", "session/new");
         run.phase = "session_new";
-        let createdResult = null;
         try {
-          createdResult = await connection.newSession({
+          await connection.newSession({
             cwd, mcpServers: servers,
             onSyncResult: ({ ok, result }) => {
+              if (ok) applySessionConfigResponse(sessionConfig, result);
               run.phase = "setup";
               if (ok && isPlainObject(result) && typeof result.sessionId === "string" && result.sessionId.length > 0) {
                 run.sessionId = result.sessionId;
@@ -513,7 +514,6 @@ export class AcpDriver {
             reason: "invalid_session_id"
           });
         }
-        applySessionConfigResponse(sessionConfig, createdResult);
         emitSessionId(run.sessionId);
         if (run.cancelRequested) return completePrePromptCancel();
         throwIfClosedBeforePrompt();
@@ -538,11 +538,13 @@ export class AcpDriver {
           progress("session_load", "session/load");
           run.phase = "load";
           try {
-            const loadedResult = await connection.loadSession({
+            await connection.loadSession({
               sessionId: externalSessionId, cwd, mcpServers: servers,
-              onSyncResult: () => { run.phase = "draining"; }
+              onSyncResult: ({ ok, result }) => {
+                if (ok) applySessionConfigResponse(sessionConfig, result);
+                run.phase = "draining";
+              }
             });
-            applySessionConfigResponse(sessionConfig, loadedResult);
             // Delivery is synchronous. Debounce trailing post-load updates until
             // a bounded quiet interval elapses, waking immediately on cancel/exit.
             await drainPostLoadUpdates();
@@ -561,15 +563,15 @@ export class AcpDriver {
           progress("session_resume", "session/resume");
           run.phase = "session_resume";
           try {
-            const resumedResult = await connection.resumeSession({
+            await connection.resumeSession({
               sessionId: externalSessionId,
               cwd,
               mcpServers: servers,
-              onSyncResult: ({ ok }) => {
+              onSyncResult: ({ ok, result }) => {
+                if (ok) applySessionConfigResponse(sessionConfig, result);
                 run.phase = ok ? "setup" : "session_resume_failed";
               }
             });
-            applySessionConfigResponse(sessionConfig, resumedResult);
             diagnostics.session_restore_method = "session/resume";
           } catch (error) {
             resetSessionConfigState(sessionConfig);
@@ -616,7 +618,6 @@ export class AcpDriver {
             current_mode: modeMeta.currentModeId,
             available_modes: modeMeta.availableModeIds
           };
-          if (modeMeta.currentModeId) diagnostics.applied_mode = modeMeta.currentModeId;
         } else {
           let modeApplied = false;
           let modeResp = null;
@@ -643,7 +644,6 @@ export class AcpDriver {
                 if (fallbackAcpError.code === ERROR_CODES.AUTH_REQUIRED) throw fallbackAcpError;
                 if (isMethodNotFoundError(fallbackAcpError)) {
                   diagnostics.mode_not_supported = true;
-                  if (modeMeta.currentModeId) diagnostics.applied_mode = modeMeta.currentModeId;
                 } else {
                   throw driverError(ERROR_CODES.SESSION_SETUP_FAILED, `Failed to apply session mode "${mode}" before prompting.`, {
                     phase: "session_setup",
@@ -658,7 +658,6 @@ export class AcpDriver {
               }
             } else if (isMethodNotFoundError(acpError)) {
               diagnostics.mode_not_supported = true;
-              if (modeMeta.currentModeId) diagnostics.applied_mode = modeMeta.currentModeId;
             } else {
               throw driverError(ERROR_CODES.SESSION_SETUP_FAILED, `Failed to apply session mode "${mode}" before prompting.`, {
                 phase: "session_setup",
@@ -672,17 +671,21 @@ export class AcpDriver {
             }
           }
           if (modeApplied) {
-            const responseHasModeState = isPlainObject(modeResp) && (
+            const responseHasConfigOptions = isPlainObject(modeResp) && (
               Array.isArray(modeResp.configOptions) ||
-              Array.isArray(modeResp.config_options) ||
-              isPlainObject(modeResp.modes)
+              Array.isArray(modeResp.config_options)
             );
-            if (responseHasModeState) {
+            const responseHasModesBlock = isPlainObject(modeResp) && isPlainObject(modeResp.modes);
+            if (responseHasConfigOptions || responseHasModesBlock) {
               applySessionConfigResponse(sessionConfig, modeResp);
-              if (Array.isArray(modeResp.configOptions) || Array.isArray(modeResp.config_options)) {
+              if (responseHasConfigOptions) {
                 diagnostics.config_options_refreshed = true;
               }
             }
+            const responseHasModeState = responseHasModesBlock || (
+              responseHasConfigOptions &&
+              findConfigOption(sessionConfig, { category: "mode", id: "mode" }) !== null
+            );
             if (modeMethod === "session/set_config_option") {
               const confirmedMode = getModeConfigMeta(sessionConfig).currentModeId;
               if (confirmedMode === mode) {
@@ -714,6 +717,8 @@ export class AcpDriver {
             } else {
               sessionConfig.appliedMode = mode;
               if (sessionConfig.legacyModes) sessionConfig.legacyModes.currentModeId = mode;
+              const modeOpt = findConfigOption(sessionConfig, { category: "mode", id: "mode" });
+              if (modeOpt) modeOpt.currentValue = mode;
               diagnostics.applied_mode = mode;
             }
           }
@@ -778,7 +783,7 @@ export class AcpDriver {
             if (
               isMethodNotFoundError(acpError) &&
               modelMeta.transport === "config_option" &&
-              sessionConfig.legacyModels !== null
+              (sessionConfig.legacyModels !== null || !modelMeta.advertised)
             ) {
               usedMethod = "session/set_model";
               try {
@@ -794,7 +799,6 @@ export class AcpDriver {
                 if (fallbackAcpError.code === ERROR_CODES.AUTH_REQUIRED) throw fallbackAcpError;
                 if (isMethodNotFoundError(fallbackAcpError)) {
                   diagnostics.model_not_supported = true;
-                  if (modelMeta.currentModelId) diagnostics.applied_model = modelMeta.currentModelId;
                 } else {
                   throw driverError(ERROR_CODES.SESSION_SETUP_FAILED, `Failed to apply model "${model}" before prompting.`, {
                     phase: "session_setup",
@@ -810,7 +814,6 @@ export class AcpDriver {
               }
             } else if (isMethodNotFoundError(acpError)) {
               diagnostics.model_not_supported = true;
-              if (modelMeta.currentModelId) diagnostics.applied_model = modelMeta.currentModelId;
             } else {
               throw driverError(ERROR_CODES.SESSION_SETUP_FAILED, `Failed to apply model "${model}" before prompting.`, {
                 phase: "session_setup",
@@ -1066,16 +1069,16 @@ export class AcpDriver {
       if (!run.connection) {
         const preSpawnGraceMs = Math.min(Math.max(graceMs, 200), 2000);
         const settledOutcome = await raceWithTimeout(run.promptSettled, preSpawnGraceMs);
-        if (settledOutcome !== null && settledOutcome.ok) {
-          const stopReason = isPlainObject(settledOutcome.result) ? settledOutcome.result.stopReason : null;
-          if (stopReason === "cancelled") {
-            run.cancelOutcome = { cancelled: true, forcedCancel: false };
-            run.cancelFinished = true;
-            return run.cancelOutcome;
-          }
+        if (settledOutcome !== null) {
+          const stopReason = settledOutcome.ok && isPlainObject(settledOutcome.result)
+            ? settledOutcome.result.stopReason
+            : null;
+          run.cancelOutcome = { cancelled: stopReason === "cancelled", forcedCancel: false };
+          run.cancelFinished = true;
+          return run.cancelOutcome;
         }
         if (!run.connection) {
-          run.cancelOutcome = { cancelled: true, forcedCancel: false };
+          run.cancelOutcome = { cancelled: false, forcedCancel: false };
           run.cancelFinished = true;
           return run.cancelOutcome;
         }

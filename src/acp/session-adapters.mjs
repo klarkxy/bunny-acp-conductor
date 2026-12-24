@@ -726,7 +726,9 @@ export function applySessionConfigUpdate(state, normalizedEvent) {
     );
     if (currentModeId) {
       const existing = state.legacyModes?.availableModeIds ?? [];
-      const availableModeIds = existing.includes(currentModeId) ? [...existing] : [currentModeId, ...existing];
+      const availableModeIds = existing.length > 0
+        ? (existing.includes(currentModeId) ? [...existing] : [currentModeId, ...existing])
+        : [];
       state.legacyModes = { currentModeId, availableModeIds };
       const modeOpt = findConfigOption(state, { category: "mode", id: "mode" });
       if (modeOpt) modeOpt.currentValue = currentModeId;

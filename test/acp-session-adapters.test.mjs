@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 import { AcpDriver } from "../src/drivers/acp-driver.mjs";
 import {
   adaptLaunchPlanForAcp,
+  applySessionConfigUpdate,
+  createSessionConfigState,
+  getModeConfigMeta,
   resolveAcpAgentAdapter,
   resolveGeminiCommandArgs
 } from "../src/acp/session-adapters.mjs";
@@ -398,6 +401,7 @@ caseTest("Kimi contract refreshes configOptions after model selection, skips for
   assert.equal(first.diagnostics.acp_adapter, "kimi");
   assert.equal(first.diagnostics.mode_not_supported, true);
   assert.equal(first.diagnostics.mode_warning?.reason, "mode_not_advertised");
+  assert.equal(first.diagnostics.applied_mode, undefined);
   assert.equal(first.diagnostics.applied_model, "kimi-k2-thinking");
   assert.equal(first.diagnostics.config_options_refreshed, true);
   const thinkingOption = first.diagnostics.config_options?.find((opt) => opt.id === "thinking");
@@ -422,6 +426,7 @@ caseTest("Kimi contract refreshes configOptions after model selection, skips for
   });
   assert.equal(second.state, "completed", JSON.stringify(second));
   assert.equal(second.diagnostics.applied_mode, "plan");
+  assert.equal(second.diagnostics.config_options?.find((opt) => opt.id === "mode")?.current_value, "plan");
   assert.equal((await server.inspect(first.task_id)).task.mode, "plan");
 
   const third = await server.dispatch({
@@ -807,6 +812,7 @@ test("Gemini identity ignores agent_id labels and cmd-wrapper version probe pass
       shimType: "cmd-wrapper"
     };
     const wrappedRes = await adaptLaunchPlanForAcp(cmdWrapperPlan, {
+      platform: "win32",
       readVersionOutput: async (_cmd, _args, _timeout, opts) => {
         seenVerbatim = opts?.windowsVerbatimArguments ?? false;
         return "0.32.5";
@@ -944,4 +950,46 @@ caseTest("empty candidate arrays still attempt RPCs, notification-confirmed empt
   assert.equal(afterCancel.task.state, "cancelled", JSON.stringify(afterCancel));
   assert.equal(afterCancel.task.model, "claude-opus-4-1");
   assert.equal(afterCancel.task.mode, "plan");
+});
+
+test("current_mode_update without advertised candidates keeps availableModeIds null and concurrent cancel on startup failure reports cancelled=false", async () => {
+  // 1. current_mode_update on an unadvertised session must NOT manufacture a 1-element candidate allowlist.
+  const cfg = createSessionConfigState();
+  applySessionConfigUpdate(cfg, {
+    type: "current_mode_update",
+    payload: { currentModeId: "default" }
+  });
+  const modeMeta = getModeConfigMeta(cfg);
+  assert.equal(modeMeta.currentModeId, "default");
+  assert.equal(modeMeta.availableModeIds, null);
+
+  // 2. Concurrent cancel while pre-connection startup throws must NOT report cancelled=true.
+  const dir = createTempDir("bac-cancel-startup-fail-");
+  try {
+    const driver = new AcpDriver({
+      launchPlan: {
+        spawnCommand: process.execPath,
+        spawnArgs: [fakeAdapterPath, "--profile", "generic"],
+        env: process.env
+      }
+    });
+    let cancelPromise = null;
+    const turnPromise = driver.runTurn({
+      cwd: dir,
+      promptBlocks: normalizePromptBlocks("hello"),
+      onProgress: (info) => {
+        if (info?.phase === "spawn") {
+          cancelPromise = driver.cancel({ reason: "abort", graceMs: 500 });
+          throw new Error("startup_failed_before_connection");
+        }
+      }
+    });
+    await assert.rejects(turnPromise, (error) => error.code === "internal_error");
+    assert.ok(cancelPromise, "cancel must have been triggered during spawn");
+    const cancelOutcome = await cancelPromise;
+    assert.equal(cancelOutcome.cancelled, false);
+    await driver.close();
+  } finally {
+    removeTempDir(dir);
+  }
 });
