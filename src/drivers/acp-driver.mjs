@@ -85,6 +85,13 @@ export class AcpDriver {
     this._requestTimeoutMs = requestTimeoutMs;
     this._replayDrainQuietMs = normalizeNonNegativeMs(replayDrainQuietMs, "replayDrainQuietMs");
     this._replayDrainMaxMs = normalizeNonNegativeMs(replayDrainMaxMs, "replayDrainMaxMs");
+    if (
+      this._replayDrainQuietMs !== undefined &&
+      this._replayDrainMaxMs !== undefined &&
+      this._replayDrainQuietMs > this._replayDrainMaxMs
+    ) {
+      throw new TypeError("replayDrainQuietMs must not exceed replayDrainMaxMs");
+    }
     this._connection = null;
     this._activeRun = null;
     this._closed = false;
@@ -355,11 +362,12 @@ export class AcpDriver {
           : DEFAULT_REPLAY_DRAIN_MAX_MS;
         const maxMs = this._replayDrainMaxMs !== undefined ? this._replayDrainMaxMs : defaultMaxMs;
         const quietMs = this._replayDrainQuietMs !== undefined ? this._replayDrainQuietMs : DEFAULT_REPLAY_DRAIN_QUIET_MS;
-        const effectiveQuietMs = Math.min(quietMs, maxMs);
-        if (effectiveQuietMs <= 0) return Promise.resolve();
+        if (maxMs <= 0 || quietMs <= 0) return Promise.resolve();
+        const effectiveQuietMs = quietMs >= maxMs ? Math.max(1, Math.floor(maxMs / 2)) : quietMs;
         return new Promise((resolve, reject) => {
           let settled = false;
           let sawUpdate = false;
+          let lastUpdateAt = 0;
           let quietTimer = null;
           let maxTimer = null;
           let unsubscribeExit = () => {};
@@ -381,11 +389,13 @@ export class AcpDriver {
           run.wakeDrain = () => finish();
           run.onDrainingUpdate = () => {
             sawUpdate = true;
+            lastUpdateAt = Date.now();
             scheduleQuiet();
           };
           unsubscribeExit = connection.onExit(() => finish());
+          scheduleQuiet();
           maxTimer = setTimeout(() => {
-            if (sawUpdate) {
+            if (sawUpdate && Date.now() - lastUpdateAt < effectiveQuietMs) {
               finish(driverError(ERROR_CODES.SESSION_SETUP_FAILED, "Session replay did not drain.", {
                 phase: "session_load",
                 reason: "replay_drain_timeout"
@@ -394,7 +404,6 @@ export class AcpDriver {
             }
             finish();
           }, maxMs);
-          scheduleQuiet();
         });
       };
 
@@ -642,7 +651,29 @@ export class AcpDriver {
           // Pending permission cancellation is best effort.
         }
       }
-      if (run.sessionId && run.promptDispatched) {
+      if (!run.promptDispatched) {
+        const prePromptGraceMs = Math.min(graceMs, 50);
+        const settledOutcome = prePromptGraceMs > 0
+          ? await raceWithTimeout(run.promptSettled, prePromptGraceMs)
+          : null;
+        if (settledOutcome !== null && settledOutcome.ok) {
+          const stopReason = isPlainObject(settledOutcome.result) ? settledOutcome.result.stopReason : null;
+          if (stopReason === "cancelled") {
+            run.cancelOutcome = { cancelled: true, forcedCancel: false };
+            return run.cancelOutcome;
+          }
+        }
+        try {
+          await connection.close({ gracefulMs: 100, killTimeoutMs: 500 });
+        } catch {
+          // Process exit confirmation is checked below.
+        }
+        const confirmed = !connection.processAlive && connection.exitInfo?.kind !== "forced_close";
+        run.cancelOutcome = { cancelled: confirmed, forcedCancel: false };
+        run.cancelFinished = true;
+        return run.cancelOutcome;
+      }
+      if (run.sessionId) {
         for (const toolCallId of [...run.activeToolCalls.keys()]) {
           run.emitUpdate({
             type: "tool_call_update",

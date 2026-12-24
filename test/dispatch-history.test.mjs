@@ -185,6 +185,52 @@ caseTest("cancelling replay drain skips session config and session/cancel with u
   } while (!detail.result.final);
 });
 
+caseTest("cancelling during a hung session/set_mode converges cleanly without forced_cancel", async ({ start, acp, dir }) => {
+  const server = await start();
+  const args = acp("prompt-scopes");
+  const trace = join(dir, "hang-config.jsonl");
+  args.args.push("--hang-config-after-load", "--trace", trace);
+  const { task_id } = await server.dispatch({ ...args, mode: "plan" });
+  await server.dispatch({ task_id, prompt: "hung-mode", wait_ms: 0 });
+  const deadline = Date.now() + 8000;
+  let sent;
+  do {
+    await new Promise(resolve => setTimeout(resolve, 40));
+    const lines = readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line).message);
+    const loadIdx = lines.findIndex(message => message.method === "session/load");
+    sent = loadIdx >= 0 ? lines.slice(loadIdx + 1) : [];
+    assert.ok(Date.now() < deadline, "expected session/set_mode to be sent after load");
+  } while (!sent.some(message => message.method === "session/set_mode"));
+  const cancelStart = Date.now();
+  assert.equal((await server.send("cancel", { task_id })).accepted, true);
+  let detail;
+  do {
+    detail = await server.send("inspect", { task_id, wait_ms: 100 });
+    assert.ok(Date.now() < deadline, "expected hung config cancellation to settle");
+  } while (!detail.result.final);
+  assert.ok(Date.now() - cancelStart < 2500, "pre-prompt cancel should not wait full 3s prompt grace");
+  assert.equal(detail.task.state, "cancelled");
+  assert.equal(detail.task.forced_cancel, false);
+  assert.equal(detail.result.diagnostics.forced_cancel, false);
+  assert.equal(detail.result.diagnostics.prompt_delivered, false);
+  assert.equal(detail.result.diagnostics.retry_safe, true);
+  const storedTurn = history(dir, task_id)[1];
+  assert.equal(storedTurn.forced_cancel, false);
+  assert.equal(storedTurn.diagnostics.prompt_delivered, false);
+  assert.equal(storedTurn.diagnostics.retry_safe, true);
+  const allMessages = readFileSync(trace, "utf8").trim().split("\n").map(line => JSON.parse(line).message);
+  assert.equal(allMessages.some(message => message.method === "session/cancel"), false);
+  assert.equal(allMessages.filter(message => message.method === "session/prompt").length, 1);
+  // Follow-up without force_resume is allowed because forced_cancel is false.
+  const resumed = await server.dispatch({ task_id, prompt: "after-config-cancel", wait_ms: 0 });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal((await server.send("cancel", { task_id })).accepted, true);
+  do {
+    detail = await server.send("inspect", { task_id, wait_ms: 100 });
+    assert.ok(Date.now() < deadline, "expected follow-up cancel to settle");
+  } while (!detail.result.final);
+});
+
 caseTest("replay drain timeout fails with prompt_delivered=false and retry_safe=true", async ({ start, acp, dir }) => {
   const server = await start();
   const args = acp("prompt-scopes");
