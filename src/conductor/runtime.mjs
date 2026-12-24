@@ -7,7 +7,7 @@ import { ERROR_CODES, createError, invalidParams, isPlainObject } from "../error
 import { TaskStore, TERMINAL_LIFECYCLE_STATES, ACTIVE_LIFECYCLE_STATES, toTaskSummary, phaseFromState } from "../task-store.mjs";
 import { discoverAgents } from "../discovery.mjs";
 import { resolveAgentLaunchPlan } from '../launch-plan.mjs';
-import { cachedAgent, registeredCustomAgent } from '../discovery.mjs';
+import { cachedAgent, cachedAvailableIds, registeredCustomAgent } from '../discovery.mjs';
 import { loadOptionalProfilesConfig } from "../profiles.mjs";
 import { createAgentDriver } from "../drivers/index.mjs";
 import { resolveDataDir } from "../paths.mjs";
@@ -3547,11 +3547,17 @@ class ConductorCoreV2 {
       throw v2Error('agent_not_available', 'Cached profile is missing. Refresh discovery.', { retryable: false });
     }
     if (!agent || agent.available !== true) {
+      const machineAvailableIds = cachedAvailableIds(dataDir, {
+        configPath,
+        env: this.#env(),
+        platform: this.#platform(),
+        ...(Number.isFinite(this.#options.cacheTtlMs) ? { cacheTtlMs: this.#options.cacheTtlMs } : {})
+      });
       throw v2Error("agent_not_available", "Agent " + agentId + " is not available on this machine.", {
         retryable: false,
         details: {
           agent_id: agentId,
-          available_ids: availableIds,
+          available_ids: machineAvailableIds.length > 0 ? machineAvailableIds : availableIds,
           reason: agent ? (agent.reason ?? "probe_failed") : "not_found",
           ...(typeof agent?.probe_level === "string" ? { probe_level: agent.probe_level } : {}),
           ...(isPlainObject(agent?.readiness) ? { readiness: agent.readiness } : {}),
@@ -4166,11 +4172,17 @@ class ConductorCoreV2 {
     const result = await discoverAgents(discoveryOptions);
     const agents = Array.isArray(result.agents) ? result.agents.map(v2PublicAgentSnapshot).filter(Boolean) : [];
     if (sessionPreflight && args.agent_id && agents.length === 0) {
+      const machineAvailableIds = cachedAvailableIds(this.#dataDir(), {
+        configPath: this.#configPath(),
+        env: this.#env(),
+        platform: this.#platform(),
+        ...(Number.isFinite(this.#options.cacheTtlMs) ? { cacheTtlMs: this.#options.cacheTtlMs } : {})
+      });
       throw v2Error("agent_not_available", "Agent " + args.agent_id + " is not registered or known.", {
         retryable: false,
         details: {
           agent_id: args.agent_id,
-          available_ids: Array.isArray(result.available_ids) ? [...result.available_ids] : [],
+          available_ids: machineAvailableIds,
           reason: "not_found"
         }
       });

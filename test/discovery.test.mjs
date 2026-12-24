@@ -1046,3 +1046,170 @@ test("discovery cache invalidates on executable removal or config change, refres
   assert.equal(vanished.reason, "executable_not_found");
   assert.equal(vanished.failure_phase, "resolve");
 });
+
+test("ACP probe handles incoming same-ID agent requests without collision and maps -32000 auth errors", async (t) => {
+  const root = tempDir(t, "bac-discovery-acp-incoming-");
+  const dataDir = path.join(root, "data");
+  const projectDir = path.join(root, "workspace");
+  fs.mkdirSync(projectDir, { recursive: true });
+  const env = isolatedEnv({ PATH: path.join(root, "empty-bin") });
+
+  // Agent sends incoming id=1 (session/request_permission) during initialize and id=2 (fs/read_text_file) during session/new,
+  // waiting for client replies before returning each response.
+  const repliesPath = path.join(root, "replies.jsonl");
+  const interactiveAgent = path.join(root, "interactive-acp.mjs");
+  fs.writeFileSync(interactiveAgent, `
+    import fs from "node:fs";
+    import { createInterface } from "node:readline";
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+    let pendingInitId = null;
+    let pendingSessionId = null;
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") {
+        pendingInitId = msg.id;
+        send({ jsonrpc: "2.0", id: 1, method: "session/request_permission", params: { sessionId: "s0" } });
+        return;
+      }
+      if (msg.method === "session/new") {
+        pendingSessionId = msg.id;
+        send({ jsonrpc: "2.0", id: 2, method: "fs/read_text_file", params: { path: "README.md" } });
+        return;
+      }
+      if (msg.id === 1 && !msg.method) {
+        fs.appendFileSync(${JSON.stringify(repliesPath)}, JSON.stringify(msg) + "\\n");
+        send({ jsonrpc: "2.0", id: pendingInitId, result: { protocolVersion: 1, agentInfo: { name: "interactive", version: "1.0" }, agentCapabilities: { loadSession: true } } });
+        return;
+      }
+      if (msg.id === 2 && !msg.method) {
+        fs.appendFileSync(${JSON.stringify(repliesPath)}, JSON.stringify(msg) + "\\n");
+        send({ jsonrpc: "2.0", id: pendingSessionId, result: { sessionId: "sess-interactive" } });
+      }
+    });
+  `, "utf8");
+
+  const preflightRes = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "interactive-acp", command: process.execPath, args: [interactiveAgent] },
+    sessionPreflight: true,
+    cwd: projectDir,
+    probeTimeoutMs: 5000
+  });
+  const agent = preflightRes.agents[0];
+  assert.equal(agent.available, true, JSON.stringify(agent));
+  assert.equal(agent.probe_level, "session");
+  assert.deepEqual(agent.readiness, { installed: true, protocol_ready: true, session_ready: true });
+  assert.equal(agent.auth_status, "ready");
+  // session_preflight with customAgent must be read-only (no custom-agents.json written).
+  assert.equal(fs.existsSync(getDataPaths(dataDir).customAgents), false);
+  const replies = fs.readFileSync(repliesPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(replies[0].result, { outcome: { outcome: "cancelled" } });
+  assert.equal(replies[1].error.code, -32601);
+
+  // -32000 error code maps to auth_required even when message text does not match regex.
+  const codeAuthAgent = path.join(root, "code-auth-acp.mjs");
+  fs.writeFileSync(codeAuthAgent, `
+    import { createInterface } from "node:readline";
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "auth-code", version: "1.0" }, agentCapabilities: {} } });
+      } else if (msg.method === "session/new") {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Browser sign-in needed" } });
+      }
+    });
+  `, "utf8");
+  const codeAuthRes = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "code-auth", command: process.execPath, args: [codeAuthAgent] },
+    sessionPreflight: true,
+    cwd: projectDir,
+    probeTimeoutMs: 5000
+  });
+  assert.equal(codeAuthRes.agents[0].available, false);
+  assert.equal(codeAuthRes.agents[0].auth_status, "auth_required");
+  assert.equal(codeAuthRes.agents[0].error_code, "auth_required");
+  assert.equal(codeAuthRes.agents[0].failure_phase, "session_new");
+});
+
+test("Codex token-boundary help check, forbidden flag rejection, script identity invalidation, negative cache recovery, and API validation", async (t) => {
+  // Token boundary & strict version checks.
+  assert.equal(looksLikeCodexVersion("warning: codex not configured"), false);
+  assert.equal(looksLikeCodexVersion("v24.24.0\ncodex-cli 0.172.0"), false);
+  assert.match(execHelpProblem("Usage: codex exec --jsonl -Config --sandboxed --skip-git-repo-check-extra"), /--json/);
+
+  const root = tempDir(t, "bac-discovery-hardening-");
+  const dataDir = path.join(root, "data");
+  const binDir = path.join(root, "bin");
+  const projectDir = path.join(root, "workspace");
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(projectDir, { recursive: true });
+  const env = isolatedEnv({ PATH: binDir, PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD" });
+
+  // Direct API mutual exclusion & invalid preflight cwd validation.
+  await assert.rejects(
+    () => discoverAgents({ dataDir, env, agentId: "opencode", customAgent: { command: "x" } }),
+    { code: "invalid_params" }
+  );
+  await assert.rejects(
+    () => discoverAgents({ dataDir, env, agentId: "opencode", sessionPreflight: true, cwd: path.join(root, "does-not-exist") }),
+    { code: "invalid_cwd" }
+  );
+
+  // Missing Codex under sessionPreflight still includes structured session_preflight summary & error_code.
+  const missingCodex = await discoverAgents({
+    dataDir,
+    env,
+    agentId: "codex",
+    sessionPreflight: true,
+    cwd: projectDir,
+    probeTimeoutMs: 5000
+  });
+  assert.equal(missingCodex.agents[0].installed, false);
+  assert.equal(missingCodex.agents[0].error_code, "executable_not_found");
+  assert.equal(missingCodex.agents[0].session_preflight.supported, false);
+
+  // Forbidden Codex flag (-a / --full-auto) rejected during discovery before spawning.
+  const codexScript = path.join(root, "valid-codex.mjs");
+  fs.writeFileSync(codexScript, CODEX_SOURCE, "utf8");
+  const forbidden = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "bad-codex-flag", driver: "codex", command: process.execPath, args: [codexScript, "--full-auto"] },
+    probeTimeoutMs: 5000
+  });
+  const badFlagAgent = forbidden.agents.find((a) => a.id === "bad-codex-flag");
+  assert.equal(badFlagAgent.available, false);
+  assert.equal(badFlagAgent.failure_phase, "validate");
+  assert.equal(badFlagAgent.error_code, "forbidden_flag");
+
+  // Negative cache recovers immediately when binary is newly installed on PATH.
+  const firstMiss = await discoverAgents({ dataDir, env, agentId: "opencode", probeTimeoutMs: 5000, cacheTtlMs: 600_000 });
+  assert.equal(firstMiss.agents[0].installed, false);
+  installFakeCli(binDir, "opencode", ACP_SOURCE);
+  const afterInstall = await discoverAgents({ dataDir, env, agentId: "opencode", probeTimeoutMs: 5000, cacheTtlMs: 600_000 });
+  assert.equal(afterInstall.from_cache, false);
+  assert.equal(afterInstall.agents[0].available, true);
+
+  // `node script.mjs` entry_identity invalidates cache when script is deleted.
+  const scriptPath = path.join(root, "node-acp.mjs");
+  fs.writeFileSync(scriptPath, ACP_SOURCE, "utf8");
+  const regNode = await discoverAgents({
+    dataDir,
+    env,
+    customAgent: { id: "node-script-acp", command: process.execPath, args: [scriptPath] },
+    probeTimeoutMs: 5000
+  });
+  assert.ok(regNode.available_ids.includes("node-script-acp"));
+  fs.rmSync(scriptPath, { force: true });
+  const afterScriptDelete = await discoverAgents({ dataDir, env, agentId: "node-script-acp", probeTimeoutMs: 5000, cacheTtlMs: 600_000 });
+  assert.equal(afterScriptDelete.from_cache, false);
+  assert.equal(afterScriptDelete.agents[0].available, false);
+});

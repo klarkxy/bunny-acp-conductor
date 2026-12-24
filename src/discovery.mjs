@@ -32,9 +32,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { createError, isPlainObject } from "./errors.mjs";
 import { buildInitializeParams, parseInitializeResult } from "./acp/protocol.mjs";
-import { terminateProcessTree } from "./acp/process-tree.mjs";
+import { killProcessTreeSync, terminateProcessTree } from "./acp/process-tree.mjs";
 import { resolveAgentLaunchPlan, launchEnvironment, checkLaunchInput } from './launch-plan.mjs';
 import { redactText } from "./log.mjs";
 import { getDataPaths, resolveDataDir } from "./paths.mjs";
@@ -64,17 +65,85 @@ const DEFAULT_CACHE_TTL_MS = 600_000;
 const INITIALIZE_REQUEST_ID = 1;
 const SESSION_NEW_REQUEST_ID = 2;
 const MAX_PROBE_OUTPUT_CHARS = 64 * 1024;
+const MAX_ACP_PROBE_LINE_BYTES = 4 * 1024 * 1024;
+const ACP_PROBE_EXIT_DRAIN_MS = 500;
 
 const inFlightSpecProbes = new Map();
 const inFlightFullDiscoveries = new Map();
+const activeProbePids = new Map();
+let probeExitHookInstalled = false;
+
+function ensureProbeExitHook() {
+  if (probeExitHookInstalled) return;
+  probeExitHookInstalled = true;
+  process.once("exit", () => {
+    for (const [pid, platform] of activeProbePids.entries()) {
+      try {
+        killProcessTreeSync(pid, { platform, processGroup: platform !== "win32" });
+      } catch {
+        // Best-effort synchronous cleanup on host exit.
+      }
+    }
+    activeProbePids.clear();
+  });
+}
+
+function registerProbeChild(child, platform) {
+  if (!child || !Number.isInteger(child.pid) || child.pid <= 0) return;
+  ensureProbeExitHook();
+  activeProbePids.set(child.pid, platform);
+}
+
+function unregisterProbeChild(child) {
+  if (!child || !Number.isInteger(child.pid)) return;
+  activeProbePids.delete(child.pid);
+}
+
+const CODEX_VALUE_OPTIONS = new Set([
+  "-c", "--config", "-i", "--image", "-m", "--model", "-p", "--profile",
+  "-s", "--sandbox", "-a", "--ask-for-approval", "-C", "--cd", "--add-dir",
+  "-o", "--output-last-message", "--output-schema", "--color",
+  "--enable", "--disable", "--local-provider", "resume"
+]);
+
+function isForbiddenCodexFlag(arg) {
+  if (typeof arg !== "string") return false;
+  if (arg === "--full-auto" || arg.startsWith("--full-auto=")) return true;
+  if (arg === "-a" || arg.startsWith("-a=")) return true;
+  return arg.length > 2 && arg.startsWith("-a") && !arg.startsWith("--");
+}
+
+function findForbiddenCodexFlag(argv) {
+  let expectsValue = false;
+  for (const token of Array.isArray(argv) ? argv : []) {
+    if (typeof token !== "string") continue;
+    if (expectsValue) {
+      expectsValue = false;
+      continue;
+    }
+    if (isForbiddenCodexFlag(token)) return token;
+    if (CODEX_VALUE_OPTIONS.has(token)) expectsValue = true;
+  }
+  return null;
+}
 
 export function looksLikeCodexVersion(text) {
-  return typeof text === "string" && text.toLowerCase().includes("codex");
+  if (typeof text !== "string") return false;
+  const firstLine = text.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0) ?? "";
+  if (firstLine === "") return false;
+  return /(?:^|\b)codex(?:-cli)?\b/i.test(firstLine) && /[0-9]+\.[0-9]+/.test(firstLine);
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export function execHelpProblem(helpText) {
   const text = typeof helpText === "string" ? helpText : "";
-  const missing = REQUIRED_CODEX_EXEC_FLAGS.filter((flag) => !text.includes(flag));
+  const missing = REQUIRED_CODEX_EXEC_FLAGS.filter((flag) => {
+    const pattern = new RegExp(`(?:^|[\\s,\\[(/])${escapeRegExp(flag)}(?=$|[\\s,=\\]/)])`);
+    return !pattern.test(text);
+  });
   if (missing.length > 0) return `exec lacks ${missing.join(", ")}`;
   return null;
 }
@@ -158,6 +227,14 @@ function deriveReadiness(agent) {
       installed: agent.readiness.installed === true,
       protocol_ready: agent.readiness.protocol_ready === true,
       session_ready: typeof agent.readiness.session_ready === "boolean" ? agent.readiness.session_ready : null
+    };
+  }
+  // Conservative for legacy pre-v2.1 Codex cache entries that never verified exec --help.
+  if (agent.driver === "codex" && typeof agent.probe_level !== "string") {
+    return {
+      installed,
+      protocol_ready: false,
+      session_ready: null
     };
   }
   return {
@@ -252,16 +329,43 @@ function normalizeCustomAgent(customAgent) {
     source: "custom"
   };
 }
-function invalidAgentEntry(agent, message) {
+function invalidAgentEntry(agent, message, { sessionPreflight = false, cwd = null } = {}) {
   const id = typeof agent?.id === "string" && agent.id.trim() !== "" ? agent.id : null;
   if (!id) return null;
   const source = agent.source === "builtin" || agent.source === "config" || agent.source === "custom"
     ? agent.source
     : "custom";
+  const driver = agent.driver === "codex" ? "codex" : "acp";
+  const preflight = sessionPreflight
+    ? (driver === "codex"
+        ? {
+            session_preflight: {
+              checked: false,
+              ready: null,
+              supported: false,
+              cwd,
+              failure_phase: "validate",
+              error_code: "invalid_params",
+              error_message: message,
+              reason: "codex_session_preflight_unsupported"
+            }
+          }
+        : {
+            session_preflight: {
+              checked: false,
+              ready: false,
+              supported: true,
+              cwd,
+              failure_phase: "validate",
+              error_code: "invalid_params",
+              error_message: message
+            }
+          })
+    : {};
   return {
     id,
     name: typeof agent.name === "string" && agent.name.trim() !== "" ? agent.name : id,
-    driver: agent.driver === "codex" ? "codex" : "acp",
+    driver,
     command: "",
     args: [],
     resolved_path: null,
@@ -274,10 +378,11 @@ function invalidAgentEntry(agent, message) {
     auth_methods: [],
     source,
     probe_level: "none",
-    readiness: { installed: false, protocol_ready: false, session_ready: null },
+    readiness: { installed: false, protocol_ready: false, session_ready: sessionPreflight && driver === "acp" ? false : null },
     failure_phase: "validate",
     error_message: message,
     error_code: "invalid_params",
+    ...preflight,
     env: {}
   };
 }
@@ -587,10 +692,39 @@ function isFreshCacheValid(parsed, { cacheTtlMs, contextFingerprint, targetAgent
     : parsed.agents;
   if (targetAgentId && agentsToCheck.length === 0) return false;
   for (const agent of agentsToCheck) {
+    if (agent.failure_phase === "discovery_timeout") return false;
+    // Legacy pre-v2.1 Codex cache entries without exec --help verification must be re-probed.
+    if (agent.driver === "codex" && agent.installed === true && !agent.readiness?.protocol_ready && agent.available === true) {
+      return false;
+    }
     if (agent.file_identity && !matchesFileIdentity(agent.file_identity)) return false;
     if (agent.entry_identity && !matchesFileIdentity(agent.entry_identity)) return false;
   }
   return true;
+}
+
+export function cachedAvailableIds(dataDir, { configPath, env = process.env, platform = process.platform, cacheTtlMs = DEFAULT_CACHE_TTL_MS } = {}) {
+  const paths = getDataPaths(dataDir);
+  const resolvedConfigPath = typeof configPath === "string" && configPath.trim() !== "" ? path.resolve(configPath) : paths.config;
+  const contextFingerprint = computeDiscoveryContextFingerprint({
+    configPath: resolvedConfigPath,
+    customAgentsPath: paths.customAgents,
+    env,
+    platform
+  });
+  const parsed = readCacheFile(paths.discoveryCache);
+  if (parsed === null) return [];
+  const age = Date.now() - Date.parse(parsed.discovered_at);
+  if (age < 0 || age > cacheTtlMs) return [];
+  if (typeof parsed.cache_fingerprint === "string" && parsed.cache_fingerprint !== contextFingerprint) return [];
+  return parsed.agents
+    .filter((agent) => {
+      if (!agent || agent.available !== true) return false;
+      if (agent.file_identity && !matchesFileIdentity(agent.file_identity)) return false;
+      if (agent.entry_identity && !matchesFileIdentity(agent.entry_identity)) return false;
+      return true;
+    })
+    .map((agent) => agent.id);
 }
 
 function readFreshCache(cachePath, cacheTtlMs, options = {}) {
@@ -612,7 +746,7 @@ export function cachedAgent(dataDir, id) {
 }
 
 function spawnProbe(launch, args, env, platform) {
-  return spawn(launch.spawnCommand, args, {
+  const child = spawn(launch.spawnCommand, args, {
     cwd: launch.cwd,
     env,
     stdio: ["pipe", "pipe", "pipe"],
@@ -621,6 +755,8 @@ function spawnProbe(launch, args, env, platform) {
     detached: platform !== "win32",
     ...launch.spawnOptions
   });
+  registerProbeChild(child, platform);
+  return child;
 }
 
 async function cleanupProbeChild(child, platform, probeTimeoutMs) {
@@ -640,6 +776,7 @@ async function cleanupProbeChild(child, platform, probeTimeoutMs) {
   } catch {
     // Termination is best effort; streams are destroyed below.
   }
+  unregisterProbeChild(child);
   for (const stream of [child.stdin, child.stdout, child.stderr]) {
     try {
       if (stream && typeof stream.destroy === "function") stream.destroy();
@@ -651,6 +788,7 @@ async function cleanupProbeChild(child, platform, probeTimeoutMs) {
 
 function isAuthRequiredError(error) {
   if (!isPlainObject(error)) return false;
+  if (error.code === -32000) return true;
   const message = typeof error.message === "string" ? error.message : "";
   return /authentication required|auth required|unauthori[sz]ed|login required/i.test(message);
 }
@@ -702,18 +840,88 @@ async function probeAcp(launch, { env, platform, probeTimeoutMs, sessionPrefligh
   }
 
   const deadline = Date.now() + Math.max(1, probeTimeoutMs);
+  const stdoutDecoder = new StringDecoder("utf8");
   let buffered = "";
   let stderrTail = "";
   let exitInfo = null;
   let spawnError = null;
+  let stdoutEnded = false;
+  let exitDrainTimer = null;
   const pending = new Map();
 
   const rejectAllPending = (err) => {
+    if (exitDrainTimer !== null) {
+      clearTimeout(exitDrainTimer);
+      exitDrainTimer = null;
+    }
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(err);
     }
     pending.clear();
+  };
+
+  const replyToAgentRequest = (message) => {
+    if (!child.stdin || child.stdin.destroyed) return;
+    const response = message.method === "session/request_permission"
+      ? { jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "cancelled" } } }
+      : { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not supported during discovery probe." } };
+    try {
+      child.stdin.write(JSON.stringify(response) + "\n", () => {});
+    } catch {
+      // Best effort reply to agent-initiated request during probe.
+    }
+  };
+
+  const handleStdoutLine = (rawLine) => {
+    const line = rawLine.replace(/\r$/, "");
+    if (line.trim() === "") return;
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isPlainObject(message)) return;
+    const hasId = Object.prototype.hasOwnProperty.call(message, "id") && message.id !== undefined && message.id !== null;
+    const hasMethod = typeof message.method === "string" && message.method.length > 0;
+    const hasResult = Object.prototype.hasOwnProperty.call(message, "result");
+    const hasError = Object.prototype.hasOwnProperty.call(message, "error");
+    if (hasMethod && hasId) {
+      // Incoming agent-to-client JSON-RPC request: never resolve our outgoing pending requests.
+      replyToAgentRequest(message);
+      return;
+    }
+    if (!hasMethod && hasId && (hasResult || hasError) && pending.has(message.id)) {
+      const entry = pending.get(message.id);
+      pending.delete(message.id);
+      clearTimeout(entry.timer);
+      entry.resolve(message);
+    }
+  };
+
+  const flushBufferedLines = (finalFlush = false) => {
+    let newlineIndex;
+    while ((newlineIndex = buffered.indexOf("\n")) >= 0) {
+      const line = buffered.slice(0, newlineIndex);
+      buffered = buffered.slice(newlineIndex + 1);
+      handleStdoutLine(line);
+    }
+    if (finalFlush) {
+      const tail = buffered + stdoutDecoder.end();
+      buffered = "";
+      if (tail.trim() !== "") handleStdoutLine(tail);
+    }
+  };
+
+  const failOnExitAfterDrain = () => {
+    if (!exitInfo || pending.size === 0) return;
+    rejectAllPending(
+      probeError(
+        "probe_exited",
+        "ACP probe process exited before responding (code=" + (exitInfo.code ?? "null") + ", signal=" + (exitInfo.signal ?? "null") + ")."
+      )
+    );
   };
 
   child.once("error", (error) => {
@@ -722,40 +930,39 @@ async function probeAcp(launch, { env, platform, probeTimeoutMs, sessionPrefligh
   });
   child.once("exit", (code, signal) => {
     exitInfo = { code, signal };
-    rejectAllPending(
-      probeError(
-        "probe_exited",
-        "ACP probe process exited before responding (code=" + (code ?? "null") + ", signal=" + (signal ?? "null") + ")."
-      )
-    );
+    if (stdoutEnded) {
+      flushBufferedLines(true);
+      failOnExitAfterDrain();
+      return;
+    }
+    if (pending.size > 0 && exitDrainTimer === null) {
+      exitDrainTimer = setTimeout(() => {
+        exitDrainTimer = null;
+        flushBufferedLines(true);
+        failOnExitAfterDrain();
+      }, Math.min(ACP_PROBE_EXIT_DRAIN_MS, Math.max(50, deadline - Date.now())));
+    }
   });
-  child.stdin.on("error", () => {});
+  child.stdin.on("error", (error) => {
+    rejectAllPending(probeError("write_failed", sanitizeErrorMessage(error)));
+  });
   child.stdout.on("error", () => {});
   child.stderr.on("error", () => {});
   child.stderr.on("data", (chunk) => {
     stderrTail = (stderrTail + chunk.toString("utf8")).slice(-1024);
   });
   child.stdout.on("data", (chunk) => {
-    buffered += chunk.toString("utf8");
-    if (buffered.length > MAX_PROBE_OUTPUT_CHARS) buffered = buffered.slice(-MAX_PROBE_OUTPUT_CHARS);
-    let newlineIndex;
-    while ((newlineIndex = buffered.indexOf("\n")) >= 0) {
-      const line = buffered.slice(0, newlineIndex).replace(/\r$/, "");
-      buffered = buffered.slice(newlineIndex + 1);
-      if (line.trim() === "") continue;
-      let message;
-      try {
-        message = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (isPlainObject(message) && Object.prototype.hasOwnProperty.call(message, "id") && pending.has(message.id)) {
-        const entry = pending.get(message.id);
-        pending.delete(message.id);
-        clearTimeout(entry.timer);
-        entry.resolve(message);
-      }
+    buffered += stdoutDecoder.write(chunk);
+    flushBufferedLines(false);
+    if (Buffer.byteLength(buffered, "utf8") > MAX_ACP_PROBE_LINE_BYTES) {
+      buffered = "";
+      rejectAllPending(probeError("line_too_long", "ACP probe stdout line exceeded maximum allowed size."));
     }
+  });
+  child.stdout.once("end", () => {
+    stdoutEnded = true;
+    flushBufferedLines(true);
+    if (exitInfo) failOnExitAfterDrain();
   });
 
   const sendRequest = (id, method, params, phase) => {
@@ -779,7 +986,13 @@ async function probeAcp(launch, { env, platform, probeTimeoutMs, sessionPrefligh
       }, Math.max(1, remaining));
       pending.set(id, { resolve, reject, timer });
       try {
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n", (writeErr) => {
+          if (!writeErr) return;
+          if (!pending.has(id)) return;
+          pending.delete(id);
+          clearTimeout(timer);
+          reject(probeError("write_failed", sanitizeErrorMessage(writeErr)));
+        });
       } catch (error) {
         pending.delete(id);
         clearTimeout(timer);
@@ -1077,6 +1290,18 @@ async function probeCodex(launch, { env, platform, probeTimeoutMs, sessionPrefli
       }
     : {};
 
+  // Reject forbidden Codex flags (-a, --full-auto) before spawning.
+  const forbiddenFlag = findForbiddenCodexFlag(launch.spawnArgs);
+  if (forbiddenFlag !== null) {
+    return failedProbe(
+      `Forbidden codex exec flag: ${forbiddenFlag}.`,
+      "unknown",
+      "forbidden_flag",
+      "validate",
+      preflightNotice
+    );
+  }
+
   // Step 1: verify Codex CLI identity via --version (preserving wrapper prefix argv).
   const versionBudget = Math.max(1, deadline - Date.now());
   const versionOutcome = await runCodexProbeCommand(launch, ["--version"], {
@@ -1103,12 +1328,13 @@ async function probeCodex(launch, { env, platform, probeTimeoutMs, sessionPrefli
       preflightNotice
     );
   }
-  const versionText = (versionOutcome.stdout || versionOutcome.stderr || "").trim();
+  const stdoutTrimmed = (versionOutcome.stdout || "").trim();
+  const versionText = stdoutTrimmed !== "" ? stdoutTrimmed : (versionOutcome.stderr || "").trim();
   const firstLine = versionText.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0) ?? "";
   if (firstLine === "") {
     return failedProbe("codex --version produced no output.", "unknown", "not_codex_cli", "version", preflightNotice);
   }
-  if (!looksLikeCodexVersion(versionText)) {
+  if (!looksLikeCodexVersion(firstLine)) {
     return failedProbe(
       `${launch.resolvedPath} is not a Codex CLI.`,
       "unknown",
@@ -1192,7 +1418,8 @@ async function probeSpec(spec, { env, platform, probeTimeoutMs, sessionPreflight
   if (spec.invalid) {
     return invalidAgentEntry(
       spec,
-      spec.error_message ?? "Invalid custom registration launch options. Re-register without sensitive or internal options."
+      spec.error_message ?? "Invalid custom registration launch options. Re-register without sensitive or internal options.",
+      { sessionPreflight, cwd }
     );
   }
   const snapshotEnv = spec.source === 'custom' ? { ...spec.env } : {};
@@ -1232,34 +1459,56 @@ async function probeSpec(spec, { env, platform, probeTimeoutMs, sessionPreflight
         spec,
         spec.source === 'config'
           ? 'Invalid profile launch options.'
-          : 'Invalid custom registration launch options. Re-register without sensitive or internal options.'
+          : 'Invalid custom registration launch options. Re-register without sensitive or internal options.',
+        { sessionPreflight, cwd }
       );
     }
+    const errCode = error?.code ?? "executable_not_found";
     const errMsg = error?.code === "invalid_command" ? sanitizeErrorMessage(error) : null;
+    const preflightSummary = sessionPreflight
+      ? (spec.driver === "codex"
+          ? {
+              session_preflight: {
+                checked: false,
+                ready: null,
+                supported: false,
+                cwd,
+                failure_phase: "resolve",
+                error_code: errCode,
+                error_message: errMsg ?? `Executable "${spec.command}" was not found.`,
+                reason: "codex_session_preflight_unsupported"
+              }
+            }
+          : {
+              session_preflight: {
+                checked: false,
+                ready: false,
+                supported: true,
+                cwd,
+                failure_phase: "resolve",
+                error_code: errCode,
+                error_message: errMsg ?? `Executable "${spec.command}" was not found.`
+              }
+            })
+      : {};
     return {
       ...base,
       launch: { source: spec.source, environment: launchEnvironment(spec, env, platform).environment },
-      ...(errMsg ? { error_message: errMsg } : {}),
-      ...(sessionPreflight && spec.driver === "acp"
-        ? {
-            session_preflight: {
-              checked: false,
-              ready: false,
-              supported: true,
-              cwd,
-              failure_phase: "resolve",
-              error_code: error?.code ?? "executable_not_found",
-              error_message: errMsg ?? `Executable "${spec.command}" was not found.`
-            }
-          }
-        : {})
+      ...(sessionPreflight ? { error_code: errCode, error_message: errMsg ?? `Executable "${spec.command}" was not found.` } : (errMsg ? { error_message: errMsg } : {})),
+      ...preflightSummary
     };
   }
 
   const resolvedIdentity = fileIdentity(launch.resolvedPath);
-  const entryIdentity = launch.summary?.entry && launch.summary.entry !== launch.summary?.target
+  let entryIdentity = launch.summary?.entry && launch.summary.entry !== launch.summary?.target
     ? fileIdentity(launch.summary.entry)
     : null;
+  if (!entryIdentity && launch.spawnCommand === process.execPath && Array.isArray(launch.spawnArgs) && typeof launch.spawnArgs[0] === "string") {
+    const scriptId = fileIdentity(launch.spawnArgs[0]);
+    if (scriptId && (!resolvedIdentity || scriptId.path !== resolvedIdentity.path)) {
+      entryIdentity = scriptId;
+    }
+  }
   const installedBase = {
     ...base,
     installed: true,
@@ -1313,6 +1562,7 @@ function probeSpecShared(spec, { dataDir, contextFingerprint, env, platform, pro
     args: spec.args,
     env: spec.env,
     source: spec.source,
+    probeTimeoutMs,
     sessionPreflight,
     cwd: sessionPreflight ? cwd : null
   })).digest("hex");
@@ -1342,16 +1592,20 @@ async function runWithConcurrency(items, concurrency, worker) {
   return results;
 }
 
-function updateSingleCachedAgent(cachePath, probed, contextFingerprint) {
+function updateSingleCachedAgent(cachePath, customAgentsPath, probed, contextFingerprint) {
   const existing = readCacheFile(cachePath);
   const reusable = existing !== null && (typeof existing.cache_fingerprint !== "string" || existing.cache_fingerprint === contextFingerprint);
   if (!reusable) {
+    // Preserve any legacy cached custom entries when custom-agents.json does not exist yet.
+    const legacyCustom = !fs.existsSync(customAgentsPath) && existing !== null
+      ? existing.agents.filter((agent) => agent.source === "custom" && agent.id !== probed.id)
+      : [];
     writeCacheAtomically(cachePath, {
       schema_version: CACHE_SCHEMA_VERSION,
       discovered_at: new Date().toISOString(),
       cache_fingerprint: contextFingerprint,
       complete: false,
-      agents: [probed]
+      agents: [...legacyCustom, probed]
     });
     return;
   }
@@ -1365,6 +1619,24 @@ function updateSingleCachedAgent(cachePath, probed, contextFingerprint) {
     complete: existing.complete !== false,
     agents: updated
   });
+}
+
+function validatePreflightDirectory(cwd) {
+  let stat;
+  try {
+    stat = fs.statSync(cwd);
+  } catch (error) {
+    throw createError("invalid_cwd", `Working directory "${cwd}" does not exist or cannot be accessed.`, {
+      retryable: false,
+      details: { reason: error?.code === "ENOENT" ? "cwd_not_found" : "cwd_unreadable", cwd }
+    });
+  }
+  if (!stat.isDirectory()) {
+    throw createError("invalid_cwd", `Working directory "${cwd}" is not a directory.`, {
+      retryable: false,
+      details: { reason: "cwd_not_directory", cwd }
+    });
+  }
 }
 
 export async function discoverAgents({
@@ -1401,6 +1673,13 @@ export async function discoverAgents({
   const preflight = sessionPreflight === true;
   const preflightCwd = preflight && typeof cwd === "string" && cwd.trim() !== "" ? path.resolve(cwd) : null;
 
+  if (targetAgentId !== null && hasCustomAgent) {
+    throw createError("invalid_params", "agent_id must not be combined with custom_agent.", {
+      retryable: false,
+      details: { errors: [{ path: "$.agent_id", message: "must not be combined with custom_agent" }] }
+    });
+  }
+
   if (preflight) {
     if (!hasCustomAgent && !targetAgentId) {
       throw createError("invalid_params", "session_preflight requires agent_id or custom_agent.", {
@@ -1414,6 +1693,7 @@ export async function discoverAgents({
         details: { errors: [{ path: "$.cwd", message: "is required when session_preflight is true" }] }
       });
     }
+    validatePreflightDirectory(preflightCwd);
   }
 
   const contextFingerprint = computeDiscoveryContextFingerprint({
@@ -1425,29 +1705,40 @@ export async function discoverAgents({
 
   // Single-target fast path (agent_id without custom_agent)
   if (targetAgentId !== null && !hasCustomAgent) {
+    const specs = buildCandidateSpecs({ dataDir, configPath, customSpec: null });
+    const targetSpec = specs.find((spec) => spec.id === targetAgentId) ?? null;
     if (refresh === false && !preflight) {
       const cached = readFreshCache(cachePath, ttlMs, { contextFingerprint, targetAgentId });
       if (cached !== null) {
         const entry = cached.agents.find((agent) => agent.id === targetAgentId);
         if (entry) {
-          return {
-            discovered_at: cached.discovered_at,
-            from_cache: true,
-            agents: [entry],
-            available_ids: entry.available === true ? [entry.id] : []
-          };
+          // If a previously missing executable now exists on PATH/disk, re-probe instead of serving stale negative cache.
+          let newlyInstalled = false;
+          if (entry.installed === false && entry.reason === "executable_not_found" && targetSpec && !targetSpec.invalid) {
+            try {
+              resolveAgentLaunchPlan(targetSpec, { cwd: process.cwd(), base: process.cwd(), env, platform });
+              newlyInstalled = true;
+            } catch {
+              newlyInstalled = false;
+            }
+          }
+          if (!newlyInstalled) {
+            return {
+              discovered_at: cached.discovered_at,
+              from_cache: true,
+              agents: [entry],
+              available_ids: entry.available === true ? [entry.id] : []
+            };
+          }
         }
       }
     }
-    const specs = buildCandidateSpecs({ dataDir, configPath, customSpec: null });
-    const targetSpec = specs.find((spec) => spec.id === targetAgentId) ?? null;
     if (targetSpec === null) {
-      const cached = readFreshCache(cachePath, ttlMs, { contextFingerprint });
       return {
         discovered_at: new Date().toISOString(),
         from_cache: false,
         agents: [],
-        available_ids: cached ? availableIds(cached.agents) : []
+        available_ids: []
       };
     }
     const probed = await probeSpecShared(targetSpec, {
@@ -1460,7 +1751,7 @@ export async function discoverAgents({
       cwd: preflightCwd
     });
     if (!preflight) {
-      updateSingleCachedAgent(cachePath, probed, contextFingerprint);
+      updateSingleCachedAgent(cachePath, paths.customAgents, probed, contextFingerprint);
     }
     return {
       discovered_at: new Date().toISOString(),
@@ -1470,11 +1761,10 @@ export async function discoverAgents({
     };
   }
 
-  // Single-target custom_agent session preflight
+  // Single-target custom_agent session preflight (read-only: does not mutate custom-agents.json or discovery-cache.json)
   if (hasCustomAgent && preflight) {
     const customSpec = normalizeCustomAgent(customAgent);
     checkLaunchInput(customSpec);
-    // Validate against config.json conflicts without running full scan.
     const specs = buildCandidateSpecs({ dataDir, configPath, customSpec });
     const targetSpec = specs.find((spec) => spec.id === customSpec.id);
     const probed = await probeSpecShared(targetSpec, {
@@ -1486,7 +1776,6 @@ export async function discoverAgents({
       sessionPreflight: true,
       cwd: preflightCwd
     });
-    saveCustomAgentRegistration(paths.customAgents, customSpec);
     return {
       discovered_at: new Date().toISOString(),
       from_cache: false,
@@ -1517,9 +1806,11 @@ export async function discoverAgents({
   const runFullScan = async () => {
     const specs = buildCandidateSpecs({ dataDir, configPath, customSpec });
     const deadline = Date.now() + overallTimeoutMs;
+    let hadBudgetSkip = false;
     const agents = await runWithConcurrency(specs, maxConcurrency, async (spec) => {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
+        hadBudgetSkip = true;
         return {
           id: spec.id,
           name: spec.name,
@@ -1533,6 +1824,7 @@ export async function discoverAgents({
           probe_level: "none",
           readiness: { installed: false, protocol_ready: false, session_ready: null },
           failure_phase: "discovery_timeout",
+          skipped: true,
           version: null,
           capabilities: null,
           auth_status: "unknown",
@@ -1557,20 +1849,23 @@ export async function discoverAgents({
     if (customSpec !== null) {
       saveCustomAgentRegistration(paths.customAgents, customSpec);
     }
-    const updatedFingerprint = customSpec !== null
-      ? computeDiscoveryContextFingerprint({
-          configPath,
-          customAgentsPath: paths.customAgents,
-          env,
-          platform
-        })
-      : contextFingerprint;
+    // Check if concurrent registrations added new custom agents while this scan was running.
+    const latestCustomSpecs = loadPersistedCustomSpecs(dataDir);
+    const scannedIds = new Set(agents.map((agent) => agent.id));
+    const missingConcurrent = latestCustomSpecs.filter((spec) => !scannedIds.has(spec.id));
+    const updatedFingerprint = computeDiscoveryContextFingerprint({
+      configPath,
+      customAgentsPath: paths.customAgents,
+      env,
+      platform
+    });
+    const isComplete = !hadBudgetSkip && missingConcurrent.length === 0;
     const discoveredAt = new Date().toISOString();
     writeCacheAtomically(cachePath, {
       schema_version: CACHE_SCHEMA_VERSION,
       discovered_at: discoveredAt,
       cache_fingerprint: updatedFingerprint,
-      complete: true,
+      complete: isComplete,
       agents
     });
     return {
@@ -1585,7 +1880,7 @@ export async function discoverAgents({
     return runFullScan();
   }
 
-  const scanKey = `${dataDir}\0${configPath}\0${contextFingerprint}\0${refresh ? "refresh" : "scan"}`;
+  const scanKey = `${dataDir}\0${configPath}\0${contextFingerprint}\0${refresh ? "refresh" : "scan"}\0${timeoutMs}\0${overallTimeoutMs}\0${maxConcurrency}`;
   const existingScan = inFlightFullDiscoveries.get(scanKey);
   if (existingScan) return existingScan;
   const promise = runFullScan().finally(() => {

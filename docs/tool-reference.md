@@ -59,7 +59,7 @@
 | `refresh` | boolean | 否 | `false` | 为 `true` 时忽略缓存，强制重新探测全部候选项（含已持久化的自定义注册）并原子重写缓存。 |
 | `custom_agent` | object | 否 | 无 | 现场探测自定义命令：`{ id?, name?, driver?, command, args?, env? }`。`command` 必填非空；`id` 缺省由命令 basename 去扩展名清洗得到；`driver` 缺省 `acp`；`args` 缺省 `[]`；`env` 只允许非敏感字符串常量。不能与 `agent_id` 同时传入。 |
 | `agent_id` | string | 否 | 无 | 仅探测单个目标 Agent，避免全量扫描拖慢等待窗口；不能与 `custom_agent` 同时传入。 |
-| `session_preflight` | boolean | 否 | `false` | 显式单目标会话预检（需同时指定 `agent_id` 或 `custom_agent`，且必须提供 `cwd`）。默认关闭。对 ACP 执行 `initialize` + `session/new` 后清理子进程，**不发送 prompt、不自动登录，但可能创建空外部会话**；对 Codex 明确报告不支持无生成预检，仅校验版本身份与 `exec --help`。 |
+| `session_preflight` | boolean | 否 | `false` | 显式单目标会话预检（需同时指定 `agent_id` 或 `custom_agent`，且必须提供 `cwd`）。默认关闭。预检为只读检查（不写入 `discovery-cache.json` 或 `custom-agents.json`，不创建任务历史记录）：对 ACP 执行 `initialize` + `session/new` 后清理子进程，**不发送 prompt、不自动登录，但可能创建空外部会话**；对 Codex 明确报告不支持无生成预检，仅校验版本身份与 `exec --help`。未注册的 `agent_id` 返回 `agent_not_available`，已知但未安装/失败的目标在 `agents[0]` 返回结构化预检快照。 |
 | `cwd` | string | 否 | 无 | 显式 `session_preflight: true` 时必填的已有工作目录路径；未开启 `session_preflight` 时禁止传入。 |
 
 **成功返回**
