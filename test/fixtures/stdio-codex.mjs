@@ -7,6 +7,10 @@ if (process.argv.includes("--version")) {
   console.log("codex-cli 0.172.0-test");
   process.exit(0);
 }
+if (process.argv.includes("exec") && process.argv.includes("--help")) {
+  console.log("Usage: codex exec [OPTIONS]\n  --json\n  --skip-git-repo-check\n  -s, --sandbox <MODE>\n  -C, --cd <DIR>");
+  process.exit(0);
+}
 
 const [, , mode, dir] = process.argv;
 const send = (event) => console.log(JSON.stringify(event));
