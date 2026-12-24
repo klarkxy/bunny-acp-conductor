@@ -1,3 +1,4 @@
+import { simulateRestart } from "./fixtures/departed-owner.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -1007,6 +1008,7 @@ test("unconfirmed termination keeps active_child so restart recovery can reap th
   assert.equal(runtime.store.getTask(created.task_id).active_child?.pid, record.pid);
   await runtime.close();
 
+  simulateRestart(dataDir, created.task_id);
   recoveredRuntime = makeRuntime(dataDir);
   const store = await recoveredRuntime.open();
   await waitPidDead(record.pid, 6000, "surviving child killed by restart recovery");
@@ -1073,6 +1075,7 @@ test("preparation failure keeps active_child when termination is unconfirmed so 
   assert.equal(isProcessAlive(childPid), true);
   await runtime.close();
 
+  simulateRestart(dataDir, taskId);
   recoveredRuntime = makeRuntime(dataDir);
   const store = await recoveredRuntime.open();
   await waitPidDead(childPid, 6000, "prepare failure orphan killed by recovery");
@@ -1146,6 +1149,7 @@ test("dispatch timeout keeps active_child when termination is unconfirmed so res
   assert.equal(isProcessAlive(childPid), true);
   await runtime.close();
 
+  simulateRestart(dataDir, taskId);
   recoveredRuntime = makeRuntime(dataDir);
   const recoveredStore = await recoveredRuntime.open();
   await waitPidDead(childPid, 6000, "dispatch timeout orphan killed by recovery");
@@ -1227,6 +1231,7 @@ test("follow-up launch failure keeps active_child when termination of the live c
   assert.equal(failedDocument.active_child?.started_at, firstChild.started_at);
   await runtime.close();
 
+  simulateRestart(dataDir, created.task_id);
   recoveredRuntime = makeRuntime(dataDir);
   const store = await recoveredRuntime.open();
   await waitPidDead(childPid, 6000, "follow-up plan failure orphan killed by recovery");
@@ -1299,6 +1304,7 @@ test("runtime close reaps the owned process tree and restart recovers interrupte
   await waitFor(() => readActiveChild(dataDir, created.task_id) === null, { timeoutMs: 3000, description: "active_child cleared on runtime close" });
   assert.equal(readTrace(trace).filter((message) => message.method === "session/prompt").length, 1);
 
+  simulateRestart(dataDir, created.task_id);
   runtime = makeRuntime(dataDir);
   const store = await runtime.open();
   const recoveredTask = store.getTask(created.task_id);
@@ -1409,6 +1415,12 @@ test("runtime registers active_child and startup recovery kills the orphan while
   assert.ok(!["completed", "cancelled", "failed", "interrupted", "unknown"].includes(runningDocument.turns[1].state), "persisted follow-up turn must be non-terminal while the child runs");
   assert.deepEqual(runningDocument.turns[1].prompt, [{ type: "text", text: "follow up" }]);
 
+  assert.equal(activeChild.process_started_at, actualStart);
+  assert.equal(runningDocument.owner.pid, helper.pid);
+  await new Promise((resolve) => {
+    helper.once("exit", resolve);
+    helper.kill("SIGKILL");
+  });
   runtime = makeRuntime(dataDir);
   const store = await runtime.open();
   await waitPidDead(activeChild.pid, 6000, "orphan child killed by runtime.open recovery");

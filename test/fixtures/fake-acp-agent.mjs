@@ -6,7 +6,7 @@ const args = process.argv.slice(2);
 // Node's test runner discovers every .mjs file under test/ on newer releases.
 if (args.length === 0 && process.env.NODE_TEST_CONTEXT) process.exit(0);
 function argValue(name) {
-  const index = args.indexOf(name);
+  const index = args.lastIndexOf(name);
   return index >= 0 ? args[index + 1] : undefined;
 }
 
@@ -409,6 +409,20 @@ async function handleMessage(message) {
 
   if (method === "session/new") {
     if (scenario === "session-new-hang") return;
+    if (scenario === "session-new-slow") {
+      await delay(250);
+      const sessionId = "sess-slow-new";
+      knownSessions.add(sessionId);
+      sendResult(id, { sessionId });
+      return;
+    }
+    if (scenario === "session-new-exit") {
+      process.stdout.end(() => {
+        fs.writeSync(2, "discard-prefix" + "x".repeat(16000) + "\nsetup-marker token=setupSecretValue\n");
+        process.exit(19);
+      });
+      return;
+    }
     if (scenario === "auth-required-session-new") {
       sendError(id, -32000, "Authentication required");
       return;
@@ -549,6 +563,35 @@ async function handleMessage(message) {
 
   if (method === "session/prompt") {
     const activeSessionId = params?.sessionId;
+    if (scenario === "prompt-disconnect") process.exit(23);
+    if (scenario === "prompt-oversized-line") {
+      process.stdout.write("x".repeat(4 * 1024 * 1024 + 1024) + "\n");
+      return;
+    }
+    if (scenario === "permission-activity") {
+      await delay(40);
+      const permReq = requestClient("session/request_permission", {
+        sessionId: activeSessionId,
+        toolCall: { toolCallId: "perm-act-1", kind: "execute", title: "Run build" },
+        options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }]
+      }, 901);
+      await delay(30);
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "still thinking" } }
+      });
+      await awaitClientResponse(permReq);
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
+    if (scenario === "code-output") {
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "const token=readToken();" } }
+      });
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
     if (scenario === "cancel-tail") {
       const local = scopeFrames(activeSessionId);
       activePrompt = { onCancel: async () => {

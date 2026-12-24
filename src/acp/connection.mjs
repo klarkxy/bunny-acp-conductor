@@ -1,3 +1,4 @@
+import { collectEnvSecrets, redactStderrTail, watchProcess } from "../drivers/process-diagnostics.mjs";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -147,7 +148,7 @@ export class AcpConnection {
       this._launchProfile = null;
       this._launchEnv = plan.env;
       this._launchPlatform = platform;
-      this._secrets = collectSecrets(null, plan.env, platform, secrets);
+      this._secrets = collectEnvSecrets(plan.env, collectSecrets(null, plan.env, platform, secrets));
     } else {
       const planResult = prepareLaunchPlan(profile, { cwd, env, platform });
       if (!planResult.ok) throw asAcpError(planResult.error);
@@ -226,6 +227,8 @@ export class AcpConnection {
       ));
     }
 
+    this._stderrSecrets = collectEnvSecrets(plan.env, this._secrets);
+    this._processWatcher = watchProcess(child, { tail: this._stderrTail, secrets: this._stderrSecrets });
     this._child = child;
     this.pid = Number.isInteger(child.pid) ? child.pid : null;
     ownedChildren.set(child, { pid: this.pid, platform });
@@ -251,10 +254,6 @@ export class AcpConnection {
         onClose: (error) => this._handleStreamClosed(error)
       });
 
-      child.stderr.on("data", (chunk) => {
-        this._stderrTail.push(chunk);
-      });
-      child.stderr.on("error", () => {});
       child.stdout.on("error", () => {});
       child.stdin.on("error", () => {});
 
@@ -326,7 +325,7 @@ export class AcpConnection {
 
   get stderrSummary() {
     const effectiveLimit = this._stderrTail.maxBytes;
-    const redacted = redactText(this._stderrTail.toString(), this._secrets);
+    const redacted = redactStderrTail(this._stderrTail, this._stderrSecrets ?? this._secrets);
     const text = truncateTextBytes(redacted, effectiveLimit);
     return {
       text,
@@ -506,7 +505,21 @@ export class AcpConnection {
     return () => this._exitListeners.delete(listener);
   }
 
-  _handleStreamClosed() {
+  collectDiagnostics({ structured = false } = {}) {
+    if (!this._processWatcher) {
+      return Promise.resolve({ exit_code: null, signal: null, stderr_summary: null });
+    }
+    return structured ? this._processWatcher.collectSummary() : this._processWatcher.collect();
+  }
+
+  async _handleStreamClosed(error) {
+    if (error?.details?.reason === "stdout_closed") {
+      try {
+        await this.collectDiagnostics();
+      } catch {
+        // Diagnostics collection is best effort; proceed with process teardown.
+      }
+    }
     // stdout ended or an oversized line was read: tear down the owned process tree.
     if (this._state === "closed" || this._state === "exiting" || this._pendingExit || this._closePromise || this._forceTerminating) return;
     try {
@@ -705,6 +718,7 @@ export class AcpConnection {
       processGroup: this._processGroup,
       logger: this._logger
     });
+    if (result.confirmed && !this._exitInfo) await this._waitForExit(200);
     return result;
   }
 
