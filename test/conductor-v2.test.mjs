@@ -201,10 +201,28 @@ test("idempotency: historical pages preserve current task timeout and event wait
   release("finish");
   const first = await dispatch({ ...request, max_chars: 2 });
   assert.equal(first.output_text, "fi");
+  const foreign = await dispatch({
+    command: process.execPath, args: [FAKE_AGENT, "--scenario", "normal"],
+    cwd: request.cwd, prompt: "foreign", metadata: { idempotency_key: "foreign-key" }, wait_ms: 8000
+  });
+  assert.equal(foreign.state, "completed");
   fs.unlinkSync(path.join(request.cwd, "finish"));
   const active = await dispatch({ task_id: first.task_id, prompt: "second", wait_ms: 0 });
   await waitFor("prompt", "second");
   const inspect = runtime.handlers.acp_inspect;
+  for (const invalid of [
+    { result_cursor: "turn_00000000-0000-0000-0000-000000000000:0" },
+    { result_cursor: foreign.turn_id + ":0" },
+    { result_cursor: "turn_00000000-0000-0000-0000-000000000000:0", include_result: false },
+    { result_cursor: "999999999999999999999999" }
+  ]) {
+    const startedAt = Date.now();
+    const rejected = await inspect({ task_id: first.task_id, wait_ms: 15000, ...invalid });
+    assert.ok(Date.now() - startedAt < 2000, "invalid result_cursor should fail before waiting: " + JSON.stringify(invalid));
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.error?.code, "invalid_params");
+    assert.equal(rejected.error?.details?.reason, "invalid_cursor");
+  }
   const page = { task_id: first.task_id, result_cursor: first.next_result_cursor, include_events: true };
   const baseline = await inspect(page);
   const timeout = await inspect({ ...page, after_cursor: baseline.events.next_cursor, wait_ms: 100 });
@@ -260,6 +278,25 @@ test("idempotency: close releases both callers before discovery finishes", { tim
   }
   assert.deepEqual(events().map(({ event }) => event), ["probe"]);
   assert.deepEqual(fs.readdirSync(path.join(dataDir, "tasks")), []);
+});
+
+test("idempotency: close after admission unblocks waiting callers and blocks subsequent retries", { timeout: 12000 }, async (t) => {
+  const { runtime, request, dispatch, waitFor, events, release } = gatedCodex(t);
+  release("discover");
+  const pending = Promise.all([dispatch({ ...request, wait_ms: 15000 }), dispatch({ ...request, wait_ms: 15000 })]);
+  await waitFor("prompt");
+  const closingAt = Date.now();
+  await runtime.close();
+  const replies = await pending;
+  assert.ok(Date.now() - closingAt < 5000, "waiting callers should unblock promptly on close");
+  assert.equal(replies[0].ok, true);
+  assert.equal(replies[1].ok, true);
+  assert.equal(replies[0].task_id, replies[1].task_id);
+  assert.equal(replies[0].turn_id, replies[1].turn_id);
+  const afterClose = await dispatch(request);
+  assert.equal(afterClose.ok, false);
+  assert.equal(afterClose.error?.details?.reason, "runtime_closing");
+  assert.deepEqual(events().map(({ event }) => event), ["probe", "start", "prompt"]);
 });
 
 function readJsonLines(filePath) {
