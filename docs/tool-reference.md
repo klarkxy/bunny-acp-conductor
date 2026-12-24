@@ -129,7 +129,13 @@
 | `waiting_permission` | `pending_permissions[]`（条目字段见下文）与 `partial_output_text`。 |
 | 终态：`completed`、`cancelled`、`failed`、`interrupted`、`unknown` | `stop_reason`、`output_text`、`truncated`、`next_result_cursor`、`tool_calls_summary`、`usage`、`diagnostics`、`error`。`output_text` 按 `max_chars` 内联；超出时 `truncated: true`，用 `next_result_cursor` 作为 `acp_inspect.result_cursor` 续读。 |
 
-运行期失败（如 `auth_required`、`agent_error`、`agent_process_exited`、`session_resume_unsupported`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`）同样以 `ok: true` 返回终态字段，错误位于 `error` 与 `diagnostics`，不使用工具失败信封。
+运行期失败（如 `auth_required`、`agent_error`、`agent_process_exited`、`stalled`、`timed_out`、`session_resume_unsupported`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`）同样以 `ok: true` 返回终态字段，错误位于 `error` 与 `diagnostics`，不使用工具失败信封。
+
+**超时与等待边界**
+
+- `wait_ms` 仅控制本次 MCP 工具调用的等待窗口；到期返回运行中快照并在 `acp_inspect` / `acp_respond_permission` 顶层置 `timed_out: true`，任务本身继续执行。
+- 可选 `config.json` 的 `settings.stall_timeout_ms`（整数 `0..2147483647`，默认 `1800000`，`0` 关闭）在进入执行阶段后监控当前轮有效 Agent 活动（`acp_inspect`、回放、噪声帧与 stderr 日志不刷新；挂起审批期间暂停静默计时并在最后一项结算后沿用剩余预算）；到期走统一取消回收路径，终态为 `failed`（无法确认退出时为 `unknown`），`stop_reason` 与 `error.code` 为 `stalled`。
+- 可选 `settings.turn_timeout_ms`（整数 `0..2147483647`，默认 `0` 关闭）从 turn 受理起计算整轮总时限（含准备、执行与审批）；到期结算全部挂起审批并回收进程，终态为 `failed`（无法确认退出时为 `unknown`），`stop_reason` 与 `error.code` 为 `timed_out`。直接 `command` 派发同样读取并校验上述配置；缺失 `config.json` 时按默认值运行，非法值返回 `config_invalid`。
 
 **续派规则**
 
