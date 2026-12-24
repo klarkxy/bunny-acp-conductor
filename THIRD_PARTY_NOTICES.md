@@ -54,11 +54,12 @@ SOFTWARE.
 
 ## [modelcontextprotocol/typescript-sdk](https://github.com/modelcontextprotocol/typescript-sdk/tree/be37b5cdb5842d3ba256162956489f1fdc06ab3a)
 
-Adapted examples/parallel-calls/client.ts (single-client and dual-client concurrent Promise.all MCP tool call assertions) into test/v2-stdio-migration.test.mjs against server.mjs over stdio with zero SDK or network dependencies.
+Adapted `examples/parallel-calls/client.ts` (single-client and dual-client concurrent `Promise.all` MCP tool call assertions) into `test/v2-stdio-migration.test.mjs` against `server.mjs` over stdio with zero SDK or network dependencies. Upstream is dual-licensed / transitioning between Apache-2.0 and MIT; the complete verbatim upstream license file (including both Apache-2.0 and MIT license texts and CC-BY-4.0 documentation notice) is preserved in `third-party/mcp-typescript-sdk/LICENSE`.
 
-MIT License
+- Apache License, Version 2.0 (see verbatim text in `third-party/mcp-typescript-sdk/LICENSE`)
+- MIT License:
 
-Copyright (c) 2024 Anthropic, PBC
+Copyright (c) 2024-2025 Model Context Protocol a Series of LF Projects, LLC.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

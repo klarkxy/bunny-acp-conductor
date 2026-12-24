@@ -39,8 +39,8 @@
 | 多任务并行执行与释放（L298） | `acp_dispatch` | `test/v2-stdio-migration.test.mjs`（`parallel calls`）、`test/acp-connection-reuse.test.mjs:520` | 模拟 Agent（五工具）；旧 `profile.max_concurrent_turns` 槽位限流为旧配置专有，v2.1 改为每任务隔离与空闲池容量上限 |
 | 重启后按能力 `session/resume` / `session/load` / 回退 / 不可恢复（L370、L406、L438、L469） | `acp_dispatch` | `test/acp-session-adapters.test.mjs`、`test/v2-stdio-migration.test.mjs`（`replay`） | 模拟 Agent（五工具） |
 | 宿主崩溃后重启恢复为 `interrupted` 不重放（L539） | `acp_inspect` / `acp_dispatch(force_resume)` | `test/v2-stdio-migration.test.mjs`（`host crash recovery`）、`test/conductor-v2.test.mjs:584`、`test/task-store.test.mjs:394` | 模拟 Agent（五工具） |
-| 写出后断连置 `unknown`、prompt 错误置 `failed`（L599） | `acp_dispatch` / `acp_inspect` | `test/dispatch-delivery.test.mjs:87`、`test/v2-stdio-migration.test.mjs`（`cleanup matrix`） | 模拟 Agent（五工具） |
-| 恢复/握手超时返回 `request_timeout` 并回收进程（L670） | `acp_dispatch` / `acp_inspect` | `test/dispatch-delivery.test.mjs:163`、`test/v2-stdio-migration.test.mjs`（`cleanup matrix`） | 模拟 Agent（五工具） |
+| 写出后断连置 `unknown`、prompt 错误置 `failed`（L599） | `acp_dispatch` / `acp_inspect` | `test/dispatch-delivery.test.mjs:104`、`test/v2-stdio-migration.test.mjs`（`cleanup matrix`） | 模拟 Agent（五工具） |
+| 恢复/握手超时返回 `request_timeout` 并回收进程（L670） | `acp_dispatch` / `acp_inspect` | `test/dispatch-delivery.test.mjs:180`、`test/v2-stdio-migration.test.mjs`（`cleanup matrix`） | 模拟 Agent（五工具） |
 | `beforeWrite` 写入屏障（L712） | 传输/驱动层 | `test/acp-connection.test.mjs`、`test/conductor-v2.test.mjs:907` | 底层单测 + v2 送达测试 |
 | 参数/目录/内容块/映射校验失败不建任务（L756） | `acp_dispatch` | `test/tool-schemas.test.mjs`、`test/launch.test.mjs`、`test/conductor-prompt.test.mjs` | 底层单测 + 五工具校验 |
 | 写盘故障 / `dispatching` 持久化失败收敛 `unknown`（L810、L864） | `acp_dispatch` / `acp_inspect` | `test/conductor-v2.test.mjs:907,981,1042` | 模拟 Agent（五工具） |
@@ -51,12 +51,12 @@
 
 | 旧版用例行为 | 五工具新入口 | 目标 v2 测试 | 类别 / 说明 |
 | - | - | - | - |
-| `normalizeSessionUpdate` 与无损载荷（L76） | 底层模块 | `test/conductor-events.test.mjs:76`（可在 #56 独立保留到事件单测）、`test/dispatch-delivery.test.mjs:95` | 底层单测 + 五工具 |
+| `normalizeSessionUpdate` 与无损载荷（L76） | 底层模块 | `test/conductor-events.test.mjs:76`（可在 #56 独立保留到事件单测）、`test/dispatch-delivery.test.mjs:112` | 底层单测 + 五工具 |
 | 流式事件持久化与增量游标读取（L159、L257） | `acp_inspect(wait_ms, include_events)` | `test/conductor-v2.test.mjs:403`、`test/conductor-e2e.test.mjs:64`、`test/dispatch-snapshot.test.mjs:10` | 模拟 Agent（五工具） |
 | `session/load` 回放标 `replay: true`、丢弃他会话 `ghost`（L345） | `acp_dispatch` / `acp_inspect` | `test/v2-stdio-migration.test.mjs`（`replay`、`prompt scopes`）、`test/dispatch-history.test.mjs:10` | 模拟 Agent（五工具） |
 | prompt 完成后的迟到帧标 `late: true` 不改终态（L390、L459） | `acp_inspect` | `test/dispatch-history.test.mjs:10,253`、`test/task-store.test.mjs:90` | 模拟 Agent（五工具） |
 | 关闭唤醒挂起等待（L429） | `acp_inspect(wait_ms)` + `close()` | `test/conductor-v2.test.mjs:1216`（close 期间外部等待安全退出） | 模拟 Agent（五工具） |
-| 重启清空内存事件但保留终态记录（L491） | `acp_inspect` | `test/v2-stdio-migration.test.mjs`（`replay`）、`test/dispatch-delivery.test.mjs:48` | 模拟 Agent（五工具） |
+| 重启清空内存事件但保留终态记录（L491） | `acp_inspect` | `test/v2-stdio-migration.test.mjs`（`replay`）、`test/dispatch-delivery.test.mjs:112`（`checkHistory` 跨实例终态复核） | 模拟 Agent（五工具） |
 | 传输同步结果钩子与同写块顺序（L688、L746） | 传输层 + `acp_dispatch` | `test/dispatch-history.test.mjs:79,91`、`test/acp-connection.test.mjs` | 底层单测 + 五工具 |
 | `max_event_bytes` / `max_events_per_task` 旧版保留窗配置（L523、L825） | — | `test/task-store.test.mjs:110`（常量上限）；旧 `acp_list_events` / `acp_get_status` 专有字段（L584） | 旧版专有契约（#56 随旧工具移除） |
 | 权限审计与工具调用缓存同流有序（L870） | `PermissionController` + `acp_inspect` | `test/permission-policy.test.mjs:432`、`test/dispatch-history.test.mjs:10` | 底层单测 + 五工具 |
@@ -67,7 +67,7 @@
 | - | - | - | - |
 | 确认取消、重复取消幂等、无视取消宽限期后强杀进程树与孙进程（L147、L259、L1743） | `acp_cancel` / `acp_inspect` | `test/v2-stdio-migration.test.mjs`（`cleanup matrix`）、`test/lifecycle-cancel.test.mjs:780`、`test/conductor-mcp.test.mjs:325` | 模拟 Agent（五工具） |
 | 取消后迟到帧与完结竞争（L350、L407、L447、L489、L525） | `acp_cancel` / `acp_inspect` | `test/lifecycle-cancel.test.mjs:402,522,1119`、`test/dispatch-history.test.mjs:253` | 模拟 Agent（五工具） |
-| 写前取消（`initialize` / `session_new` / `session_load` / `set_mode`）置 `prompt_delivered: false`（L567、L620、L694、L772） | `acp_cancel` / `acp_inspect` | `test/lifecycle-cancel.test.mjs:559,603,1054`、`test/dispatch-delivery.test.mjs:319`、`test/dispatch-history.test.mjs:143,188` | 模拟 Agent（五工具） |
+| 写前取消（`initialize` / `session_new` / `session_load` / `set_mode`）置 `prompt_delivered: false`（L567、L620、L694、L772） | `acp_cancel` / `acp_inspect` | `test/lifecycle-cancel.test.mjs:559,603,1054`、`test/dispatch-delivery.test.mjs:336`、`test/dispatch-history.test.mjs:143,188` | 模拟 Agent（五工具） |
 | 退出未确认置 `unknown`、保留 `active_child` 并交由重启恢复（L900、L951、L1028、L1090、L1164、L1640） | `acp_cancel` / `acp_inspect` / `TaskStore` | `test/lifecycle-cancel.test.mjs:865`、`test/turn-timeouts.test.mjs:865`、`test/task-store.test.mjs:580` | 模拟 Agent（五工具） + 存储单测 |
 | 慢启动时间采集不挤占预算、异步落盘（L1243） | `ConductorCoreV2` | `test/conductor-v2.test.mjs:1099,1151` | 模拟 Agent（五工具） |
 | `runtime.close()` 回收进程树、重启恢复 `interrupted` 与 `active_child` 生命周期（L1273、L1322、L1454、L1552） | `runtime.close()` / stdio EOF / `acp_inspect` | `test/v2-stdio-migration.test.mjs`（`stdio server.mjs`、`host crash recovery`）、`test/lifecycle-cancel.test.mjs:1191`、`test/acp-connection-reuse.test.mjs:733` | 模拟 Agent（五工具） |
@@ -78,9 +78,9 @@
 
 | 旧版用例行为 | 五工具新入口 | 目标 v2 测试 | 类别 / 说明 |
 | - | - | - | - |
-| 业务正文无损保留、错误/stderr 脱敏截断（L245、L312、L549） | `acp_dispatch` / `acp_inspect` | `test/dispatch-delivery.test.mjs:60,95,182,217,339`、`test/conductor-v2.test.mjs:344`、`test/v2-stdio-migration.test.mjs`（`cleanup matrix`） | 模拟 Agent（五工具） + 底层单测 |
+| 业务正文无损保留、错误/stderr 脱敏截断（L245、L312、L549） | `acp_dispatch` / `acp_inspect` | `test/dispatch-delivery.test.mjs:77,112,199,234,356`、`test/conductor-v2.test.mjs:344`、`test/v2-stdio-migration.test.mjs`（`cleanup matrix`） | 模拟 Agent（五工具） + 底层单测 |
 | 结果分页、游标校验与非 BMP Unicode 按码点切片（L392、L484、L664、L1100） | `acp_inspect(result_cursor, max_chars)` | `test/v2-stdio-migration.test.mjs`（`pagination`）、`test/conductor-e2e.test.mjs:64`、`test/dispatch-snapshot.test.mjs:84` | 模拟 Agent（五工具） |
-| 重启保留已完成结果与中断回填（L732） | `acp_inspect` | `test/task-store.test.mjs:865`、`test/dispatch-delivery.test.mjs:48` | 模拟 Agent（五工具） + 存储单测 |
+| 重启保留已完成结果与中断回填（L732） | `acp_inspect` | `test/task-store.test.mjs:865`、`test/dispatch-delivery.test.mjs:112`（`checkHistory` 跨实例终态复核） | 模拟 Agent（五工具） + 存储单测 |
 | 取消/拒绝终态结果与排除迟到帧（L824、L860、L928、L980、L1039） | `acp_cancel` / `acp_inspect` | `test/lifecycle-cancel.test.mjs:402,780,865`、`test/dispatch-history.test.mjs:253` | 模拟 Agent（五工具） |
 | 旧 `acp_get_result` / `acp_get_transcript` / `assembleTurnResult` 专有字段（L104–L205、L699、L900） | — | v2 统一通过 `acp_inspect` 返回 `events` 与 `result` | 旧版专有契约（#56 移除） |
 
@@ -103,7 +103,7 @@
 | 测试文件 | 覆盖层 | 五工具端到端补充 | #56 后去向 |
 | - | - | - | - |
 | `test/permission-policy.test.mjs` | `PermissionController` + `PermissionCoordinator` 四档策略、路径越界、并发请求与脱敏审计 | `test/v2-stdio-migration.test.mjs`（`permissions`）、`test/dispatch-snapshot.test.mjs:132` | 底层单测全部保留 |
-| `test/permission-integration.test.mjs` | 其中 L78–L807 使用旧版 `acp_create_task` + 静态 `config.json` 白名单规则；L851、L943 直接测 `PermissionCoordinator` | 五工具 `readonly` / `on-request` / 并发审批 / 取消结算已由 `test/v2-stdio-migration.test.mjs`（`permissions`）、`test/conductor-v2.test.mjs:466,848`、`test/lifecycle-cancel.test.mjs:107,685`、`test/dispatch-delivery.test.mjs:106,302` 覆盖 | 旧 `acp_create_task` 集成段在 #56 清理；`PermissionCoordinator` 与协议审计单测保留 |
+| `test/permission-integration.test.mjs` | 其中 L78–L849 使用旧版 `acp_create_task` + 旧 `ConductorStore`（含 L808–L849 挂起审批期间断连）；L851、L943 直接测 `PermissionCoordinator` | 五工具 `readonly` / `on-request` / 并发审批 / 取消结算已由 `test/v2-stdio-migration.test.mjs`（`permissions`）、`test/conductor-v2.test.mjs:466,848`、`test/lifecycle-cancel.test.mjs:107,685`、`test/dispatch-delivery.test.mjs:123,319` 覆盖 | 旧 `acp_create_task` 集成段（L78–L849）在 #56 清理；`PermissionCoordinator` 与协议审计单测保留 |
 | `test/process-identity.test.mjs` | Windows/POSIX 进程身份探针（PID 复用、ESRCH、超时不确定性、自进程启动时间核验） | 五工具孤儿回收与双读探活由 `test/task-store.test.mjs`、`test/dispatch-owner.test.mjs`、`test/conductor-v2.test.mjs:1216` 覆盖 | 底层单测全部保留 |
 
 ## 四、平台分支与跳过说明

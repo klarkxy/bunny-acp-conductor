@@ -1,6 +1,11 @@
+// Ported from:
+// - modelcontextprotocol/typescript-sdk examples/parallel-calls/client.ts @ be37b5cdb5842d3ba256162956489f1fdc06ab3a
+//   (see third-party/mcp-typescript-sdk/LICENSE)
+// - openclaw/acpx test/conformance-prompt-scopes.test.ts & test/conformance-process-cleanup.test.ts @ efc2088abc49b0cb4fb867b4df9707b5ce90f72e
+//   (see third-party/acpx/LICENSE)
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -80,11 +85,34 @@ function readTrace(tracePath) {
     .map((line) => JSON.parse(line));
 }
 
+function collectDiskChildPids(dir, extraPidFiles = []) {
+  const pids = new Set();
+  for (const pidFile of extraPidFiles) {
+    if (!pidFile || !existsSync(pidFile)) continue;
+    const pid = Number(readFileSync(pidFile, "utf8").trim());
+    if (Number.isInteger(pid) && pid > 1) pids.add(pid);
+  }
+  const tasksDir = join(dir, "data", "tasks");
+  if (existsSync(tasksDir)) {
+    for (const name of readdirSync(tasksDir)) {
+      if (!name.endsWith(".json")) continue;
+      try {
+        const doc = JSON.parse(readFileSync(join(tasksDir, name), "utf8"));
+        const pid = doc?.active_child?.pid;
+        if (Number.isInteger(pid) && pid > 1) pids.add(pid);
+      } catch {
+        // Best effort teardown inspection.
+      }
+    }
+  }
+  return [...pids];
+}
+
 function spawnRawMcpServer(dir) {
   const child = spawn(process.execPath, [SERVER], {
     cwd: dir,
     env: buildServerEnv(dir),
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "inherit"],
     windowsHide: true
   });
   let id = 0;
@@ -141,22 +169,48 @@ function spawnRawMcpServer(dir) {
     async callTool(name, args) {
       return request("tools/call", { name, arguments: args });
     },
-    async closeByEof() {
+    async closeByEof(timeoutMs = 8000) {
       child.stdin.end();
-      const outcome = await Promise.race([
-        closed,
-        delay(8000).then(() => {
-          child.kill("SIGKILL");
-          throw new Error("server.mjs did not exit after stdin EOF");
-        })
-      ]);
-      return outcome;
+      let timer = null;
+      try {
+        return await Promise.race([
+          closed,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              child.kill("SIGKILL");
+              reject(new Error("server.mjs did not exit after stdin EOF"));
+            }, timeoutMs);
+          })
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
     }
   };
 }
 
+async function cleanupRawServersAndChildren(dir, servers, knownPids = [], pidFiles = []) {
+  for (const srv of servers) {
+    if (!srv || srv.child.exitCode !== null || srv.child.signalCode !== null) continue;
+    try {
+      await srv.closeByEof(3000);
+    } catch {
+      try { srv.child.kill("SIGKILL"); } catch {}
+      await srv.closed;
+    }
+  }
+  const pids = new Set([...knownPids, ...collectDiskChildPids(dir, pidFiles)]);
+  for (const pid of pids) {
+    if (isProcessAlive(pid)) {
+      try { process.kill(pid, "SIGKILL"); } catch {}
+    }
+  }
+  rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+}
+
 // 1. Real server.mjs protocol surface: initialize, tools/list, tools/call and EOF process-tree cleanup.
-// Adapted from openclaw/acpx test/conformance-process-cleanup.test.ts @ efc2088abc49b0cb4fb867b4df9707b5ce90f72e.
+// Adapted from openclaw/acpx test/conformance-process-cleanup.test.ts @ efc2088abc49b0cb4fb867b4df9707b5ce90f72e
+// (see third-party/acpx/LICENSE).
 test("stdio server.mjs: initialize, tools/list, tools/call envelope and EOF reap active process tree", { timeout: 45000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "bunny-v2-proto-"));
   const grandchildFile = join(dir, "grandchild.pid");
@@ -164,16 +218,7 @@ test("stdio server.mjs: initialize, tools/list, tools/call envelope and EOF reap
   let childPid = null;
   let grandchildPid = null;
   t.after(async () => {
-    for (const pid of [grandchildPid, childPid]) {
-      if (isProcessAlive(pid)) {
-        try { process.kill(pid, "SIGKILL"); } catch {}
-      }
-    }
-    if (server && server.child.exitCode === null && server.child.signalCode === null) {
-      server.child.kill("SIGKILL");
-      await server.closed;
-    }
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    await cleanupRawServersAndChildren(dir, [server], [grandchildPid, childPid], [grandchildFile]);
   });
 
   server = spawnRawMcpServer(dir);
@@ -202,10 +247,12 @@ test("stdio server.mjs: initialize, tools/list, tools/call envelope and EOF reap
   assert.deepEqual(JSON.parse(dispatched.content[0].text), dispatched.structuredContent);
   const payload = dispatched.structuredContent;
   assert.equal(payload.ok, true);
-  assert.equal(payload.state, "running");
+  assert.ok(payload.state === "starting" || payload.state === "running", JSON.stringify(payload));
 
-  const inspected = (await server.callTool("acp_inspect", { task_id: payload.task_id })).structuredContent;
-  childPid = inspected.task.active_child?.pid;
+  childPid = await waitUntil(async () => {
+    const inspected = (await server.callTool("acp_inspect", { task_id: payload.task_id })).structuredContent;
+    return inspected.task.state === "running" && inspected.task.active_child?.pid ? inspected.task.active_child.pid : null;
+  }, { label: "active child PID after dispatch" });
   assert.ok(isProcessAlive(childPid), "expected active child PID to be alive");
   grandchildPid = await waitUntil(
     () => (existsSync(grandchildFile) ? Number(readFileSync(grandchildFile, "utf8").trim()) : null),
@@ -213,9 +260,12 @@ test("stdio server.mjs: initialize, tools/list, tools/call envelope and EOF reap
   );
   assert.ok(isProcessAlive(grandchildPid), "expected grandchild PID to be alive");
 
-  // Closing stdin (EOF) must shut down server cleanly (exit 0) and reap BOTH child and grandchild.
+  // Closing stdin (EOF) must shut down server cleanly before the 4s force-exit timer and reap BOTH child and grandchild.
+  const eofStarted = Date.now();
   const exit = await server.closeByEof();
+  const eofElapsed = Date.now() - eofStarted;
   assert.equal(exit.code, 0, JSON.stringify(exit));
+  assert.ok(eofElapsed < 3500, `expected clean EOF exit before 4s fallback, took ${eofElapsed}ms`);
   await waitUntil(() => !isProcessAlive(childPid) && !isProcessAlive(grandchildPid), {
     timeoutMs: 6000,
     label: "child and grandchild exit after stdin EOF"
@@ -223,7 +273,7 @@ test("stdio server.mjs: initialize, tools/list, tools/call envelope and EOF reap
 });
 
 // 2. Port of modelcontextprotocol/typescript-sdk examples/parallel-calls/client.ts#L15-L56
-//    @ be37b5cdb5842d3ba256162956489f1fdc06ab3a (single-client and dual-client parallel Promise.all).
+//    @ be37b5cdb5842d3ba256162956489f1fdc06ab3a (see third-party/mcp-typescript-sdk/LICENSE).
 caseTest("parallel calls: single-client and dual-client Promise.all isolate distinct markers over stdio", async ({ dir, start }) => {
   const clientA = await start();
   const makeEcho = (marker, prompt, delayMs) => ({
@@ -376,9 +426,36 @@ caseTest("replay: session/load fallback across restart marks replay=true, drops 
   assert.ok(postLoad, "expected post-load drain event in inspect stream");
   assert.equal(postLoad.late, true);
   assert.equal(postLoad.replay, false);
+  assert.equal(postLoad.turn_id, null);
   assert.equal(events.some((event) => event.payload?.content?.text === "ghost"), false);
   assert.equal(events.filter((event) => event.turn_id === first.turn_id).length, 0);
-  assert.ok(detail.events.next_cursor >= events.at(-1).cursor);
+
+  // Verify cursor strict monotonicity and paginated cursor progression across small pages.
+  const cursors = events.map((event) => event.cursor);
+  for (let i = 1; i < cursors.length; i++) {
+    assert.ok(cursors[i] > cursors[i - 1], `expected strictly increasing cursors: ${JSON.stringify(cursors)}`);
+  }
+  const pagedCursors = [];
+  let afterCursor = 0;
+  for (let hops = 0; hops < 20; hops++) {
+    const page = await server2.send("inspect", {
+      task_id: first.task_id,
+      include_events: true,
+      after_cursor: afterCursor,
+      limit: 2
+    });
+    for (const item of page.events.events) pagedCursors.push(item.cursor);
+    if (!page.events.has_more) break;
+    assert.ok(page.events.next_cursor > afterCursor, "next_cursor must advance when has_more is true");
+    afterCursor = page.events.next_cursor;
+  }
+  assert.deepEqual(pagedCursors, cursors);
+
+  // Verify exact RPC fallback sequence in trace: session/new -> session/prompt -> session/resume -> session/load -> session/prompt.
+  const methods = readTrace(tracePath)
+    .map((entry) => entry.message?.method)
+    .filter((method) => ["session/new", "session/resume", "session/load", "session/prompt"].includes(method));
+  assert.deepEqual(methods, ["session/new", "session/prompt", "session/resume", "session/load", "session/prompt"]);
 });
 
 // 5. Port of openclaw/acpx test/conformance-prompt-scopes.test.ts#L104-L188 @ efc2088abc49b0cb4fb867b4df9707b5ce90f72e.
@@ -428,7 +505,7 @@ caseTest("prompt scopes: interleaved concurrent ACP turns isolate replay, foreig
 caseTest("permissions: readonly denies execute, concurrent on-request approvals settle independently across requests and tasks", async ({ dir, start }) => {
   const server = await start();
 
-  // readonly auto-denies execute without hanging.
+  // readonly auto-allows read (id 801 -> allow-once-1) and auto-denies execute (id 802 -> cancelled) without hanging.
   const denied = await server.dispatch({
     command: process.execPath,
     args: [FAKE_AGENT, "--scenario", "permission-prompt"],
@@ -439,7 +516,11 @@ caseTest("permissions: readonly denies execute, concurrent on-request approvals 
   });
   assert.equal(denied.ok, true, JSON.stringify(denied));
   assert.equal(denied.state, "completed");
-  assert.match(denied.output_text, /"outcome":"cancelled"|"reject_once"/);
+  assert.ok(denied.output_text.startsWith("permissions handled "), denied.output_text);
+  const readonlyOutcomes = JSON.parse(denied.output_text.slice("permissions handled ".length));
+  assert.equal(readonlyOutcomes.length, 2);
+  assert.deepEqual(readonlyOutcomes[0]?.result?.outcome, { outcome: "selected", optionId: "allow-once-1" });
+  assert.deepEqual(readonlyOutcomes[1]?.result?.outcome, { outcome: "cancelled" });
 
   // Two concurrent permission requests within one turn + a second concurrent on-request task on the same server.
   const [taskA, taskB] = await Promise.all([
@@ -581,7 +662,10 @@ caseTest("cleanup matrix: silence timeout, turn timeout, early stderr exit and f
   assert.equal(exited.error?.code, "agent_process_exited");
   assert.equal(exited.diagnostics.exit_code, 7);
   assert.equal(exited.diagnostics.prompt_delivered, "unknown");
-  assert.ok(exited.diagnostics.stderr_summary, "expected redacted stderr summary on early exit");
+  assert.equal(typeof exited.diagnostics.stderr_summary, "object");
+  assert.ok(exited.diagnostics.stderr_summary?.text?.length > 0, "expected non-empty stderr summary");
+  assert.match(exited.diagnostics.stderr_summary.text, /\[REDACTED\]/);
+  assert.doesNotMatch(JSON.stringify(exited), /seededCredentialValue123|fakeTokenValue/);
 
   // 7d. Forced cancel reaps both ignoring child and its grandchild across Windows/POSIX process trees.
   const grandchildFile = join(dir, "cancel-grandchild.pid");
@@ -592,8 +676,11 @@ caseTest("cleanup matrix: silence timeout, turn timeout, early stderr exit and f
     prompt: "ignore cancel",
     wait_ms: 150
   });
-  assert.equal(stubborn.state, "running");
-  const stubbornPid = (await exitServer.inspect(stubborn.task_id)).task.active_child?.pid;
+  assert.ok(stubborn.state === "starting" || stubborn.state === "running", JSON.stringify(stubborn));
+  const stubbornPid = await waitUntil(async () => {
+    const detail = await exitServer.inspect(stubborn.task_id);
+    return detail.task.state === "running" && detail.task.active_child?.pid ? detail.task.active_child.pid : null;
+  }, { label: "stubborn child PID" });
   assert.ok(isProcessAlive(stubbornPid));
   const grandchildPid = await waitUntil(
     () => (existsSync(grandchildFile) ? Number(readFileSync(grandchildFile, "utf8").trim()) : null),
@@ -628,17 +715,9 @@ test("stdio server.mjs: host crash recovery reaps orphan child, marks interrupte
   let server1 = null;
   let server2 = null;
   let orphanPid = null;
+  let resumedPid = null;
   t.after(async () => {
-    if (isProcessAlive(orphanPid)) {
-      try { process.kill(orphanPid, "SIGKILL"); } catch {}
-    }
-    for (const srv of [server2, server1]) {
-      if (srv && srv.child.exitCode === null && srv.child.signalCode === null) {
-        srv.child.kill("SIGKILL");
-        await srv.closed;
-      }
-    }
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    await cleanupRawServersAndChildren(dir, [server2, server1], [resumedPid, orphanPid], [readyFile]);
   });
 
   server1 = spawnRawMcpServer(dir);
@@ -710,14 +789,21 @@ test("stdio server.mjs: host crash recovery reaps orphan child, marks interrupte
   assert.equal(resumed.ok, true, JSON.stringify(resumed));
   assert.notEqual(resumed.turn_id, started.turn_id);
   assert.equal(resumed.external_session_id, recovered.task.external_session_id);
-  const resumedInspect = (await server2.callTool("acp_inspect", { task_id: started.task_id })).structuredContent;
-  const resumedPid = resumedInspect.task.active_child?.pid ?? null;
+  resumedPid = await waitUntil(async () => {
+    const detail = (await server2.callTool("acp_inspect", { task_id: started.task_id })).structuredContent;
+    return detail.task.active_child?.pid ?? null;
+  }, { label: "resumed turn active_child PID" });
+  assert.ok(isProcessAlive(resumedPid), "expected resumed child PID to be alive before EOF");
 
+  const eofStarted = Date.now();
   const exit = await server2.closeByEof();
+  const eofElapsed = Date.now() - eofStarted;
   assert.equal(exit.code, 0);
-  if (resumedPid) {
-    await waitUntil(() => !isProcessAlive(resumedPid), { timeoutMs: 5000, label: "resumed child exit on EOF" });
-  }
+  assert.ok(eofElapsed < 3500, `expected clean EOF exit before 4s fallback, took ${eofElapsed}ms`);
+  await waitUntil(() => !isProcessAlive(resumedPid), { timeoutMs: 5000, label: "resumed child exit on EOF" });
+  const afterClose = JSON.parse(readFileSync(taskFile, "utf8"));
+  assert.equal(afterClose.active_child, null);
+  assert.ok(["cancelled", "interrupted", "failed", "unknown", "completed"].includes(afterClose.lifecycle_state), afterClose.lifecycle_state);
 });
 
 // 9. Non-BMP Unicode code-point result pagination via real server.mjs.
