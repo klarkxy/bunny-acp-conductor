@@ -1178,7 +1178,15 @@ export class ConductorRuntime {
     if (result.turn_id !== undefined && result.turn_id !== turn.turn_id) return false;
     if (result.status !== turn.phase) return false;
     if (result.prompt_delivered !== undefined && result.prompt_delivered !== turn.prompt_delivered) return false;
-    if (result.forced_cancel !== undefined && (result.forced_cancel ?? null) !== (turn.forced_cancel ?? null)) return false;
+    if (result.forced_cancel !== undefined) {
+      const expectedForced = turn.phase === "cancelled"
+        ? (turn.forced_cancel ?? null)
+        : (turn.forced_cancel === true ? true : null);
+      const actualForced = turn.phase === "cancelled"
+        ? (result.forced_cancel ?? null)
+        : (result.forced_cancel === true ? true : null);
+      if (actualForced !== expectedForced) return false;
+    }
     if (result.stop_reason !== undefined && (result.stop_reason ?? null) !== (turn.stop_reason ?? null)) return false;
     return true;
   }
@@ -1195,6 +1203,7 @@ export class ConductorRuntime {
     const result = assembleTurnResult({
       task,
       turn,
+      finalText: task.driver === "codex" ? (typeof turn.output_text === "string" ? turn.output_text : "") : undefined,
       events,
       snapshot: effectiveSnapshot,
       secrets: effectiveSecrets,
@@ -3811,7 +3820,7 @@ class ConductorCoreV2 {
         }
       }
       run.events.push(entry);
-      if (event.type === "agent_message_chunk") {
+      if (event.type === "agent_message_chunk" && run.driverName !== "codex") {
         const text = extractEventText(payload);
         if (typeof text === "string" && text.length > 0) run.outputChunks.push(text);
       }
@@ -4091,14 +4100,22 @@ class ConductorCoreV2 {
       const assembled = assembleTurnResult({
         task: run.record,
         turn: provisional,
+        finalText: run.driverName === "codex" ? driverResult?.finalText ?? "" : undefined,
         events: run.events,
         snapshot: this.#snapshotFromError(errorPlain, driverDiagnostics),
         secrets: diagSecrets,
         finalizedAt: finishedAt
       });
+      const errorDetailsDiagnostics = {};
+      if (!ok && isPlainObject(errorPlain?.details)) {
+        for (const key of ["warnings", "stream_error", "drain_timeout", "exit_timeout"]) {
+          if (errorPlain.details[key] !== undefined) errorDetailsDiagnostics[key] = errorPlain.details[key];
+        }
+      }
       const { stderr_summary: _driverStderr, ...restDriverDiagnostics } = redactStructuredValue(driverDiagnostics ?? {}, diagSecrets);
       const diagnostics = {
         ...assembled.diagnostics,
+        ...errorDetailsDiagnostics,
         ...restDriverDiagnostics,
         ...liveProgress(run),
         phase: businessPhase,
@@ -4175,6 +4192,8 @@ class ConductorCoreV2 {
         run.turn.state = fallbackState;
         run.turn.phase = fallbackState;
         run.turn.outcome = fallbackState;
+        run.turn.forced_cancel = null;
+        run.turn.output_text = "";
         this.#persist(run.record);
       } catch {
         run.turn.diagnostics.persistence_failed = true;

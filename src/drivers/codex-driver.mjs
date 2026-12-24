@@ -1,28 +1,32 @@
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { createError, ERROR_CODES, isPlainObject } from "../errors.mjs";
-import { createLogger } from "../log.mjs";
+import { createLogger, redactText } from "../log.mjs";
 import { collectEnvSecrets, watchProcess } from "./process-diagnostics.mjs";
-import { AcpError, sanitizeAgentText } from "../acp/errors.mjs";
+import { AcpError } from "../acp/errors.mjs";
 import { terminateProcessTree } from "../acp/process-tree.mjs";
 import { resolveCommandLaunch } from "../exec-resolve.mjs";
 import { normalizePromptBlocks, flattenPromptBlocksToText } from "../conductor/prompt.mjs";
 import {
-  AUTH_FAILURE_PATTERN,
   CODEX_CAPABILITIES,
   CODEX_ON_REQUEST_FALLBACK_DIAGNOSTIC,
   CODEX_SANDBOX_BY_PERMISSION_MODE
 } from "./types.mjs";
+import { CodexLines } from "./codex-lines.mjs";
+import { CodexTurnState } from "./codex-turn.mjs";
 
-const MAX_TITLE_CHARS = 512;
-const MAX_NOISE_CHARS = 2048;
-const ITEM_KIND_BY_TYPE = Object.freeze({
-  command_execution: "execute",
-  file_change: "edit",
-  mcp_tool_call: "other",
-  web_search: "fetch"
-});
-
+const MAX_STDERR_CHARS = 8192;
+const MAX_STDERR_SUMMARY_CHARS = 2048;
+const CODEX_ACTIVITY_EVENTS = new Set([
+  "thread.started",
+  "turn.started",
+  "turn.completed",
+  "turn.failed",
+  "error",
+  "item.started",
+  "item.updated",
+  "item.completed"
+]);
 function driverError(code, message, details = {}) {
   return new AcpError(createError(code, message, { retryable: false, details }));
 }
@@ -130,85 +134,9 @@ function quoteCmdArgument(value) {
   return '"' + text + '"';
 }
 
-function toolItemKind(item) {
-  if (!isPlainObject(item) || typeof item.type !== "string") return null;
-  return ITEM_KIND_BY_TYPE[item.type] ?? null;
-}
-
-function toolTitle(item) {
-  if (!isPlainObject(item)) return "";
-  if (item.type === "command_execution") {
-    if (typeof item.command === "string") return clipChars(item.command, MAX_TITLE_CHARS);
-    if (Array.isArray(item.command)) {
-      return clipChars(item.command.filter((part) => typeof part === "string").join(" "), MAX_TITLE_CHARS);
-    }
-    return "command_execution";
-  }
-  if (item.type === "file_change") {
-    const paths = [];
-    if (typeof item.path === "string") paths.push(item.path);
-    if (Array.isArray(item.paths)) {
-      for (const entry of item.paths) if (typeof entry === "string") paths.push(entry);
-    }
-    if (Array.isArray(item.changes)) {
-      for (const change of item.changes) {
-        if (typeof change === "string") paths.push(change);
-        else if (isPlainObject(change) && typeof change.path === "string") paths.push(change.path);
-      }
-    }
-    return clipChars(paths.length > 0 ? paths.join(", ") : "file_change", MAX_TITLE_CHARS);
-  }
-  if (item.type === "mcp_tool_call") {
-    const name = item.tool_name ?? item.name ?? item.tool;
-    if (typeof name === "string" && name.length > 0) return clipChars(name, MAX_TITLE_CHARS);
-    return "mcp_tool_call";
-  }
-  if (item.type === "web_search") {
-    if (typeof item.query === "string" && item.query.length > 0) return clipChars(item.query, MAX_TITLE_CHARS);
-    return "web_search";
-  }
-  return typeof item.type === "string" ? clipChars(item.type, MAX_TITLE_CHARS) : "";
-}
-
-function toolCallIdOf(item, run) {
-  if (!isPlainObject(item)) return null;
-  if (typeof item.id === "string" && item.id.length > 0) return item.id;
-  if (typeof item.id === "number" || typeof item.id === "bigint") return String(item.id);
-  run.syntheticToolIds += 1;
-  return `codex-item-${run.syntheticToolIds}`;
-}
-
-function buildToolCallPayload(item, kind, toolCallId) {
-  return {
-    toolCallId,
-    kind,
-    status: "in_progress",
-    title: toolTitle(item)
-  };
-}
-
-function buildToolUpdatePayload(item, kind, toolCallId) {
-  const payload = {
-    toolCallId,
-    kind,
-    status: item.status === "failed" ? "failed" : "completed",
-    title: toolTitle(item)
-  };
-  if (Object.prototype.hasOwnProperty.call(item, "exit_code")) {
-    if (typeof item.exit_code === "number" || item.exit_code === null) payload.exit_code = item.exit_code;
-  }
-  if (typeof item.aggregated_output === "string") payload.aggregated_output = item.aggregated_output;
-  if (Array.isArray(item.changes)) payload.changes = item.changes;
-  return payload;
-}
-
-function extractUsage(rawUsage) {
-  const source = isPlainObject(rawUsage) ? rawUsage : {};
-  const usage = {};
-  for (const key of ["input_tokens", "cached_input_tokens", "output_tokens"]) {
-    usage[key] = typeof source[key] === "number" && Number.isFinite(source[key]) ? source[key] : 0;
-  }
-  return usage;
+function stderrSummary(run, secrets = []) {
+  if (!run.stderrBuffer) return "";
+  return clipChars(redactText(run.stderrBuffer, secrets).trim(), MAX_STDERR_SUMMARY_CHARS);
 }
 
 function waitForExit(child, timeoutMs) {
@@ -235,16 +163,16 @@ function waitForExit(child, timeoutMs) {
 
 function settleForRun(run, forced) {
   if (run.settled) return;
-  run.stopReason = "cancelled";
+  run.settled = true;
   run.forcedCancel = forced === true;
   if (typeof run.emitUpdate === "function") {
     run.emitUpdate({ type: "end_turn", payload: { stopReason: "cancelled" }, unknown: false });
   }
-  run.settled = true;
   run.resolveResult({
-    externalSessionId: run.externalSessionId,
+    externalSessionId: run.turn.threadId,
     stopReason: "cancelled",
-    usage: run.usage,
+    ...(run.turn.completed ? { finalText: run.turn.finalText } : {}),
+    usage: run.turn.usage,
     capabilities: CODEX_CAPABILITIES,
     diagnostics: {
       ...run.diagnostics,
@@ -314,7 +242,9 @@ export class CodexDriver {
   constructor({ launchPlan, logger = createLogger(), requestTimeoutMs } = {}) {
     this._launchPlan = launchPlan;
     this._logger = logger;
-    this._requestTimeoutMs = requestTimeoutMs;
+    this._drainTimeoutMs = Number.isInteger(requestTimeoutMs) && requestTimeoutMs > 0 && requestTimeoutMs <= 2147483647
+      ? requestTimeoutMs
+      : 5000;
     this._activeRun = null;
     this._child = null;
     this._closed = false;
@@ -331,11 +261,15 @@ export class CodexDriver {
         const summaryInfo = await context.collectSummary();
         Object.assign(diagnostics, summaryInfo);
         if (error instanceof AcpError) {
-          Object.assign(error.details, {
-            exit_code: summaryInfo.exit_code,
-            signal: summaryInfo.signal,
-            stderr_summary: summaryInfo.stderr_summary?.text ?? null
-          });
+          if (error.details.exit_code === undefined || error.details.exit_code === null) {
+            error.details.exit_code = summaryInfo.exit_code;
+          }
+          if (error.details.signal === undefined || error.details.signal === null) {
+            error.details.signal = summaryInfo.signal;
+          }
+          if (typeof error.details.stderr_summary !== "string" || error.details.stderr_summary.length === 0) {
+            error.details.stderr_summary = summaryInfo.stderr_summary?.text ?? "";
+          }
         }
       }
       error.diagnostics = diagnostics;
@@ -445,28 +379,14 @@ export class CodexDriver {
     const run = {
       child,
       pid: Number.isInteger(child.pid) ? child.pid : null,
-      startedAt,
-      command: spawnSpec.spawnCommand,
-      externalSessionId: resumed ? externalSessionId : null,
       diagnostics,
-      usage: null,
-      stopReason: null,
-      turnCompleted: false,
       settled: false,
-      finalized: false,
       cancelRequested: false,
       cancelPromise: null,
       forcedCancel: false,
       cancelReason: null,
-      emittedLengths: new Map(),
-      startedToolIds: new Set(),
-      syntheticToolIds: 0,
-      stdoutBuffer: "",
-      stdoutFlushed: false,
-      stdoutEnded: false,
-      noiseBuffer: "",
+      stderrBuffer: "",
       exitInfo: null,
-      exitTimer: null,
       resolveResult: null,
       rejectResult: null
     };
@@ -489,260 +409,81 @@ export class CodexDriver {
       }
     };
     run.emitUpdate = emitUpdate;
-    const settleResolve = (value) => {
-      if (run.settled) return;
-      run.settled = true;
-      run.resolveResult(value);
-    };
     const settleReject = (error) => {
       if (run.settled) return;
       run.settled = true;
       run.rejectResult(error);
     };
-    const emitTextDelta = (item, type) => {
-      if (!isPlainObject(item) || typeof item.text !== "string") return;
-      const idPart = typeof item.id === "string" && item.id.length > 0
-        ? item.id
-        : (item.id !== undefined && item.id !== null ? String(item.id) : "default");
-      const key = `${type}:${idPart}`;
-      const emittedLength = run.emittedLengths.get(key) ?? 0;
-      if (item.text.length <= emittedLength) return;
-      const delta = item.text.slice(emittedLength);
-      if (delta.length === 0) return;
-      run.emittedLengths.set(key, item.text.length);
-      emitUpdate({
-        type,
-        payload: { content: { type: "text", text: delta } },
-        unknown: false
-      });
-    };
-    const handleFailureMessage = (message) => {
-      if (run.settled || run.turnCompleted) return;
-      const rawText = typeof message === "string" && message.trim().length > 0
-        ? message.trim()
-        : "Codex exec failed without an error message.";
-      const safeText = sanitizeAgentText(rawText, { secrets: envSecrets }) ?? "Codex exec failed without an error message.";
-      const auth = AUTH_FAILURE_PATTERN.test(rawText);
-      const code = auth ? ERROR_CODES.AUTH_REQUIRED : ERROR_CODES.AGENT_ERROR;
-      emitUpdate({
-        type: auth ? "auth_required" : "agent_error",
-        payload: { message: rawText },
-        unknown: false
-      });
-      run.stopReason = null;
-      const error = driverError(
-        code,
-        auth ? `Codex authentication required: ${safeText}` : `Codex agent error: ${safeText}`,
-        {
-          phase: "turn_running",
-          reason: auth ? "auth_required" : "agent_error",
-          message: safeText
-        }
-      );
-      settleReject(error);
-    };
-    const handleItemStarted = (item) => {
-      const kind = toolItemKind(item);
-      if (kind === null) return;
-      const toolCallId = toolCallIdOf(item, run);
-      run.startedToolIds.add(toolCallId);
-      emitUpdate({
-        type: "tool_call",
-        payload: buildToolCallPayload(item, kind, toolCallId),
-        unknown: false
-      });
-    };
-    const handleItemUpdated = (item) => {
-      if (!isPlainObject(item) || typeof item.type !== "string") return;
-      if (item.type === "agent_message") emitTextDelta(item, "agent_message_chunk");
-      else if (item.type === "reasoning") emitTextDelta(item, "agent_thought_chunk");
-    };
-    const handleItemCompleted = (item) => {
-      if (!isPlainObject(item) || typeof item.type !== "string") return;
-      if (item.type === "agent_message") {
-        emitTextDelta(item, "agent_message_chunk");
-        return;
-      }
-      if (item.type === "reasoning") {
-        emitTextDelta(item, "agent_thought_chunk");
-        return;
-      }
-      const kind = toolItemKind(item);
-      if (kind === null) return;
-      const toolCallId = toolCallIdOf(item, run);
-      if (!run.startedToolIds.has(toolCallId)) {
-        emitUpdate({
-          type: "tool_call",
-          payload: buildToolCallPayload(item, kind, toolCallId),
-          unknown: false
-        });
-        run.startedToolIds.add(toolCallId);
-      }
-      emitUpdate({
-        type: "tool_call_update",
-        payload: buildToolUpdatePayload(item, kind, toolCallId),
-        unknown: false
-      });
-    };
-    const handleParsedEvent = (event) => {
-      if (!isPlainObject(event) || typeof event.type !== "string") return;
-      if (run.settled || diagnostics.phase !== "execute") return;
-      if (!["thread.started", "turn.started", "turn.completed", "turn.failed", "error",
-        "item.started", "item.updated", "item.completed"].includes(event.type)) return;
-      const confirmed = event.type === "turn.started" && diagnostics.prompt_delivered !== true;
-      if (confirmed) diagnostics.prompt_delivered = true;
+    run.turn = new CodexTurnState(resumed ? externalSessionId : null, emitUpdate, (id) => {
       try {
-        onProgress?.(confirmed ? { activity: true, prompt_delivered: true } : { activity: true });
+        onSessionId?.(id);
       } catch (error) {
-        settleReject(error);
-        return;
-      }
-      if (event.type === "thread.started") {
-        if (typeof event.thread_id === "string" && event.thread_id.length > 0) {
-          run.externalSessionId = event.thread_id;
-          if (typeof onSessionId === "function") {
-            try {
-              onSessionId(event.thread_id);
-            } catch (error) {
-              if (this._logger && typeof this._logger.warn === "function") {
-                this._logger.warn("driver_session_id_listener_error", {
-                  error_code: typeof error?.code === "string" ? error.code : null
-                });
-              }
-            }
-          }
-        }
-        return;
-      }
-      if (event.type === "item.started") {
-        handleItemStarted(event.item);
-        return;
-      }
-      if (event.type === "item.updated") {
-        handleItemUpdated(event.item);
-        return;
-      }
-      if (event.type === "item.completed") {
-        handleItemCompleted(event.item);
-        return;
-      }
-      if (event.type === "turn.completed") {
-        if (run.settled || run.turnCompleted) return;
-        const usage = extractUsage(event.usage);
-        run.usage = usage;
-        emitUpdate({ type: "usage_update", payload: usage, unknown: false });
-        run.turnCompleted = true;
-        run.stopReason = "end_turn";
-        emitUpdate({ type: "end_turn", payload: { stopReason: "end_turn" }, unknown: false });
-        settleResolve({
-          externalSessionId: run.externalSessionId,
-          stopReason: "end_turn",
-          usage,
-          capabilities: CODEX_CAPABILITIES,
-          diagnostics: { ...run.diagnostics }
+        this._logger?.warn?.("driver_session_id_listener_error", {
+          error_code: typeof error?.code === "string" ? error.code : null
         });
-        return;
       }
-      if (event.type === "turn.failed" || event.type === "error") {
-        const message = isPlainObject(event.error) && typeof event.error.message === "string"
-          ? event.error.message
-          : (typeof event.message === "string" ? event.message : "");
-        handleFailureMessage(message);
-      }
-    };
-    const handleStdoutLine = (line) => {
-      if (typeof line !== "string") return;
-      const trimmed = line.trim();
-      if (trimmed.length === 0) return;
+    }, envSecrets);
+    diagnostics.warnings = run.turn.warnings;
+    const lines = new CodexLines((line) => {
+      if (run.settled || run.cancelRequested || diagnostics.phase !== "execute") return;
       let event;
       try {
-        event = JSON.parse(trimmed);
+        event = JSON.parse(line);
       } catch {
-        run.noiseBuffer = clipChars(`${run.noiseBuffer}${trimmed}\n`, MAX_NOISE_CHARS);
         return;
       }
-      handleParsedEvent(event);
-    };
-    const flushStdoutPartial = () => {
-      if (run.stdoutFlushed) return;
-      run.stdoutFlushed = true;
-      if (run.stdoutBuffer.trim().length > 0) {
-        const remaining = run.stdoutBuffer;
-        run.stdoutBuffer = "";
-        handleStdoutLine(remaining.replace(/\r$/, ""));
-      }
-    };
-    const stdoutDecoder = new StringDecoder("utf8");
-    const finalizeExit = (code, signal) => {
-      if (run.finalized) return;
-      run.finalized = true;
-      if (run.exitTimer !== null) {
-        clearTimeout(run.exitTimer);
-        run.exitTimer = null;
-      }
-      if (!run.stdoutEnded) {
-        run.stdoutEnded = true;
-        run.stdoutBuffer += stdoutDecoder.end();
-      }
-      flushStdoutPartial();
-      const exitCode = Number.isInteger(code) ? code : null;
-      const exitSignal = typeof signal === "string" ? signal : null;
-      run.exitInfo = { code: exitCode, signal: exitSignal };
-      if (run.settled) return;
-      if (run.cancelRequested) {
-        settleForRun(run, run.forcedCancel);
-        return;
-      }
-      if (exitCode !== null && exitCode !== 0) {
-        settleReject(driverError(
-          "agent_process_exited",
-          `Codex process exited with code ${exitCode} before completing the turn.`,
-          {
-            phase: "turn_running",
-            reason: "process_exited",
-            exit_code: exitCode,
-            signal: exitSignal
-          }
-        ));
-        return;
-      }
-      settleReject(driverError(
-        "agent_process_exited",
-        "Codex process exited before completing the turn.",
-        {
-          phase: "turn_running",
-          reason: exitCode === 0 ? "exited_without_turn_completed" : "process_exited",
-          exit_code: exitCode,
-          signal: exitSignal
+      if (!isPlainObject(event) || typeof event.type !== "string") return;
+      if (CODEX_ACTIVITY_EVENTS.has(event.type)) {
+        const confirmed = event.type === "turn.started" && diagnostics.prompt_delivered !== true;
+        if (confirmed) diagnostics.prompt_delivered = true;
+        try {
+          onProgress?.(confirmed ? { activity: true, prompt_delivered: true } : { activity: true });
+        } catch (error) {
+          settleReject(error);
+          return;
         }
-      ));
+      }
+      run.turn.apply(event);
+      if (run.turn.failure || run.turn.completed) startDrainTimer();
+    });
+    const stderrDecoder = new StringDecoder("utf8");
+    const failStream = (reason, error) => {
+      if (error?.name === "MessageTooLargeError") reason = "message_too_large";
+      if (run.settled || run.cancelRequested) return;
+      if (run.turn.failure || run.turn.completed) {
+        diagnostics.stream_error ??= reason;
+        return;
+      }
+      run.settled = true;
+      const message = reason === "message_too_large" ? error.message : "Failed to read Codex output.";
+      run.rejectResult(driverError(ERROR_CODES.AGENT_ERROR, message, {
+        phase: "turn_running", reason, stderr_summary: stderrSummary(run, envSecrets)
+      }));
+      void this.close();
     };
-
     child.stdout.on("data", (chunk) => {
-      run.stdoutBuffer += stdoutDecoder.write(chunk);
-      let newlineIndex = run.stdoutBuffer.indexOf("\n");
-      while (newlineIndex !== -1) {
-        let line = run.stdoutBuffer.slice(0, newlineIndex);
-        run.stdoutBuffer = run.stdoutBuffer.slice(newlineIndex + 1);
-        if (line.endsWith("\r")) line = line.slice(0, -1);
-        handleStdoutLine(line);
-        newlineIndex = run.stdoutBuffer.indexOf("\n");
+      if (run.settled || run.cancelRequested) return;
+      try {
+        lines.write(chunk);
+      } catch (error) {
+        failStream("invalid_stdout", error);
       }
     });
-    child.stdout.on("end", () => {
-      if (!run.stdoutEnded) {
-        run.stdoutEnded = true;
-        run.stdoutBuffer += stdoutDecoder.end();
-      }
-      if (run.stdoutBuffer.length > 0) {
-        const remaining = run.stdoutBuffer;
-        run.stdoutBuffer = "";
-        handleStdoutLine(remaining.replace(/\r$/, ""));
-      }
-      run.stdoutFlushed = true;
+    child.stderr.on("data", (chunk) => {
+      run.stderrBuffer = (run.stderrBuffer + stderrDecoder.write(chunk)).slice(-MAX_STDERR_CHARS);
     });
     child.stdin.on("error", () => {});
-    child.stdout.on("error", () => {});
+    const flushStdout = () => {
+      if (run.settled || run.cancelRequested) return;
+      try {
+        lines.end();
+      } catch (error) {
+        failStream("invalid_stdout", error);
+      }
+    };
+    child.stdout.once("end", flushStdout);
+    child.stdout.on("error", () => failStream("stdout_error"));
+    child.stderr.on("error", () => failStream("stderr_error"));
     child.once("error", (error) => {
       if (run.settled) return;
       const err = driverError(ERROR_CODES.SPAWN_FAILED, "Failed to start the Codex CLI process.", {
@@ -750,19 +491,89 @@ export class CodexDriver {
         reason: "spawn_error",
         os_error: typeof error?.code === "string" ? error.code : null
       });
-      settleReject(err);
+      if (run.cancelRequested) return;
+      run.settled = true;
+      run.rejectResult(err);
     });
+    let drainTimer;
+    const startDrainTimer = () => {
+      if (drainTimer || run.settled || run.cancelRequested) return;
+      drainTimer = setTimeout(() => {
+        const { code = null, signal = null } = run.exitInfo ?? {};
+        if (run.settled || run.cancelRequested) return;
+        run.stderrBuffer += stderrDecoder.end();
+        flushStdout();
+        if (run.settled || run.cancelRequested) return;
+        if (run.turn.failure || run.turn.completed) {
+          if (run.exitInfo) diagnostics.drain_timeout = true;
+          else diagnostics.exit_timeout = true;
+          finishTurn(code, signal);
+          if (!run.exitInfo) void this.close();
+          return;
+        }
+        run.settled = true;
+        run.rejectResult(driverError(ERROR_CODES.REQUEST_TIMEOUT, "Timed out draining Codex output after exit.", {
+          phase: "turn_running",
+          reason: "drain_timeout",
+          drain_timeout: true,
+          timeout_ms: this._drainTimeoutMs,
+          exit_code: code,
+          signal,
+          stderr_summary: stderrSummary(run, envSecrets),
+          warnings: run.turn.warnings
+        }));
+      }, this._drainTimeoutMs);
+    };
     child.once("exit", (code, signal) => {
-      run.exitInfo = {
-        code: Number.isInteger(code) ? code : null,
-        signal: typeof signal === "string" ? signal : null
-      };
-      if (run.exitTimer !== null) clearTimeout(run.exitTimer);
-      run.exitTimer = setTimeout(() => finalizeExit(code, signal), 50);
+      run.exitInfo = { code, signal };
+      startDrainTimer();
     });
+    // Only close guarantees both pipes have drained, including inherited handles.
     child.once("close", (code, signal) => {
-      finalizeExit(code, signal);
+      if (run.settled || run.cancelRequested) return;
+      run.exitInfo = { code, signal };
+      run.stderrBuffer += stderrDecoder.end();
+      flushStdout();
+      finishTurn(code, signal);
     });
+    const finishTurn = (code, signal) => {
+      if (run.settled || run.cancelRequested) return;
+      const summary = stderrSummary(run, envSecrets);
+      const outcome = run.turn.finalize(code, signal, summary, run.stderrBuffer);
+      if (run.settled || run.cancelRequested) return;
+      run.settled = true;
+      if (outcome.stopReason === "end_turn") {
+        emitUpdate({ type: "end_turn", payload: { stopReason: "end_turn" }, unknown: false });
+        run.resolveResult({
+          ...outcome,
+          externalSessionId: run.turn.threadId,
+          usage: run.turn.usage,
+          capabilities: CODEX_CAPABILITIES,
+          diagnostics: { ...diagnostics, ...(code !== 0 || signal ? { exit_code: code, signal } : {}) }
+        });
+        return;
+      }
+      const { message, rawMessage, auth, processExit } = outcome;
+      const errorCode = auth ? ERROR_CODES.AUTH_REQUIRED : processExit ? "agent_process_exited" : ERROR_CODES.AGENT_ERROR;
+      emitUpdate({
+        type: auth ? "auth_required" : "agent_error",
+        payload: { message: auth ? message : (rawMessage ?? message) },
+        unknown: false
+      });
+      run.rejectResult(driverError(errorCode, message, {
+        phase: "turn_running",
+        reason: auth ? "auth_required" : processExit ? "process_exited" :
+          run.turn.failure || run.turn.lastError ? "agent_error" : "exited_without_turn_completed",
+        message,
+        exit_code: code,
+        signal,
+        stderr_summary: summary,
+        warnings: run.turn.warnings,
+        ...(diagnostics.stream_error && { stream_error: diagnostics.stream_error }),
+        ...(diagnostics.drain_timeout && { drain_timeout: true }),
+        ...(diagnostics.exit_timeout && { exit_timeout: true })
+      }));
+    };
 
     if (typeof onChildSpawned === "function" && Number.isInteger(child.pid)) {
       try {
@@ -804,7 +615,11 @@ export class CodexDriver {
         settleReject(error);
       }
     }
-    return resultPromise;
+    return resultPromise.finally(() => {
+      clearTimeout(drainTimer);
+      child.stdout.destroy();
+      child.stderr.destroy();
+    });
   }
 
   async cancel({ reason = null, graceMs = 3000 } = {}) {

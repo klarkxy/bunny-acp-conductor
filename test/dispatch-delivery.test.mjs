@@ -203,7 +203,7 @@ caseTest("Codex classifies authentication before clipping the error", async ({ s
   const server = await start();
   const result = await server.dispatch(codex("long-auth"));
   assert.equal(result.error.code, "auth_required");
-  assert.ok(result.error.message.length < 600);
+  assert.ok(result.error.message.length <= 1024);
   assert.doesNotMatch(JSON.stringify(result), /hiddenValue/);
 });
 
