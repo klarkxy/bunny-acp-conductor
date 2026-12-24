@@ -111,6 +111,15 @@ test("redactText covers JSON quoted keys, URL userinfo and logger event names wi
   }
   assert.ok(escapedOut.includes('\\"keep\\":\\"visible\\"'));
 
+  const escapedInner = JSON.stringify(
+    '{"token":"abc\\"def","access_token":"foo\\\\bar","other":"KEEP"}'
+  ).slice(1, -1);
+  const escapedInnerOut = redactText(escapedInner);
+  for (const secret of ["abc", "def", "foo", "bar"]) {
+    assert.equal(escapedInnerOut.includes(secret), false, "leaked " + secret);
+  }
+  assert.ok(escapedInnerOut.includes('\\"other\\":\\"KEEP\\"'));
+
   const urlInput = "https://" + "user:" + "url-userinfo-secret" + "@example.com/path?token=" + "query-secret";
   const urlOut = redactText(urlInput);
   assert.equal(urlOut.includes("user:"), false);

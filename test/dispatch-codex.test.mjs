@@ -137,7 +137,8 @@ test("Codex acp_get_result and startup backfill preserve the selected final answ
   const cases = [
     { mode: "double", status: "completed", output: "two", warnings: [] },
     { mode: "explicit", status: "completed", output: "first draft", warnings: [] },
-    { mode: "incomplete", status: "failed", output: "", warnings: null },
+    { mode: "incomplete", status: "failed", output: "", warnings: [] },
+    { mode: "error", status: "failed", output: "", warnings: ["boom"] },
     { mode: "batch", status: "completed", output: "recovered", warnings: ["retryable"] }
   ];
   const taskIds = [];

@@ -86,6 +86,26 @@ function makeStoredTaskDocument(taskId, { updatedAt, state = "completed", cwd = 
   };
 }
 
+test("replay and late frames advance the cursor without refreshing live activity", async (t) => {
+  let now = "2026-12-19T00:00:01.000Z";
+  const store = new TaskStore({ dataDir: tempDir(t), now: () => now });
+  await store.open();
+  t.after(() => store.close());
+  const taskId = "task_00000000-0000-4000-8000-000000000001";
+  const task = makeStoredTaskDocument(taskId, { state: "running" });
+  store.putRecord(task);
+  const frame = { task_id: taskId, turn_id: task.latest_turn_id, type: "agent_message_chunk" };
+  const live = store.appendEvent(frame);
+  assert.equal(store.getRecord(taskId).last_event_at, now);
+  now = "2026-12-19T00:01:00.000Z";
+  store.appendEvent({ ...frame, replay: true });
+  store.appendEvent({ ...frame, late: true });
+  const record = store.getRecord(taskId);
+  assert.equal(record.last_event_seq, live.seq + 2);
+  assert.equal(record.last_event_at, live.ts);
+  assert.equal(record.updated_at, live.ts);
+});
+
 test("task-store persists one compact JSON file per task and never rewrites it for streaming chunks", async (t) => {
   const dataDir = tempDir(t);
   const store = await openStore({ dataDir });

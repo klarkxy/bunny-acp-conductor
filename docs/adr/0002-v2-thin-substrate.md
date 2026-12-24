@@ -169,11 +169,12 @@ CodexDriver 适配 Codex CLI 非交互 `codex exec --json` 的 JSONL 事件流�
 | - | - | - |
 | `thread.started` | `external_session_id` | 读取 `thread_id`，保存为外部会话 ID 并经 `onSessionId` 立即上报 |
 | `item.started` 且 `item.type` 为 `command_execution`、`file_change`、`mcp_tool_call`、`web_search` | `tool_call` | `toolCallId = item.id`；`kind` 依次映射 `execute`、`edit`、`other`、`fetch`；`status: "in_progress"`；`title` 取命令摘要或文件路径 |
-| `item.updated` / `item.completed` 且 `item.type === "agent_message"` 且含字符串 `item.text` | `agent_message_chunk` | 按 `item.id` 维护已发射字符长度 `emittedLength`，只将新增后缀切片作为增量发出，避免 `item.updated` 与 `item.completed` 重复输出整段文本 |
-| `item.updated` / `item.completed` 且 `item.type === "reasoning"` 且含字符串 `item.text` | `agent_thought_chunk` | 同增量后缀规则 |
+| `item.updated` / `item.completed` 且 `item.type === "agent_message"` 且含字符串 `item.text` | `agent_message_chunk` | 按 `item.id` 维护 `pending`/`finished` 快照（缺 ID 时跳过连续重复的 `item.completed`），只发增量后缀到事件流；最终答复优先取带显式 `final` 标记的 `agent_message`，否则取最后一条完成的 `agent_message` |
+| `item.updated` / `item.completed` 且 `item.type === "reasoning"` 且含字符串 `item.text` | `agent_thought_chunk` | 同快照增量与去重规则 |
 | `item.completed` 且 `item.type` 为 `command_execution`、`file_change`、`mcp_tool_call`、`web_search` 或其他工具项 | `tool_call` 与 `tool_call_update` | 若之前已有同 ID 的 `item.started`，只发 `tool_call_update`；否则先补发 `tool_call` 再发 `tool_call_update`。`status` 为 `item.status === "failed" ? "failed" : "completed"`，保留 `exit_code`、`aggregated_output` 或变更路径列表 |
-| `turn.completed` | `usage_update` + `end_turn` | 提取 `event.usage`（`input_tokens`、`cached_input_tokens`、`output_tokens`）发 `usage_update`；随后 `end_turn`，`stopReason = "end_turn"`，turn 终态 `completed` |
-| `turn.failed` 或 `error` | `auth_required` 或 `agent_error` | 提取 `event.error?.message || event.message`；匹配 `/api[_ -]?key|unauthorized|authentication|login|401/i` 时归类 `auth_required`，否则 `agent_error`；turn 终态 `failed`，`stop_reason = null` |
+| `turn.completed` | `usage_update`（收尾时发 `end_turn`） | 累加并发送 `usage_update`，封存最终答复并启动有界收尾计时器；在进程 `close` 或收尾超时后若无硬失败，发 `end_turn`、`stopReason = "end_turn"`，turn 终态 `completed` |
+| `error`（顶层可恢复事件） | `codex_warning` | 脱敏限长并去重后记入有界 `diagnostics.warnings`（最多 8 条）同时继续消费后续流；若整轮未收到 `turn.completed` 而退出，作为无终态失败原因参与归类 |
+| `turn.failed` | `auth_required` 或 `agent_error` | 硬失败优先（即使在 `turn.completed` 之后收尾窗口内到达亦覆盖完成态）；提取脱敏 `event.error?.message || event.message`，匹配 `/api[_ -]?key|unauthorized|authentication|login|401/i` 归类 `auth_required`，否则 `agent_error`；启动有界收尾后以 `failed`、`stop_reason = null` 结束 |
 
 - stdout 按 `\n` 流式切分，非 JSON 杂讯行忽略或写入有界诊断缓冲；单行 `JSON.parse` 用 `try/catch` 包裹，不导致进程崩溃。
 - 退出与取消：`cancel()` 设置取消标志，先尝试温和终止信号，若在 `graceMs`（默认 `3000` ms）内未退出则调用 `src/acp/process-kill.mjs` 强制回收整个进程树，返回 `{ cancelled: true, forcedCancel: true }`，turn 终态 `cancelled`、`stop_reason: "cancelled"`、`diagnostics.forced_cancel = true`。
@@ -319,7 +320,7 @@ CodexDriver 适配 Codex CLI 非交互 `codex exec --json` 的 JSONL 事件流�
 - `timed_out`（等待到期未发生目标变化时为 true，否则 false）
 - `task`：`TaskSummary` 对象，字段固定为 `task_id`、`agent_id`、`profile_id`、`driver`、`launch`（`{ command, args }`）、`cwd`、`external_session_id`、`state`、`permission_mode`、`model`、`mode`、`metadata`（固定含 `bunny_item_id`、`bunny_task_id` 两个可空键）、`active_child`（`{ pid, started_at, command }` 或 `null`）、`active_turn_id`、`latest_turn_id`、`forced_cancel`（bool）、`last_error`（对象或 null）、`created_at`、`updated_at`、`turns`（`TurnSummary[]`，每项含 `turn_id`、`turn_index`、`state`、`stop_reason`、`error`、`diagnostics`、`forced_cancel`、`started_at`、`completed_at`）。
 - `pending_permissions`：数组，始终返回；条目字段固定为 `request_id`、`task_id`、`turn_id`、`tool_call_id`、`kind`、`title`、`locations`、`available_decisions`（每项 `{ option_id, kind, name }`）、`created_at`。
-- `events`（仅 `include_events: true` 时出现）：`{ events: [{ cursor, turn_id, seq, kind, payload, created_at }], next_cursor, has_more }`。事件仅来自内存缓冲；历史终态任务或缓冲区已释放时 `events: []`、`next_cursor` 等于 `after_cursor`、`has_more: false`。
+- `events`（仅 `include_events: true` 时出现）：`{ events: [{ cursor, turn_id, seq, kind, replay, late, payload, created_at }], next_cursor, has_more }`。`replay: true` 表示 `session/load` 历史回放，`late: true` 表示真实 prompt 窗口外更新（`turn_id` 为 `null`）；正文聚合仅取本轮且两者均为 `false` 的消息。事件仅来自内存缓冲；历史终态任务或缓冲区已释放时 `events: []`、`next_cursor` 等于 `after_cursor`、`has_more: false`。
 - `result`（仅 `include_result: true` 时出现）：`{ final, turn_id, state, stop_reason, output_text, result_cursor, next_result_cursor, has_more, truncated, tool_calls_summary, usage, diagnostics, error }`。非终态时 `final: false`、`output_text` 为当前内存部分输出（按 `max_chars` 分页）、`has_more` 表示是否还有未返回字符；终态时 `final: true`，`output_text` 从任务记录的 `output_text` 按 `result_cursor`/`max_chars` 切片，`has_more` 与 `next_result_cursor` 指示后续分页，`tool_calls_summary`、`usage`、`diagnostics`、`error` 取自该轮摘要。
 - 当任务非终态且 `wait_ms > 0` 时等待：进入终态、进入 `waiting_permission`、产生新事件或挂起权限集合变化即提前返回；超时仅置 `timed_out: true` 并返回当前快照，不报错。
 

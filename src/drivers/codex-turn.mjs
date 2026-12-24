@@ -115,6 +115,7 @@ export class CodexTurnState {
   explicitFinal = false;
   pending = new Map();
   finished = new Set();
+  lastCompletedText = new Map();
   startedToolIds = new Set();
   syntheticToolIds = 0;
 
@@ -146,6 +147,7 @@ export class CodexTurnState {
         this.completed = false;
         this.pending.clear();
         this.finished.clear();
+        this.lastCompletedText.clear();
         this.startedToolIds.clear();
         break;
       case "error":
@@ -180,10 +182,13 @@ export class CodexTurnState {
     if (item.type === "agent_message" || item.type === "reasoning") {
       if (typeof item.text !== "string") return;
       const previous = this.pending.get(key) ?? "";
+      const duplicateAnonymous = done && id === null && !this.pending.has(key) && this.lastCompletedText.get(key) === item.text;
+      if (duplicateAnonymous) return;
       const text = item.text.startsWith(previous) ? item.text.slice(previous.length) : item.text;
       if (done) {
         this.pending.delete(key);
         if (id !== null) this.finished.add(key);
+        else this.lastCompletedText.set(key, item.text);
         const final = item.phase === "final_answer" || item.phase === "final" || item.final === true || item.is_final === true;
         if (item.type === "agent_message" && (final || !this.explicitFinal)) {
           this.finalText = item.text;

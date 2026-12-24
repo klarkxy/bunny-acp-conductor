@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { CodexDriver } from "../src/drivers/index.mjs";
+import { CodexTurnState } from "../src/drivers/codex-turn.mjs";
 import { resolveCommandLaunch } from "../src/exec-resolve.mjs";
 import { normalizePromptBlocks } from "../src/conductor/prompt.mjs";
 import { assembleTurnResult } from "../src/conductor/results.mjs";
@@ -129,3 +130,17 @@ for (const mode of [
     }
   });
 }
+
+test("CodexTurnState deduplicates repeated anonymous item.completed snapshots", () => {
+  const emitted = [];
+  const turn = new CodexTurnState(null, (event) => emitted.push(event), () => {});
+  turn.apply({ type: "item.updated", item: { type: "agent_message", text: "answer" } });
+  turn.apply({ type: "item.completed", item: { type: "agent_message", text: "answer" } });
+  turn.apply({ type: "item.completed", item: { type: "agent_message", text: "answer" } });
+  turn.apply({ type: "item.completed", item: { type: "agent_message", text: "final" } });
+  assert.deepEqual(
+    emitted.map((e) => e.payload.content.text),
+    ["answer", "final"]
+  );
+  assert.equal(turn.finalText, "final");
+});

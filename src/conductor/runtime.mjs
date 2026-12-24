@@ -3713,45 +3713,40 @@ class ConductorCoreV2 {
   #onDriverUpdate(run, event) {
     if (!run || !isPlainObject(event) || typeof event.type !== "string") return;
     const payload = isPlainObject(event.payload) ? event.payload : {};
-    if ((event.type === "tool_call" || event.type === "tool_call_update") && run.permissions) {
-      const sessionId = run.sessionId ?? run.record.external_session_id ?? "";
-      if (typeof sessionId === "string" && sessionId.length > 0) {
-        try {
-          run.permissions.observeSessionUpdate(sessionId, { sessionUpdate: event.type, ...payload }, { replay: false });
-        } catch {
-          // Cache observation is best effort.
-        }
-      }
-    }
-    const late = run.finalized === true || run.finalizing === true;
+    const replay = event.replay === true;
+    const late = event.late === true || run.finalized === true || run.finalizing === true;
     const entry = {
       type: event.type,
       payload,
-      turn_id: run.turnId,
-      replay: false,
+      turn_id: late ? null : run.turnId,
+      replay,
       late,
       unknown: event.unknown === true
     };
-    run.events.push(entry);
-    if (event.type === "agent_message_chunk" && run.driverName !== "codex") {
-      const text = extractEventText(payload);
-      if (typeof text === "string" && text.length > 0) run.outputChunks.push(text);
-    }
-    if (event.type === "end_turn" && !late) {
-      // Buffer the end_turn event until finalization so waiters observe the terminal state and event together.
-      run.deferredEvents.push(entry);
-      return;
+    if (!replay && !late) {
+      if ((event.type === "tool_call" || event.type === "tool_call_update") && run.permissions) {
+        const sessionId = run.sessionId ?? run.record.external_session_id ?? "";
+        if (typeof sessionId === "string" && sessionId.length > 0) {
+          try {
+            run.permissions.observeSessionUpdate(sessionId, { sessionUpdate: event.type, ...payload }, { replay });
+          } catch {
+            // Cache observation is best effort.
+          }
+        }
+      }
+      run.events.push(entry);
+      if (event.type === "agent_message_chunk" && run.driverName !== "codex") {
+        const text = extractEventText(payload);
+        if (typeof text === "string" && text.length > 0) run.outputChunks.push(text);
+      }
+      if (event.type === "end_turn") {
+        // Buffer the end_turn event until finalization so waiters observe the terminal state and event together.
+        run.deferredEvents.push(entry);
+        return;
+      }
     }
     try {
-      this.#store.appendEvent({
-        task_id: run.taskId,
-        turn_id: late ? null : run.turnId,
-        type: entry.type,
-        payload: entry.payload,
-        unknown: entry.unknown === true,
-        replay: false,
-        late
-      });
+      this.#store.appendEvent({ task_id: run.taskId, ...entry });
     } catch {
       // Streaming events are best effort in the in-memory buffer.
     }
@@ -3953,8 +3948,13 @@ class ConductorCoreV2 {
       } else if (terminalState === "cancelled") {
         stopReason = "cancelled";
       }
+      const confirmedUndelivered =
+        driverResult?.diagnostics?.prompt_delivered === false ||
+        errorPlain?.details?.prompt_delivered === false;
       let promptDelivered;
-      if (terminalState === "completed" || terminalState === "failed") promptDelivered = true;
+      if (terminalState === "completed") promptDelivered = true;
+      else if (confirmedUndelivered) promptDelivered = false;
+      else if (terminalState === "failed") promptDelivered = true;
       else if (terminalState === "cancelled") promptDelivered = forced ? "unknown" : true;
       else promptDelivered = "unknown";
       let reason = null;
@@ -3999,7 +3999,13 @@ class ConductorCoreV2 {
         finalizedAt: finishedAt
       });
       const driverDiagnostics = ok && isPlainObject(driverResult?.diagnostics) ? driverResult.diagnostics : {};
-      const diagnostics = { ...assembled.diagnostics, ...driverDiagnostics };
+      const errorDetailsDiagnostics = {};
+      if (!ok && isPlainObject(errorPlain?.details)) {
+        for (const key of ["warnings", "stream_error", "drain_timeout", "exit_timeout"]) {
+          if (errorPlain.details[key] !== undefined) errorDetailsDiagnostics[key] = errorPlain.details[key];
+        }
+      }
+      const diagnostics = { ...assembled.diagnostics, ...errorDetailsDiagnostics, ...driverDiagnostics };
       if (run.cancelReason) diagnostics.cancel_reason = run.cancelReason;
       diagnostics.forced_cancel = terminalState === "cancelled" ? forced : (diagnostics.forced_cancel === true ? true : false);
       const usage = assembled.usage ?? (ok && isPlainObject(driverResult?.usage) ? driverResult.usage : null);
@@ -4495,6 +4501,8 @@ class ConductorCoreV2 {
           turn_id: event.turn_id ?? null,
           seq: event.seq,
           kind: event.type,
+          replay: event.replay === true,
+          late: event.late === true,
           payload: event.payload ?? {},
           created_at: event.ts
         })),

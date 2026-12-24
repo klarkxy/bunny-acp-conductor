@@ -160,6 +160,7 @@ function settleForRun(run, forced) {
   run.resolveResult({
     externalSessionId: run.turn.threadId,
     stopReason: "cancelled",
+    ...(run.turn.completed ? { finalText: run.turn.finalText } : {}),
     usage: run.turn.usage,
     capabilities: CODEX_CAPABILITIES,
     diagnostics: {
