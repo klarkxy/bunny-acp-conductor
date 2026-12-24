@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { createError, ERROR_CODES, isPlainObject } from "../errors.mjs";
 import { createLogger } from "../log.mjs";
-import { watchProcess } from "./process-diagnostics.mjs";
+import { collectEnvSecrets, watchProcess } from "./process-diagnostics.mjs";
 import { AcpError, sanitizeAgentText } from "../acp/errors.mjs";
 import { terminateProcessTree } from "../acp/process-tree.mjs";
 import { resolveCommandLaunch } from "../exec-resolve.mjs";
@@ -322,15 +322,21 @@ export class CodexDriver {
 
   async runTurn(options = {}) {
     const diagnostics = { phase: "spawn", method: "codex exec", prompt_delivered: false };
-    const context = { diagnostics, collect: null };
+    const context = { diagnostics, collectSummary: null };
     try {
       options.onProgress?.({ ...diagnostics });
       return await this._runTurn(options, context);
     } catch (error) {
-      if (context.collect) {
-        const processInfo = await context.collect();
-        Object.assign(diagnostics, processInfo);
-        if (error instanceof AcpError) Object.assign(error.details, processInfo);
+      if (context.collectSummary) {
+        const summaryInfo = await context.collectSummary();
+        Object.assign(diagnostics, summaryInfo);
+        if (error instanceof AcpError) {
+          Object.assign(error.details, {
+            exit_code: summaryInfo.exit_code,
+            signal: summaryInfo.signal,
+            stderr_summary: summaryInfo.stderr_summary?.text ?? null
+          });
+        }
       }
       error.diagnostics = diagnostics;
       throw error;
@@ -420,9 +426,8 @@ export class CodexDriver {
       });
     }
     // Write observation adapted from acpx src/acp/observed-stream.ts (see ../acp/acpx-LICENSE.txt).
-    const watcher = watchProcess(child);
-    let collection;
-    context.collect = () => collection ??= watcher.collect();
+    const watcher = watchProcess(child, { secrets: collectEnvSecrets(env) });
+    context.collectSummary = () => watcher.collectSummary();
     if (!child || !child.stdin || !child.stdout || !child.stderr) {
       try {
         if (child && typeof child.kill === "function") child.kill();
@@ -512,22 +517,25 @@ export class CodexDriver {
     };
     const handleFailureMessage = (message) => {
       if (run.settled || run.turnCompleted) return;
-      const text = sanitizeAgentText(message) ?? "Codex exec failed without an error message.";
-      const auth = AUTH_FAILURE_PATTERN.test(message);
+      const rawText = typeof message === "string" && message.trim().length > 0
+        ? message.trim()
+        : "Codex exec failed without an error message.";
+      const safeText = sanitizeAgentText(rawText) ?? "Codex exec failed without an error message.";
+      const auth = AUTH_FAILURE_PATTERN.test(rawText);
       const code = auth ? ERROR_CODES.AUTH_REQUIRED : ERROR_CODES.AGENT_ERROR;
       emitUpdate({
         type: auth ? "auth_required" : "agent_error",
-        payload: { message: text },
+        payload: { message: rawText },
         unknown: false
       });
       run.stopReason = null;
       const error = driverError(
         code,
-        auth ? `Codex authentication required: ${text}` : `Codex agent error: ${text}`,
+        auth ? `Codex authentication required: ${safeText}` : `Codex agent error: ${safeText}`,
         {
           phase: "turn_running",
           reason: auth ? "auth_required" : "agent_error",
-          message: text
+          message: safeText
         }
       );
       settleReject(error);
@@ -731,9 +739,6 @@ export class CodexDriver {
         handleStdoutLine(remaining.replace(/\r$/, ""));
       }
       run.stdoutFlushed = true;
-      if (!run.settled && !run.cancelRequested) {
-        context.collect().then(({ exit_code, signal }) => finalizeExit(exit_code, signal));
-      }
     });
     child.stdin.on("error", () => {});
     child.stdout.on("error", () => {});

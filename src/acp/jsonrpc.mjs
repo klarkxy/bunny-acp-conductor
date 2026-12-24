@@ -178,9 +178,9 @@ export class JsonRpcTransport {
     }
   }
 
-  async _writeFrameAsync(message, beforeWrite, checkDeadline) {
+  async _writeFrameAsync(message, beforeWrite, checkDeadline, phase = null) {
     if (this._closed || this._output.destroyed || this._output.writableEnded) {
-      throw this._closedError(null, message.method);
+      throw this._closedError(phase, message.method);
     }
     let frame;
     try {
@@ -196,7 +196,7 @@ export class JsonRpcTransport {
       if (ready?.then) await ready;
       checkDeadline();
       if (this._closed || this._output.destroyed || this._output.writableEnded) {
-        throw this._closedError(null, message.method);
+        throw this._closedError(phase, message.method);
       }
     }
     return new Promise((resolve, reject) => {
@@ -292,11 +292,11 @@ export class JsonRpcTransport {
     try {
       await this._writeFrameAsync(message, beforeWrite, () => {
         if (Number.isFinite(deadlineAt) && Date.now() >= deadlineAt) throw deadlineBeforeWriteError();
-      });
+      }, phase);
     } catch (error) {
       if (pending.timer !== null) clearTimeout(pending.timer);
       this._pending.delete(id);
-      throw error;
+      throw asAcpError(error);
     }
     return { requestId: id, response };
   }
@@ -463,7 +463,7 @@ export class JsonRpcTransport {
     this.close(error);
     if (this._onClose) {
       try {
-        this._onClose(error);
+        Promise.resolve(this._onClose(error)).catch(() => {});
       } catch {
         // The owner handles teardown; callback errors stay local.
       }
@@ -506,7 +506,7 @@ export class JsonRpcTransport {
     this.close(error);
     if (this._onClose) {
       try {
-        this._onClose(error);
+        Promise.resolve(this._onClose(error)).catch(() => {});
       } catch {
         // See _handleInputEnd.
       }

@@ -115,13 +115,26 @@ function deriveHydratedReason(state, diagnostics) {
 function hydrateTurn(raw, index, taskId, externalSessionId, requireDeliveryEvidence) {
   const state = typeof raw.state === "string" ? raw.state : "starting";
   const phase = phaseFromState(state);
-  const diagnostics = isPlainObject(raw.diagnostics) ? clone(raw.diagnostics) : null;
+  let diagnostics = isPlainObject(raw.diagnostics) ? clone(raw.diagnostics) : null;
   const forcedCancelFlag = raw.forced_cancel === true;
   // Legacy tools freeze their own results. The five-tool runtime used to infer delivery from state.
-  if (requireDeliveryEvidence && diagnostics && diagnostics.prompt_delivered !== false &&
-      !(diagnostics.prompt_delivered === true && ["turn.started", "session/prompt.result"].includes(diagnostics.delivery_evidence))) {
-    diagnostics.prompt_delivered = "unknown";
-    diagnostics.retry_safe = false;
+  if (requireDeliveryEvidence) {
+    if (diagnostics) {
+      if (diagnostics.prompt_delivered !== false &&
+          !(diagnostics.prompt_delivered === true && ["turn.started", "session/prompt.result"].includes(diagnostics.delivery_evidence))) {
+        diagnostics.prompt_delivered = "unknown";
+        diagnostics.retry_safe = false;
+      }
+    } else {
+      diagnostics = {
+        phase: null,
+        last_activity_at: null,
+        silent_for_ms: null,
+        elapsed_ms: null,
+        prompt_delivered: "unknown",
+        retry_safe: false
+      };
+    }
   }
   const promptDelivered = requireDeliveryEvidence ? diagnostics?.prompt_delivered ?? "unknown"
     : deriveHydratedPromptDelivered(state, forcedCancelFlag, diagnostics);
@@ -1087,8 +1100,22 @@ export class TaskStore {
         turn.completed_at = timestamp;
         turn.diagnostics = {
           ...(isPlainObject(turn.diagnostics) ? turn.diagnostics : {}),
-          interrupted_reason: "host_restarted"
+          interrupted_reason: "host_restarted",
+          ...(this.#requireDeliveryEvidence
+            ? {
+                prompt_delivered: turn.diagnostics?.prompt_delivered === false
+                  ? false
+                  : (turn.diagnostics?.prompt_delivered === true &&
+                      ["turn.started", "session/prompt.result"].includes(turn.diagnostics?.delivery_evidence)
+                    ? true
+                    : "unknown"),
+                retry_safe: turn.diagnostics?.prompt_delivered === false
+              }
+            : {})
         };
+        if (this.#requireDeliveryEvidence) {
+          turn.prompt_delivered = turn.diagnostics.prompt_delivered;
+        }
         interruptedTurnIds.push(turn.turn_id);
         lastTurnReason = legacyReason;
       }

@@ -1,4 +1,4 @@
-import { redactStderrTail, watchProcess } from "../drivers/process-diagnostics.mjs";
+import { collectEnvSecrets, redactStderrTail, watchProcess } from "../drivers/process-diagnostics.mjs";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -227,7 +227,8 @@ export class AcpConnection {
       ));
     }
 
-    this._processWatcher = watchProcess(child, { tail: this._stderrTail, secrets: this._secrets });
+    this._stderrSecrets = collectEnvSecrets(plan.env, this._secrets);
+    this._processWatcher = watchProcess(child, { tail: this._stderrTail, secrets: this._stderrSecrets });
     this._child = child;
     this.pid = Number.isInteger(child.pid) ? child.pid : null;
     ownedChildren.set(child, { pid: this.pid, platform });
@@ -324,7 +325,7 @@ export class AcpConnection {
 
   get stderrSummary() {
     const effectiveLimit = this._stderrTail.maxBytes;
-    const redacted = redactStderrTail(this._stderrTail, this._secrets);
+    const redacted = redactStderrTail(this._stderrTail, this._stderrSecrets ?? this._secrets);
     const text = truncateTextBytes(redacted, effectiveLimit);
     return {
       text,
@@ -504,12 +505,21 @@ export class AcpConnection {
     return () => this._exitListeners.delete(listener);
   }
 
-  collectDiagnostics() {
-    return this._processWatcher.collect();
+  collectDiagnostics({ structured = false } = {}) {
+    if (!this._processWatcher) {
+      return Promise.resolve({ exit_code: null, signal: null, stderr_summary: null });
+    }
+    return structured ? this._processWatcher.collectSummary() : this._processWatcher.collect();
   }
 
   async _handleStreamClosed(error) {
-    if (error?.details?.reason === "stdout_closed") await this.collectDiagnostics();
+    if (error?.details?.reason === "stdout_closed") {
+      try {
+        await this.collectDiagnostics();
+      } catch {
+        // Diagnostics collection is best effort; proceed with process teardown.
+      }
+    }
     // stdout ended or an oversized line was read: tear down the owned process tree.
     if (this._state === "closed" || this._state === "exiting" || this._pendingExit || this._closePromise || this._forceTerminating) return;
     try {

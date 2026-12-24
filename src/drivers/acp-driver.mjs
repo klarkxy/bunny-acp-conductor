@@ -156,6 +156,7 @@ export class AcpDriver {
       sessionId: resumed ? externalSessionId : null,
       settled: false,
       cancelRequested: false,
+      cancelledBeforeWrite: false,
       cancelPromise: null,
       cancelOutcome: null,
       cancelFinished: false,
@@ -351,14 +352,21 @@ export class AcpDriver {
       connection.startRequest("session/prompt", { sessionId, prompt: blocks }, {
         phase: "turn_running",
         timeoutMs: null,
-        beforeWrite: ({ requestId, method }) => {
+        beforeWrite: ({ requestId, method: requestMethod }) => {
           if (run.cancelRequested || this._activeRun !== run) {
-            throw driverError(ERROR_CODES.PROCESS_EXITED, "Prompt cancelled before write.");
+            run.cancelledBeforeWrite = true;
+            throw driverError(ERROR_CODES.PROCESS_EXITED, "Prompt cancelled before write.", {
+              reason: "cancelled_before_write"
+            });
           }
           try {
-            progress("write", method, { prompt_delivered: "unknown" });
+            progress("write", requestMethod, { prompt_delivered: "unknown" });
           } catch (error) {
-            writeError = error;
+            if (error?.details?.reason === "cancelled_before_write") {
+              run.cancelledBeforeWrite = true;
+            } else {
+              writeError = error;
+            }
             throw error;
           }
           run.promptOwner = { requestId, sessionId, turnId };
@@ -398,7 +406,7 @@ export class AcpDriver {
             capabilities,
             diagnostics: {
               ...diagnostics,
-              ...await connection.collectDiagnostics(),
+              ...await connection.collectDiagnostics({ structured: true }),
               method,
               cause: "cancelled",
               ...(forcedCancel ? { forced_cancel: true } : {})
@@ -432,13 +440,14 @@ export class AcpDriver {
         }
       };
     } catch (error) {
-      const failure = error === writeError && error instanceof Error ? error : asAcpError(error);
+      const isWriteError = writeError !== undefined && error === writeError;
+      const failure = asAcpError(error);
       if (failure.code === ERROR_CODES.SPAWN_FAILED && method !== null) progress("spawn", null);
       failure.diagnostics = {
         ...diagnostics,
-        ...(connection ? await connection.collectDiagnostics() : { exit_code: null, signal: null, stderr_summary: null }),
+        ...(connection ? await connection.collectDiagnostics({ structured: true }) : { exit_code: null, signal: null, stderr_summary: null }),
         method,
-        cause: failure === writeError ? "delivery_persist_failed" :
+        cause: isWriteError ? "delivery_persist_failed" :
           failure.details?.cause_code ?? failure.details?.reason ?? failure.code
       };
       if (connection) {
@@ -486,6 +495,17 @@ export class AcpDriver {
         }
       }
       const settledOutcome = await raceWithTimeout(run.promptSettled, graceMs);
+      if (run.cancelledBeforeWrite) {
+        try {
+          await connection.close({ gracefulMs: 100, killTimeoutMs: 500 });
+        } catch {
+          // Best effort shutdown after confirmed pre-write cancellation.
+        }
+        const confirmed = connection.exitInfo?.kind !== "forced_close";
+        run.cancelOutcome = { cancelled: confirmed, forcedCancel: false };
+        run.cancelFinished = true;
+        return run.cancelOutcome;
+      }
       if (settledOutcome !== null && settledOutcome.ok) {
         const stopReason = isPlainObject(settledOutcome.result) ? settledOutcome.result.stopReason : null;
         if (stopReason === "cancelled") {

@@ -392,6 +392,13 @@ async function handleMessage(message) {
 
   if (method === "session/new") {
     if (scenario === "session-new-hang") return;
+    if (scenario === "session-new-slow") {
+      await delay(250);
+      const sessionId = "sess-slow-new";
+      knownSessions.add(sessionId);
+      sendResult(id, { sessionId });
+      return;
+    }
     if (scenario === "session-new-exit") {
       process.stdout.end(() => {
         fs.writeSync(2, "discard-prefix" + "x".repeat(16000) + "\nsetup-marker token=setupSecretValue\n");
@@ -494,6 +501,26 @@ async function handleMessage(message) {
   if (method === "session/prompt") {
     const activeSessionId = params?.sessionId;
     if (scenario === "prompt-disconnect") process.exit(23);
+    if (scenario === "prompt-oversized-line") {
+      process.stdout.write("x".repeat(4 * 1024 * 1024 + 1024) + "\n");
+      return;
+    }
+    if (scenario === "permission-activity") {
+      await delay(40);
+      const permReq = requestClient("session/request_permission", {
+        sessionId: activeSessionId,
+        toolCall: { toolCallId: "perm-act-1", kind: "execute", title: "Run build" },
+        options: [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }]
+      }, 901);
+      await delay(30);
+      notify("session/update", {
+        sessionId: activeSessionId,
+        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "still thinking" } }
+      });
+      await awaitClientResponse(permReq);
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
     if (scenario === "code-output") {
       notify("session/update", {
         sessionId: activeSessionId,

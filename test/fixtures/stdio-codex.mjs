@@ -29,6 +29,15 @@ if (mode === "long-auth") {
 } else if (mode === "stderr-fail") {
   writeSync(2, "codex startup failed: invalid config\n");
   process.exit(2);
+} else if (mode === "code-error") {
+  send({ type: "error", message: "Render failed: const token = readToken(); const secret = cfg.value;" });
+  await new Promise((resolve) => process.stdout.end(resolve));
+  process.exit(1);
+} else if (mode === "late-exit-after-stdout") {
+  await new Promise((resolve) => process.stdout.end(resolve));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  writeSync(2, "fatal late error after stdout closed\n");
+  process.exit(7);
 }
 send({ type: "thread.started", thread_id: "thread-test" });
 send({ type: "turn.started" });

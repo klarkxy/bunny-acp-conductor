@@ -2937,7 +2937,7 @@ function deliveryEvidence(run) {
 
 function liveProgress(run) {
   const now = performance.now();
-  const elapsed = Math.floor(now - run.started);
+  const elapsed = Math.max(0, Math.floor(now - run.started));
   return {
     phase: run.waitingSince !== null ? "waiting_permission" : run.phase,
     last_activity_at: run.lastActivity,
@@ -3707,7 +3707,9 @@ class ConductorCoreV2 {
   #onProgress(run, { phase, method, prompt_delivered: delivery, activity }) {
     const beforeWrite = delivery === "unknown" && run.turn.prompt_delivered === false;
     if (beforeWrite && (run.cancelRequested || run.closing || run.finalizing || run.finalized)) {
-      throw v2Error(ERROR_CODES.INTERNAL_ERROR, "Turn stopped before prompt write.");
+      throw v2Error(ERROR_CODES.INTERNAL_ERROR, "Turn stopped before prompt write.", {
+        details: { reason: "cancelled_before_write", phase: phase ?? "write" }
+      });
     }
     if (run.finalizing || run.finalized) return;
     const now = performance.now();
@@ -3716,7 +3718,7 @@ class ConductorCoreV2 {
     if (phase === "execute" && run.silentSince === null) run.silentSince = now;
     if (activity) {
       run.lastActivity = this.#nowIso();
-      if (run.silentSince !== null) run.silentSince = run.waitingSince ?? now;
+      if (run.silentSince !== null && run.waitingSince === null) run.silentSince = now;
     }
     if (delivery === undefined || run.turn.prompt_delivered === true || delivery === run.turn.prompt_delivered) return;
     run.turn.prompt_delivered = delivery;
@@ -3726,7 +3728,7 @@ class ConductorCoreV2 {
       if (beforeWrite) {
         run.turn.prompt_delivered = false;
         run.turn.diagnostics.prompt_delivered = false;
-        throw v2Error(ERROR_CODES.INTERNAL_ERROR, "Cannot persist prompt delivery before write.", {
+        throw v2Error(ERROR_CODES.TASK_PERSIST_FAILED, "Cannot persist prompt delivery before write.", {
           details: { reason: "delivery_persist_failed", phase: "write" }
         });
       }
@@ -3954,13 +3956,18 @@ class ConductorCoreV2 {
     );
   }
 
-  #snapshotFromError(errorPlain) {
-    if (!isPlainObject(errorPlain) || !isPlainObject(errorPlain.details)) return null;
-    const details = errorPlain.details;
+  #snapshotFromError(errorPlain, driverDiagnostics = null) {
+    const details = isPlainObject(errorPlain?.details) ? errorPlain.details : null;
+    const diag = isPlainObject(driverDiagnostics) ? driverDiagnostics : null;
+    if (!details && !diag) return null;
     return {
-      exit_code: Number.isInteger(details.exit_code) ? details.exit_code : null,
-      signal: typeof details.signal === "string" ? details.signal : null,
-      stderr_summary: details.stderr_summary ?? null
+      exit_code: Number.isInteger(diag?.exit_code)
+        ? diag.exit_code
+        : (Number.isInteger(details?.exit_code) ? details.exit_code : null),
+      signal: typeof diag?.signal === "string"
+        ? diag.signal
+        : (typeof details?.signal === "string" ? details.signal : null),
+      stderr_summary: diag?.stderr_summary ?? details?.stderr_summary ?? null
     };
   }
 
@@ -4019,7 +4026,14 @@ class ConductorCoreV2 {
         }
         if (run.method) errorPlain.details.method = run.method;
         if (errorPlain.code === "process_exited") errorPlain.code = "agent_process_exited";
-        if (!run.cancelRequested && errorPlain.code === "agent_process_exited" && run.turn.prompt_delivered !== false) {
+        if (terminalState === "cancelled" && errorPlain.details?.reason === "cancelled_before_write") {
+          errorPlain = null;
+        } else if (
+          !run.cancelRequested &&
+          run.turn.prompt_delivered !== false &&
+          (errorPlain.code === "agent_process_exited" ||
+            (errorPlain.code === "protocol_error" && errorPlain.details?.jsonrpc_code == null))
+        ) {
           terminalState = "unknown";
         }
       } else if (terminalState === "unknown") {
@@ -4071,18 +4085,19 @@ class ConductorCoreV2 {
           // Deferred terminal events are best effort in the in-memory buffer.
         }
       }
+      const driverDiagnostics = driverResult?.diagnostics ?? outcome.error?.diagnostics;
       const assembled = assembleTurnResult({
         task: run.record,
         turn: provisional,
         events: run.events,
-        snapshot: this.#snapshotFromError(errorPlain),
+        snapshot: this.#snapshotFromError(errorPlain, driverDiagnostics),
         secrets: [],
         finalizedAt: finishedAt
       });
-      const driverDiagnostics = driverResult?.diagnostics ?? outcome.error?.diagnostics;
+      const { stderr_summary: _driverStderr, ...restDriverDiagnostics } = redactStructuredValue(driverDiagnostics ?? {});
       const diagnostics = {
         ...assembled.diagnostics,
-        ...redactStructuredValue(driverDiagnostics ?? {}),
+        ...restDriverDiagnostics,
         ...liveProgress(run),
         phase: businessPhase,
         delivery_evidence: deliveryEvidence(run),
@@ -4137,7 +4152,7 @@ class ConductorCoreV2 {
         });
       }
       try {
-        const failure = v2Error(ERROR_CODES.INTERNAL_ERROR, "Failed to finalize the turn record.", {
+        const failure = v2Error(ERROR_CODES.TASK_PERSIST_FAILED, "Failed to finalize the turn record.", {
           details: { phase: "finalize", reason: "finalization_failed", cause: v2PlainError(error).code,
             original_error: run.turn.error ?? null }
         });
@@ -4148,6 +4163,7 @@ class ConductorCoreV2 {
           ...run.turn.diagnostics, ...liveProgress(run), phase: "finalize", method: run.method,
           error_code: failure.code, error_message: failure.message, error_class: failure.code,
           reason: failure.details.reason, prompt_delivered: run.turn.prompt_delivered,
+          delivery_evidence: deliveryEvidence(run),
           retry_safe: run.turn.prompt_delivered === false
         };
         run.record.lifecycle_state = "failed";

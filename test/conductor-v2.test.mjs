@@ -663,10 +663,11 @@ for (const stage of ["write", "finalize", "persistent"]) {
     assert.equal(result.ok, true);
     assert.equal(result.state, "failed");
     assert.equal(result.stop_reason, null);
-    assert.equal(result.error.code, "internal_error");
+    assert.equal(result.error.code, "task_persist_failed");
     assert.equal(result.error.details.reason, stage === "write" ? "delivery_persist_failed" : "finalization_failed");
     assert.equal(result.diagnostics.prompt_delivered, stage !== "write");
     assert.equal(result.diagnostics.retry_safe, stage === "write");
+    assert.equal(result.diagnostics.method, "session/prompt");
     assert.equal(result.phase, stage === "write" ? "write" : "finalize");
     const methods = readJsonLines(trace).map(entry => entry.message.method);
     assert.equal(methods.filter(method => method === "session/prompt").length, stage === "write" ? 0 : 1);
@@ -687,9 +688,45 @@ test("delivery: legacy inferred success lacks protocol evidence", async (t) => {
     turns: [{ turn_id: "turn_legacy_delivery", state: "failed", turn_index: 1,
       diagnostics: { phase: "session_new", prompt_delivered: true, retry_safe: false } }]
   }));
+  writeTaskFile(root, taskDocument({
+    taskId: "task_legacy_null_diag", workspace: root, state: "completed", externalSessionId: "sess_legacy",
+    turns: [{ turn_id: "turn_legacy_null_diag", state: "completed", turn_index: 1, diagnostics: null }]
+  }));
   const runtime = createConductorRuntime({ dataDir: root, logger: silentLogger });
   t.after(() => runtime.close());
   const detail = await runtime.handlers.acp_inspect({ task_id: taskId });
   assert.equal(detail.result.diagnostics.prompt_delivered, "unknown");
   assert.equal(detail.result.diagnostics.retry_safe, false);
+  const nullDetail = await runtime.handlers.acp_inspect({ task_id: "task_legacy_null_diag" });
+  assert.equal(nullDetail.result.diagnostics.prompt_delivered, "unknown");
+  assert.equal(nullDetail.result.diagnostics.retry_safe, false);
+  assert.equal(nullDetail.task.phase, null);
+});
+
+test("delivery: startup recovery on legacy running task with null diagnostics stays consistent across reopen", async (t) => {
+  const root = tempDir(t);
+  writeTaskFile(root, taskDocument({
+    taskId: "task_legacy_running_null",
+    workspace: root,
+    state: "running",
+    externalSessionId: "sess_running",
+    turns: [{
+      turn_id: "turn_legacy_running_null",
+      state: "running",
+      turn_index: 1,
+      diagnostics: null,
+      completed_at: null
+    }]
+  }));
+  const first = createConductorRuntime({ dataDir: root, logger: silentLogger });
+  t.after(() => first.close());
+  const recoveredFirst = await first.handlers.acp_inspect({ task_id: "task_legacy_running_null" });
+  assert.equal(recoveredFirst.task.state, "interrupted");
+  assert.equal(recoveredFirst.result.diagnostics.interrupted_reason, "host_restarted");
+  assert.equal(recoveredFirst.result.diagnostics.prompt_delivered, "unknown");
+  assert.equal(recoveredFirst.result.diagnostics.retry_safe, false);
+  const second = createConductorRuntime({ dataDir: root, logger: silentLogger });
+  t.after(() => second.close());
+  const recoveredSecond = await second.handlers.acp_inspect({ task_id: "task_legacy_running_null" });
+  assert.deepEqual(recoveredSecond.result.diagnostics, recoveredFirst.result.diagnostics);
 });
