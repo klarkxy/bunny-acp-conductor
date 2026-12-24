@@ -248,6 +248,7 @@ export class CodexDriver {
     this._activeRun = null;
     this._child = null;
     this._lastExitConfirmation = null;
+    this._closePromise = null;
     this._closed = false;
   }
 
@@ -764,14 +765,22 @@ export class CodexDriver {
 
   async close() {
     this._closed = true;
+    if (this._closePromise) return this._closePromise;
+    this._closePromise = this._performClose();
+    return this._closePromise;
+  }
+
+  async _performClose() {
     const run = this._activeRun;
     const child = run?.child ?? this._child;
+    const prior = this._lastExitConfirmation;
     if (!child) {
-      this._lastExitConfirmation = { exitConfirmed: true, exitCode: null, signal: null, forced: false, method: "not_spawned" };
+      this._lastExitConfirmation = prior ?? { exitConfirmed: true, exitCode: null, signal: null, forced: false, method: "not_spawned" };
       return this._lastExitConfirmation;
     }
     let termination = null;
-    if (child.exitCode === null && child.signalCode === null) {
+    const alreadyExited = child.exitCode !== null || child.signalCode !== null;
+    if (!alreadyExited) {
       try {
         child.stdin.end();
       } catch {
@@ -799,12 +808,34 @@ export class CodexDriver {
       }
     }
     const exitConfirmed = child.exitCode !== null || child.signalCode !== null || termination?.confirmed === true;
+    if (!exitConfirmed) {
+      for (const stream of [child.stdin, child.stdout, child.stderr]) {
+        try {
+          if (stream && !stream.destroyed) stream.destroy();
+        } catch {
+          // Best effort stream cleanup on unconfirmed surviving child.
+        }
+      }
+      try {
+        if (typeof child.unref === "function") child.unref();
+      } catch {
+        // Best effort unref on surviving handle.
+      }
+    }
+    const forced = termination
+      ? termination.confirmed === true
+      : Boolean(run?.forcedCancel || prior?.forced);
+    const method = termination
+      ? (termination.method ?? (exitConfirmed ? "terminate" : "unconfirmed"))
+      : (alreadyExited
+        ? (prior?.method ?? "already_exited")
+        : (exitConfirmed ? "exit" : "unconfirmed"));
     this._lastExitConfirmation = {
       exitConfirmed,
-      exitCode: child.exitCode ?? termination?.exit_code ?? run?.exitInfo?.code ?? null,
-      signal: child.signalCode ?? termination?.signal ?? run?.exitInfo?.signal ?? null,
-      forced: Boolean(termination),
-      method: termination?.method ?? (exitConfirmed ? "exit" : "unconfirmed")
+      exitCode: child.exitCode ?? termination?.exit_code ?? run?.exitInfo?.code ?? prior?.exitCode ?? null,
+      signal: child.signalCode ?? termination?.signal ?? run?.exitInfo?.signal ?? prior?.signal ?? null,
+      forced,
+      method
     };
     if (run && !run.settled) {
       if (run.cancelRequested) settleForRun(run, run.forcedCancel);

@@ -3221,6 +3221,26 @@ class ConductorCoreV2 {
   async close() {
     if (this.#closing) return this.#closing;
     this.#closeRequested = true;
+    const closeBudgetMs = Number.isFinite(this.#options.closeTimeoutMs) && this.#options.closeTimeoutMs > 0
+      ? this.#options.closeTimeoutMs
+      : 1500;
+    const deadline = Date.now() + closeBudgetMs;
+    const raceBounded = (promise, capMs) => {
+      const remaining = Math.max(0, Math.min(capMs, deadline - Date.now()));
+      if (remaining === 0) return Promise.resolve(null);
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (value = null) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve(value);
+        };
+        const timer = setTimeout(() => finish(null), remaining);
+        if (typeof timer.unref === "function") timer.unref();
+        Promise.resolve(promise).then(finish, () => finish(null));
+      });
+    };
     this.#reservations.clear(v2Error(ERROR_CODES.INTERNAL_ERROR, "Conductor runtime is closing.", {
       details: { reason: "runtime_closing" }
     }));
@@ -3231,15 +3251,11 @@ class ConductorCoreV2 {
     this.#closing = (async () => {
       const runs = [...this.#activeRuns.values()];
       await Promise.allSettled(runs.map(async (run) => {
-        try {
-          if (run.cancelPromise) await run.cancelPromise;
-        } catch {
-          // Cancellation failure falls through to close below.
+        if (run.cancelPromise) {
+          await raceBounded(run.cancelPromise, 300);
         }
-        try {
-          if (run.driver) await run.driver.close();
-        } catch {
-          // Driver teardown is best effort during shutdown.
+        if (run.driver) {
+          await raceBounded(run.driver.close(), 600);
         }
         if (!run.finalized && !run.finalizePromise) {
           this.#trackBackground(this.#finalizeRun(run, {
@@ -3250,30 +3266,24 @@ class ConductorCoreV2 {
           }));
         }
       }));
-      await Promise.allSettled([...this.#background]);
-      await Promise.allSettled(runs.map((run) => {
-        if (run.finalized) return Promise.resolve();
-        return new Promise((resolve) => {
-          let done = false;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            this.#wakeRun(run);
-            resolve();
-          };
-          run.settlePromise.then(finish, finish);
-          const timer = setTimeout(finish, 1500);
-          if (typeof timer.unref === "function") timer.unref();
-        });
-      }));
-      await Promise.allSettled(runs.map((run) => {
+      const remaining = Math.max(0, deadline - Date.now());
+      if (remaining > 0) {
+        await raceBounded(
+          Promise.allSettled([
+            ...this.#background,
+            ...runs.map((run) => (run.finalized ? Promise.resolve() : run.settlePromise))
+          ]),
+          remaining
+        );
+      }
+      for (const run of runs) {
+        this.#wakeRun(run);
         try {
           this.#coordinator.cancelTaskRequests(run.taskId);
         } catch {
           // Permission cleanup is best effort.
         }
-        return Promise.resolve();
-      }));
+      }
       const store = this.#store;
       this.#store = null;
       this.#opening = null;
@@ -3905,6 +3915,7 @@ class ConductorCoreV2 {
         Promise.resolve(promise),
         new Promise((resolve) => {
           timer = setTimeout(() => resolve(null), timeoutMs);
+          if (typeof timer.unref === "function") timer.unref();
         })
       ]);
     } finally {
@@ -3913,6 +3924,7 @@ class ConductorCoreV2 {
   }
 
   async #queryChildStartTime(pid, { timeoutMs = 4000 } = {}) {
+    if (this.#closeRequested) return { startedAt: null, error: null };
     const capture = this.#options.processStartTimeAsync ?? getProcessStartTimeAsync;
     let lastError = null;
     try {
@@ -3924,6 +3936,7 @@ class ConductorCoreV2 {
     } catch (error) {
       lastError = error;
     }
+    if (this.#closeRequested) return { startedAt: null, error: lastError };
     const probeGetStart = this.#options.processProbe?.getStartTime;
     if (typeof probeGetStart === "function" && probeGetStart !== getProcessStartTime) {
       try {
@@ -4245,7 +4258,22 @@ class ConductorCoreV2 {
       run.turnController?.endTurn();
       if (cancelWon && run.cancelPromise) {
         try {
-          run.cancelOutcome = await run.cancelPromise;
+          if (run.closing || this.#closeRequested) {
+            let cancelTimer = null;
+            try {
+              run.cancelOutcome = await Promise.race([
+                run.cancelPromise,
+                new Promise((resolve) => {
+                  cancelTimer = setTimeout(() => resolve(null), 250);
+                  if (typeof cancelTimer.unref === "function") cancelTimer.unref();
+                })
+              ]);
+            } finally {
+              if (cancelTimer !== null) clearTimeout(cancelTimer);
+            }
+          } else {
+            run.cancelOutcome = await run.cancelPromise;
+          }
         } catch {
           run.cancelOutcome = null;
         }
@@ -4267,10 +4295,19 @@ class ConductorCoreV2 {
         closeOutcome = { exitConfirmed: false };
       }
       run.connectionAlive = false;
+      const ok = outcome.ok === true;
+      const driverResult = ok ? outcome.result : null;
+      const terminalBeforeCancel = ok
+        ? driverResult?.terminalBeforeCancel === true
+        : outcome.error?.terminalBeforeCancel === true;
+      const effectiveCancelWon = cancelWon && !terminalBeforeCancel;
+      const driverExitStatus = closeOutcome ?? run.driver?.exitStatus ?? null;
       const probe = this.#options.processProbe ?? createDefaultProcessProbe();
       let child = run.record.active_child;
       const hadSpawnedChild = child !== null;
-      if (child && childExited(probe, child.pid)) {
+      const driverConfirmedExit = driverExitStatus?.exitConfirmed === true &&
+        !(effectiveCancelWon && run.cancelOutcome && run.cancelOutcome.cancelled === false);
+      if (child && (childExited(probe, child.pid) || (!this.#options.processProbe && driverConfirmedExit))) {
         run.record.active_child = null;
         child = null;
       } else if (child && !child.process_started_at) {
@@ -4278,32 +4315,34 @@ class ConductorCoreV2 {
           run.capturedChildStartTime?.started_at === child.started_at
           ? run.capturedChildStartTime.process_started_at
           : null;
-        const waitMs = Number.isFinite(probe.timeoutMs) && probe.timeoutMs > 0
-          ? Math.max(1, Math.min(Math.floor(probe.timeoutMs / 2), 1500))
-          : 1500;
-        if (!captured && run.childIdentityPromise) {
-          let waitTimer = null;
-          try {
-            captured = await Promise.race([
-              run.childIdentityPromise.catch(() => null),
-              new Promise((resolve) => {
-                waitTimer = setTimeout(() => resolve(null), waitMs);
-              })
-            ]);
-          } finally {
-            if (waitTimer !== null) clearTimeout(waitTimer);
+        if (!this.#closeRequested) {
+          const waitMs = Number.isFinite(probe.timeoutMs) && probe.timeoutMs > 0
+            ? Math.max(1, Math.min(Math.floor(probe.timeoutMs / 2), 1500))
+            : 1500;
+          if (!captured && run.childIdentityPromise) {
+            let waitTimer = null;
+            try {
+              captured = await Promise.race([
+                run.childIdentityPromise.catch(() => null),
+                new Promise((resolve) => {
+                  waitTimer = setTimeout(() => resolve(null), waitMs);
+                })
+              ]);
+            } finally {
+              if (waitTimer !== null) clearTimeout(waitTimer);
+            }
+          }
+          if (!captured && !childExited(probe, child.pid)) {
+            const retry = await this.#queryChildStartTime(child.pid, { timeoutMs: waitMs });
+            captured = retry.startedAt;
+          }
+          if (!captured &&
+              run.capturedChildStartTime?.pid === child.pid &&
+              run.capturedChildStartTime?.started_at === child.started_at) {
+            captured = run.capturedChildStartTime.process_started_at;
           }
         }
-        if (!captured && !childExited(probe, child.pid)) {
-          const retry = await this.#queryChildStartTime(child.pid, { timeoutMs: waitMs });
-          captured = retry.startedAt;
-        }
-        if (!captured &&
-            run.capturedChildStartTime?.pid === child.pid &&
-            run.capturedChildStartTime?.started_at === child.started_at) {
-          captured = run.capturedChildStartTime.process_started_at;
-        }
-        if (childExited(probe, child.pid)) {
+        if (childExited(probe, child.pid) || (!this.#options.processProbe && driverConfirmedExit)) {
           run.record.active_child = null;
           child = null;
         } else if (isValidProcessStartTime(captured)) {
@@ -4311,15 +4350,12 @@ class ConductorCoreV2 {
           child = run.record.active_child;
         }
       }
-      const driverExitStatus = closeOutcome ?? run.driver?.exitStatus ?? null;
       const exitUnconfirmed = hadSpawnedChild && child !== null && (
         driverExitStatus?.exitConfirmed === false ||
-        (cancelWon && run.cancelOutcome && run.cancelOutcome.cancelled === false)
+        (effectiveCancelWon && run.cancelOutcome && run.cancelOutcome.cancelled === false)
       );
-      const ok = outcome.ok === true;
-      const driverResult = ok ? outcome.result : null;
       let terminalState;
-      if (cancelWon) {
+      if (effectiveCancelWon) {
         if (exitUnconfirmed) {
           terminalState = "unknown";
         } else if (ok) {
@@ -4350,14 +4386,17 @@ class ConductorCoreV2 {
         }
         if (run.method) errorPlain.details.method = run.method;
         if (errorPlain.code === "process_exited") errorPlain.code = "agent_process_exited";
-        if (terminalState === "cancelled" && (
+        if (terminalState === "cancelled" && effectiveCancelWon && (
           errorPlain.details?.reason === "cancelled_before_write" ||
-          (cancelWon && run.turn.prompt_delivered === false && errorPlain.code === "agent_process_exited") ||
+          errorPlain.details?.reason === "connection_closed" ||
+          errorPlain.details?.cause_code === "process_exited" ||
+          run.turn.prompt_delivered === false ||
+          errorPlain.code === "agent_process_exited" ||
           (run.closing && errorPlain.details?.reason === "runtime_closed")
         )) {
           errorPlain = null;
         } else if (
-          !cancelWon &&
+          !effectiveCancelWon &&
           run.turn.prompt_delivered !== false &&
           (errorPlain.code === "agent_process_exited" ||
             (errorPlain.code === "protocol_error" && errorPlain.details?.jsonrpc_code == null))
@@ -4384,7 +4423,7 @@ class ConductorCoreV2 {
       const promptDelivered = turn.prompt_delivered;
       let reason = null;
       if (terminalState === "cancelled") reason = run.cancelReason ? "cancel_requested" : "cancelled";
-      else if (terminalState === "unknown") reason = cancelWon ? "cancel_termination_unconfirmed" : "prompt_response_unknown";
+      else if (terminalState === "unknown") reason = effectiveCancelWon ? "cancel_termination_unconfirmed" : "prompt_response_unknown";
       else if (terminalState === "failed") reason = isPlainObject(errorPlain?.details) && typeof errorPlain.details.phase === "string"
         ? errorPlain.details.phase
         : "turn_running";

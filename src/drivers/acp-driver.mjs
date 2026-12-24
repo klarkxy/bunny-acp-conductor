@@ -107,7 +107,12 @@ export class AcpDriver {
   }
 
   hasActivePrompt() {
-    return Boolean(this._activeRun && !this._activeRun.settled && !this._closed);
+    return Boolean(
+      this._activeRun &&
+      !this._activeRun.settled &&
+      !this._activeRun.terminalOutcomeBeforeCancel &&
+      !this._closed
+    );
   }
 
   async runTurn({
@@ -198,6 +203,7 @@ export class AcpDriver {
       onDrainingUpdate: null,
       wakeDrain: null,
       settled: false,
+      terminalOutcomeBeforeCancel: false,
       cancelRequested: Boolean(signal?.aborted),
       cancelledBeforeWrite: false,
       cancelPromise: null,
@@ -582,6 +588,7 @@ export class AcpDriver {
           progress("configure", "session/set_mode");
           await connection.setSessionMode({ sessionId: run.sessionId, mode });
         } catch (error) {
+          if (run.cancelRequested) return completePrePromptCancel();
           if (isMethodNotFound(error)) {
             diagnostics.mode_not_supported = true;
           } else {
@@ -603,6 +610,7 @@ export class AcpDriver {
           progress("configure", "session/set_config_option");
           await connection.setSessionModel({ sessionId: run.sessionId, model });
         } catch (error) {
+          if (run.cancelRequested) return completePrePromptCancel();
           if (isMethodNotFound(error)) {
             diagnostics.model_not_supported = true;
           } else {
@@ -663,11 +671,13 @@ export class AcpDriver {
         return response;
       }).then((result) => {
         if (run.promptOutcome === null) {
+          if (!run.cancelRequested) run.terminalOutcomeBeforeCancel = true;
           run.promptOutcome = { ok: true, result };
           run.promptSettledResolve(run.promptOutcome);
         }
       }, (error) => {
         if (run.promptOutcome === null) {
+          if (!run.cancelRequested) run.terminalOutcomeBeforeCancel = true;
           run.promptOutcome = { ok: false, error };
           run.promptSettledResolve(run.promptOutcome);
         }
@@ -720,6 +730,7 @@ export class AcpDriver {
         stopReason: result.stopReason,
         usage: isPlainObject(result.usage) ? result.usage : null,
         capabilities,
+        terminalBeforeCancel: run.terminalOutcomeBeforeCancel === true,
         diagnostics: {
           ...diagnostics,
           ...(run.cancelOutcome?.forcedCancel ? { forced_cancel: true } : {})
@@ -752,6 +763,7 @@ export class AcpDriver {
         }))
         : failure;
       finalError.diagnostics = failure.diagnostics;
+      if (run.terminalOutcomeBeforeCancel) finalError.terminalBeforeCancel = true;
       if (run.promptOutcome === null) {
         run.promptOutcome = { ok: false, error: finalError };
         run.promptSettledResolve(run.promptOutcome);
@@ -785,7 +797,7 @@ export class AcpDriver {
   // Memoized cancellation adapted from openclaw/acpx@efc2088a src/acp/client.ts:1859-1898.
   async cancel({ reason = null, graceMs = 3000 } = {}) {
     const run = this._activeRun;
-    if (!run || run.settled) return { cancelled: false, forcedCancel: false };
+    if (!run || run.settled || run.terminalOutcomeBeforeCancel) return { cancelled: false, forcedCancel: false };
     if (run.cancelPromise) return run.cancelPromise;
     run.cancelRequested = true;
     run.cancelReason = typeof reason === "string" ? reason : null;

@@ -284,10 +284,14 @@ rl.on("line", (line) => {
   assert.equal(turnResult.stopReason, "cancelled");
   assert.equal(warnings.includes("driver_permission_handler_error"), false);
 
-  const trace = readTrace(tracePath);
-  const permReply = trace.find((msg) => msg.id === 902 && msg.result);
+  const permReply = await pollUntil(
+    () => readTrace(tracePath).find((msg) => msg.id === 902 && msg.result) ?? null,
+    { timeoutMs: 3000, label: "permission cancelled reply written to agent trace" }
+  );
   assert.ok(permReply);
   assert.deepEqual(permReply.result.outcome, { outcome: "cancelled" });
+  const closeStatus = await driver.close();
+  assert.equal(closeStatus.exitConfirmed, true);
 });
 
 test("PermissionCoordinator honors already-aborted and live AbortSignal without leaks", async () => {
@@ -501,7 +505,18 @@ rl.on("line", (line) => {
 
   const record = readTaskRecord(dataDir, dispatched.task_id);
   assert.equal(record.lifecycle_state, "cancelled");
+  // Per ADR 0002, a non-"cancelled" stopReason during cancel grace escalates to forced termination.
+  assert.equal(record.forced_cancel, true);
+  assert.equal(record.turns.at(-1).forced_cancel, true);
   assert.equal(record.active_child, null);
+
+  const followBlocked = await core.handleDispatch({
+    task_id: dispatched.task_id,
+    prompt: "resume without force_resume",
+    wait_ms: 0
+  });
+  assert.equal(followBlocked.ok, false);
+  assert.equal(followBlocked.error.code, "task_resume_confirmation_required");
 });
 
 test("completion-first wins over late acp_cancel and returns already_terminal", async (t) => {
@@ -928,39 +943,245 @@ test("unconfirmed termination writes unknown with forced_cancel=false, retains a
 // 7. CodexDriver double cancel & verifiable close() exit confirmation
 // ---------------------------------------------------------------------------
 
-test("CodexDriver memoizes double cancel and returns verifiable exitStatus from close()", async (t) => {
+test("CodexDriver memoizes double cancel through forced termination and preserves forced exitStatus on close()", async (t) => {
   const dir = makeTempDir(t);
   const driver = new CodexDriver({
-    launchPlan: { command: process.execPath, args: [FAKE_CODEX_CLI, "--scenario", "hang"], cwd: dir }
+    launchPlan: {
+      command: process.execPath,
+      args: [FAKE_CODEX_CLI],
+      cwd: dir,
+      env: {
+        ...process.env,
+        FAKE_CODEX_SCENARIO: "slow",
+        FAKE_CODEX_IGNORE_SIGTERM: "1"
+      }
+    }
   });
   t.after(async () => {
     await driver.close();
   });
 
   let childPid = null;
+  let sawChunk = false;
   const turnPromise = driver.runTurn({
     cwd: dir,
     promptBlocks: [{ type: "text", text: "hang codex" }],
     onChildSpawned: (info) => {
       childPid = info.pid;
+    },
+    onSessionUpdate: (event) => {
+      if (event.type === "agent_message_chunk") sawChunk = true;
     }
   });
 
-  await pollUntil(() => childPid !== null, { label: "codex child spawned" });
+  await pollUntil(() => childPid !== null && sawChunk, { label: "codex child streaming in slow scenario" });
+  const child = driver._activeRun?.child;
+  let sigtermCalls = 0;
+  if (child && typeof child.kill === "function") {
+    const originalKill = child.kill.bind(child);
+    child.kill = (...args) => {
+      if (args[0] === "SIGTERM") sigtermCalls += 1;
+      return originalKill(...args);
+    };
+  }
+  const startedAt = Date.now();
   const [c1, c2] = await Promise.all([
-    driver.cancel({ reason: "first", graceMs: 150 }),
-    driver.cancel({ reason: "second", graceMs: 150 })
+    driver.cancel({ reason: "first", graceMs: 0 }),
+    driver.cancel({ reason: "second", graceMs: 0 })
   ]);
   assert.deepEqual(c1, c2);
-  assert.equal(c1.cancelled, true);
+  assert.deepEqual(c1, { cancelled: true, forcedCancel: true });
+  // Only one SIGTERM attempt from the memoized cancel (never duplicated by the 2nd concurrent call).
+  assert.ok(sigtermCalls <= 1, `expected at most 1 SIGTERM call, got ${sigtermCalls}`);
 
   const result = await turnPromise;
   assert.equal(result.stopReason, "cancelled");
+  assert.ok(Date.now() - startedAt < 5000);
 
-  const closeStatus = await driver.close();
-  assert.equal(closeStatus.exitConfirmed, true);
+  const closeStatus1 = await driver.close();
+  const closeStatus2 = await driver.close();
+  assert.equal(closeStatus1.exitConfirmed, true);
+  assert.equal(closeStatus1.forced, true);
+  assert.deepEqual(closeStatus2, closeStatus1);
   assert.equal(driver.exitStatus.exitConfirmed, true);
+  assert.equal(driver.exitStatus.forced, true);
   assert.equal(isPidAlive(childPid), false);
+});
+
+// ---------------------------------------------------------------------------
+// 7b. Regression tests for bounded shutdown, setup-phase cancel error clearing,
+//     and late cancel after terminal JSON-RPC failure
+// ---------------------------------------------------------------------------
+
+test("runtime.close() stays bounded even when an ignoring agent already started a 3000ms acp_cancel grace window", async (t) => {
+  const dir = makeTempDir(t);
+  const dataDir = path.join(dir, "data");
+  const tracePath = path.join(dir, "trace.jsonl");
+  const core = createV2Core({ dataDir });
+  t.after(async () => {
+    await core.close();
+  });
+
+  const dispatched = await core.handleDispatch({
+    command: process.execPath,
+    args: [FAKE_ACP_AGENT, "--scenario", "cancel-ignored", "--trace", tracePath],
+    cwd: dir,
+    prompt: "ignore cancel then host closes",
+    wait_ms: 0
+  });
+  assert.equal(dispatched.ok, true);
+
+  await pollUntil(() => readTrace(tracePath).some((entry) => entry.message?.method === "session/prompt"), {
+    label: "session/prompt reached"
+  });
+
+  const cancelRes = await core.handleCancel({ task_id: dispatched.task_id });
+  assert.equal(cancelRes.ok, true);
+  assert.equal(cancelRes.state, "cancelling");
+
+  const closeStart = Date.now();
+  await core.close();
+  const closeElapsed = Date.now() - closeStart;
+  // Must NOT wait for the full 3000ms grace + 2000ms terminate window.
+  assert.ok(closeElapsed < 2200, `expected bounded runtime.close(), took ${closeElapsed}ms`);
+
+  const record = readTaskRecord(dataDir, dispatched.task_id);
+  assert.ok(record);
+  assert.ok(["cancelled", "unknown"].includes(record.lifecycle_state), `unexpected state: ${record.lifecycle_state}`);
+  assert.equal(record.active_child, null);
+});
+
+test("acp_cancel during hung session/set_mode clears error fields on cancelled task", async (t) => {
+  const dir = makeTempDir(t);
+  const dataDir = path.join(dir, "data");
+  const tracePath = path.join(dir, "trace.jsonl");
+  const modeHangAgent = writeInlineAgent(dir, "set-mode-hang.mjs", `
+import fs from "node:fs";
+import { createInterface } from "node:readline";
+const tracePath = process.argv[2];
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+const log = (entry) => fs.appendFileSync(tracePath, JSON.stringify(entry) + "\\n");
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  log(msg);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-mode-hang" } });
+    return;
+  }
+  if (msg.method === "session/set_mode") {
+    setInterval(() => {}, 1000);
+  }
+});
+`);
+
+  const core = createV2Core({ dataDir });
+  t.after(async () => {
+    await core.close();
+  });
+
+  const dispatched = await core.handleDispatch({
+    command: process.execPath,
+    args: [modeHangAgent, tracePath],
+    cwd: dir,
+    prompt: "cancel during set_mode",
+    mode: "plan",
+    wait_ms: 0
+  });
+  assert.equal(dispatched.ok, true);
+
+  await pollUntil(() => readTrace(tracePath).some((entry) => entry.method === "session/set_mode"), {
+    label: "session/set_mode in flight"
+  });
+
+  const cancelled = await core.handleCancel({ task_id: dispatched.task_id });
+  assert.equal(cancelled.ok, true);
+
+  const record = await pollUntil(() => {
+    const rec = readTaskRecord(dataDir, dispatched.task_id);
+    return rec && rec.lifecycle_state === "cancelled" ? rec : null;
+  }, { label: "cancelled during set_mode" });
+
+  assert.equal(record.lifecycle_state, "cancelled");
+  assert.equal(record.forced_cancel, false);
+  assert.equal(record.last_error, null);
+  assert.equal(record.turns.at(-1).error, null);
+  assert.equal(record.turns.at(-1).diagnostics.prompt_delivered, false);
+  assert.equal(record.turns.at(-1).diagnostics.error_code, null);
+  assert.equal(record.active_child, null);
+});
+
+test("late acp_cancel arriving after agent returns JSON-RPC auth error does not overwrite failed state", async (t) => {
+  const dir = makeTempDir(t);
+  const dataDir = path.join(dir, "data");
+  const authErrorAgent = writeInlineAgent(dir, "auth-error-stay-alive.mjs", `
+import { createInterface } from "node:readline";
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+setInterval(() => {}, 1000);
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-auth-err" } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+  }
+});
+`);
+
+  const originalCollect = AcpConnection.prototype.collectDiagnostics;
+  const diagStarted = createDeferred();
+  const diagRelease = createDeferred();
+  AcpConnection.prototype.collectDiagnostics = async function patchedCollect(options) {
+    diagStarted.resolve();
+    await diagRelease.promise;
+    return await originalCollect.call(this, options);
+  };
+  t.after(() => {
+    diagRelease.resolve();
+    AcpConnection.prototype.collectDiagnostics = originalCollect;
+  });
+
+  const core = createV2Core({ dataDir });
+  t.after(async () => {
+    await core.close();
+  });
+
+  const dispatched = await core.handleDispatch({
+    command: process.execPath,
+    args: [authErrorAgent],
+    cwd: dir,
+    prompt: "trigger auth error",
+    wait_ms: 0
+  });
+  assert.equal(dispatched.ok, true);
+
+  // Wait until prompt already returned -32000 and AcpDriver is inside catch/collectDiagnostics.
+  await diagStarted.promise;
+  await core.handleCancel({ task_id: dispatched.task_id, reason: "late_cancel" });
+  diagRelease.resolve();
+
+  const record = await pollUntil(() => {
+    const rec = readTaskRecord(dataDir, dispatched.task_id);
+    return rec && ["failed", "cancelled", "unknown"].includes(rec.lifecycle_state) ? rec : null;
+  }, { label: "terminal state after late cancel on auth error" });
+
+  assert.equal(record.lifecycle_state, "failed");
+  assert.equal(record.forced_cancel, false);
+  assert.equal(record.turns.at(-1).error?.code, "auth_required");
+  assert.equal(record.active_child, null);
 });
 
 // ---------------------------------------------------------------------------
