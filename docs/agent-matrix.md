@@ -14,10 +14,10 @@
 
 | `agent_id` | 驱动 | 内置探测命令 | 外部会话建立 | 续派恢复 | `prompt` 能力 | 权限模式处理 |
 | - | - | - | - | - | - | - |
-| `opencode` | `acp` | `opencode acp` | ACP `session/new` | ACP `session/load` | `text`、`resource_link` 始终允许；`image`、`resource` 按 Agent 协商能力 | ACP `session/request_permission` 按四档 `permission_mode` 判定；Agent 是否发起权限请求取决于 Agent 自身 |
-| `claude-agent-acp` | `acp` | `claude-agent-acp` | ACP `session/new` | ACP `session/load` | 同上 | 同上；历史联调中 edit 场景会发出权限请求并遵守判定 |
-| `gemini` | `acp` | `gemini --acp` | ACP `session/new` | ACP `session/load` | 同上 | 同上 |
-| `kimi` | `acp` | `kimi acp` | ACP `session/new` | ACP `session/load` | 同上 | 同上 |
+| `opencode` | `acp` | `opencode acp` | ACP `session/new` | 按能力优先 `session/resume`，仅 `-32601` 且支持 `loadSession` 时回退 `session/load` | `text`、`resource_link` 始终允许；`image`、`resource` 按 Agent 协商能力 | `provider/model` 解析（支持唯一无前缀名匹配）；ACP `session/request_permission` 按四档 `permission_mode` 判定，不自动放行 |
+| `claude-agent-acp` | `acp` | `claude-agent-acp` | ACP `session/new` | 同上 | 同上 | 经 `configOptions` 或 `session/set_model` 设置模型、经 `session/set_mode` 设置模式；不发送 `bypassPermissions`；遵守四档 `permission_mode` |
+| `gemini` | `acp` | `gemini --acp` | ACP `session/new` | 同上 | 同上 | 运行期在版本明确 `< 0.33.0` 时将 `--acp` 适配为 `--experimental-acp`；会话与配置鉴权失败如实映射 `auth_required`；遵守四档 `permission_mode` |
+| `kimi` | `acp` | `kimi acp` | ACP `session/new` | 同上 | 同上 | 选模型后按回执刷新 `configOptions`（含每模型 `thinking` 选项）；不强制切 `yolo`；遵守四档 `permission_mode` |
 | `codex` | `codex` | `codex --version`（版本探测，不验证登录） | `codex exec --json` 并从 `thread.started` 读取 `thread_id` | `codex exec ... resume <thread_id> -` | 仅 `text` 与 `resource_link`；`image`、`resource` 返回 `unsupported_prompt_block` | 映射到 `--sandbox`：`readonly` → `read-only`，`workspace-write` → `workspace-write`，`full-auto` → `danger-full-access`；`on-request` 非交互回退为 `workspace-write` 并写 `diagnostics.permission_mode_fallback` |
 
 ### 探测与认证状态
@@ -106,7 +106,7 @@ node scripts/run-agent-matrix.mjs --out <结果目录>\matrix.json --require ope
 - **探测不等于登录**：`auth_status` 为 `unknown` 是正常结果；登录由外部 CLI 自己负责，脚本遇到任务终态 `auth_required` 只记录并跳过后续场景。
 - **Windows 包装限制**：通用 `.cmd` 包装参数不能含回车、换行或 NUL；Codex 经 `.cmd` 包装启动时参数还不能含 `%` 或 `!`。npm node shim 解包路径绕开这些限制。
 - **真实 CLI 未覆盖路径**：强制终止、宿主重启中断恢复、连接丢失与挂起权限超时由假 ACP 与假 Codex 用例覆盖；真实 CLI 的对应行为仍按各 Agent 实现而定。
-- **本次未重新执行真实 CLI 矩阵**：文档更新只运行包校验、manifest 定向测试与完整 Node 测试套件；真实 CLI 联调由需要在目标机器上运行矩阵脚本的使用者或协调方执行。
+- **真实 CLI 待验组合**：按能力选择 `session/resume` / `session/load`、OpenCode `provider/model`、Claude `session/set_model` / `configOptions`、Kimi 选模型后刷新 `configOptions` 与 Gemini `< 0.33.0` `--experimental-acp` 运行期参数适配目前仅由自动化模拟契约覆盖，真实 CLI 实机组合标记为**待验**（需在目标宿主通过 `scripts/run-agent-matrix.mjs` 实测确认；另因内置发现探针固定使用 `gemini --acp`，若目标机安装 `< 0.33.0` 旧版 Gemini 导致探测失败，可通过直接 `command` 或 `config.json` 覆盖启动参数绕行）。
 
 ## 本地验证命令
 

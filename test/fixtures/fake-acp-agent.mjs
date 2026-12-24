@@ -290,12 +290,48 @@ function initializeResponse() {
   if (scenario === "no-capabilities") {
     return { ok: true, result: { protocolVersion: 1, agentCapabilities: {} } };
   }
-  if (scenario === "load-only") {
+  if (scenario === "load-only" || scenario === "prompt-scopes" || scenario === "e2e-multi-turn") {
     return {
       ok: true,
       result: {
         protocolVersion: 1,
-        agentCapabilities: { loadSession: true },
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: { image: false, audio: false, embeddedContext: false },
+          mcpCapabilities: { http: false, sse: false }
+        },
+        agentInfo: { name: "fake-acp-agent", title: "Fake ACP Agent", version: "1.2.3" },
+        authMethods: [
+          { id: "agent-login", name: "Agent CLI login", description: "Sign in with the agent CLI" }
+        ]
+      }
+    };
+  }
+  if (scenario === "resume-only" || scenario === "resume-only-method-not-found") {
+    return {
+      ok: true,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: false,
+          promptCapabilities: { image: false, audio: false, embeddedContext: false },
+          mcpCapabilities: { http: false, sse: false },
+          sessionCapabilities: { resume: {} }
+        },
+        agentInfo: { name: "fake-acp-agent", title: "Fake ACP Agent", version: "1.2.3" }
+      }
+    };
+  }
+  if (scenario === "load-not-found" || scenario === "load-auth-error" || scenario === "load-method-not-found") {
+    return {
+      ok: true,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          loadSession: true,
+          promptCapabilities: { image: false, audio: false, embeddedContext: false },
+          mcpCapabilities: { http: false, sse: false }
+        },
         agentInfo: { name: "fake-acp-agent", title: "Fake ACP Agent", version: "1.2.3" }
       }
     };
@@ -505,6 +541,18 @@ async function handleMessage(message) {
 
   if (method === "session/load") {
     if (scenario === "load-no-response") return;
+    if (scenario === "load-auth-error") {
+      sendError(id, -32000, "Authentication required");
+      return;
+    }
+    if (scenario === "load-method-not-found") {
+      sendError(id, -32601, "Method not found");
+      return;
+    }
+    if (scenario === "load-not-found") {
+      sendError(id, -32002, "Session not found", { sessionId: params?.sessionId });
+      return;
+    }
     const sessionId = params?.sessionId;
     knownSessions.add(sessionId);
     if (scenario === "prompt-scopes") {
@@ -548,7 +596,7 @@ async function handleMessage(message) {
       sendError(id, -32000, "Authentication required");
       return;
     }
-    if (scenario === "resume-method-not-found") {
+    if (scenario === "resume-method-not-found" || scenario === "resume-only-method-not-found") {
       sendError(id, -32601, "Method not found");
       return;
     }

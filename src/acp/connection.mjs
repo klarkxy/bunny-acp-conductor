@@ -459,6 +459,54 @@ export class AcpConnection {
     );
   }
 
+  async resumeSession(sessionIdOrOptions, cwdArg, optionsArg = {}) {
+    const opts = typeof sessionIdOrOptions === "string"
+      ? { sessionId: sessionIdOrOptions, cwd: cwdArg, ...(isPlainObject(optionsArg) ? optionsArg : {}) }
+      : (isPlainObject(sessionIdOrOptions) ? sessionIdOrOptions : {});
+    if (typeof opts.sessionId !== "string" || opts.sessionId.length === 0) {
+      throw new AcpError(createError(ERROR_CODES.INVALID_PARAMS, "sessionId must be a non-empty string.", {
+        retryable: false,
+        details: { phase: "session_resume", reason: "invalid_session_id" }
+      }));
+    }
+    const mcpServers = opts.mcpServers === undefined || opts.mcpServers === null ? [] : opts.mcpServers;
+    if (!Array.isArray(mcpServers)) {
+      throw new AcpError(createError(ERROR_CODES.INVALID_PARAMS, "mcpServers must be an array.", {
+        retryable: false,
+        details: { phase: "session_resume", reason: "invalid_mcp_servers" }
+      }));
+    }
+    const sessionCwd = this.resolveSessionCwd(opts.cwd);
+    return this.request(
+      "session/resume",
+      { sessionId: opts.sessionId, cwd: sessionCwd, mcpServers },
+      { phase: "session_resume", onSyncResult: opts.onSyncResult, ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
+    );
+  }
+
+  async setSessionConfigOption(sessionIdOrOptions, configIdArg, valueArg) {
+    const opts = typeof sessionIdOrOptions === "string"
+      ? { sessionId: sessionIdOrOptions, configId: configIdArg, value: valueArg }
+      : (isPlainObject(sessionIdOrOptions) ? sessionIdOrOptions : {});
+    const configId = opts.configId;
+    const value = opts.value;
+    if (
+      typeof opts.sessionId !== "string" || opts.sessionId.length === 0 ||
+      typeof configId !== "string" || configId.length === 0 ||
+      typeof value !== "string" || value.length === 0
+    ) {
+      throw new AcpError(createError(ERROR_CODES.INVALID_PARAMS, "sessionId, configId and value must be non-empty strings.", {
+        retryable: false,
+        details: { phase: "session_setup", reason: "invalid_config_option_request" }
+      }));
+    }
+    return this.request(
+      "session/set_config_option",
+      { sessionId: opts.sessionId, configId, value },
+      { phase: "session_setup", ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
+    );
+  }
+
   async setSessionMode(sessionIdOrOptions, modeArg) {
     const opts = typeof sessionIdOrOptions === "string"
       ? { sessionId: sessionIdOrOptions, mode: modeArg }
@@ -481,18 +529,27 @@ export class AcpConnection {
     const opts = typeof sessionIdOrOptions === "string"
       ? { sessionId: sessionIdOrOptions, model: modelArg }
       : (isPlainObject(sessionIdOrOptions) ? sessionIdOrOptions : {});
-    const model = opts.model !== undefined ? opts.model : opts.value;
+    const model = opts.model !== undefined ? opts.model : (opts.modelId !== undefined ? opts.modelId : opts.value);
     if (typeof opts.sessionId !== "string" || opts.sessionId.length === 0 || typeof model !== "string" || model.length === 0) {
       throw new AcpError(createError(ERROR_CODES.INVALID_PARAMS, "sessionId and model must be non-empty strings.", {
         retryable: false,
         details: { phase: "session_setup", reason: "invalid_model_request" }
       }));
     }
-    return this.request(
-      "session/set_config_option",
-      { sessionId: opts.sessionId, configId: "model", value: model },
-      { phase: "session_setup", ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
-    );
+    if (opts.legacy === true) {
+      return this.request(
+        "session/set_model",
+        { sessionId: opts.sessionId, modelId: model },
+        { phase: "session_setup", ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}) }
+      );
+    }
+    const configId = typeof opts.configId === "string" && opts.configId.length > 0 ? opts.configId : "model";
+    return this.setSessionConfigOption({
+      sessionId: opts.sessionId,
+      configId,
+      value: model,
+      ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {})
+    });
   }
 
   onExit(listener) {

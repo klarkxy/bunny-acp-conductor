@@ -176,9 +176,9 @@ ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表�
 **标准 AcpDriver（`opencode`、`claude-agent-acp`、`gemini`、`kimi`）**
 
 - 使用 ACP v1 stdio JSON-RPC，`protocolVersion: 1`、`clientCapabilities: {}`；只消费 Agent 协商出的能力。
-- 新任务调用 `session/new`；续派按 `external_session_id` 调用 `session/load` 恢复外部会话；不支持的恢复返回任务错误 `session_resume_unsupported`。
+- 新任务调用 `session/new`；续派按协商能力优先 `session/resume`，仅在明确返回 `-32601` 且 Agent 声明 `loadSession` 时回退 `session/load`；鉴权失败、超时、断连或会话丢失（`session_not_found`）均如实报错，绝不静默新建会话；不支持恢复返回 `session_resume_unsupported`。
 - `prompt` 支持字符串或内容块数组：`text` 与 `resource_link` 始终允许；`image` 与 `resource` 仅在 Agent 协商对应 `promptCapabilities` 时允许，否则返回 `unsupported_prompt_block`。
-- `model` 经 `session/set_config_option`（`configId: "model"`）传递；`mode` 经 `session/set_mode` 传递；方法不支持时记非致命诊断并继续。
+- 会话配置从 `session/new` / `session/resume` / `session/load` 响应读取实际 `configOptions`、`modes` 与 `models`：`model` 按协商 `configId` 经 `session/set_config_option`（或遗留 `session/set_model`）设置并在回执更新选项快照，配置失败或未生效时拒绝并保持原 `task.model` 不变；`mode` 优先 `session/set_mode`（不支持时按需回退配置项），未知或不支持项记录结构化诊断且绝不自动升级为 `yolo` / `bypassPermissions`；Gemini 在版本明确 `< 0.33.0` 时将 `--acp` 适配为 `--experimental-acp`。
 - 每轮 turn 独立启动子进程，终态后关闭并回收，`active_child` 清空。
 
 **内置非标 CodexDriver（`codex`）**

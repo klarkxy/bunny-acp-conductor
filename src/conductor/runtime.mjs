@@ -3867,7 +3867,22 @@ class ConductorCoreV2 {
     return { stallTimeoutMs, turnTimeoutMs };
   }
 
-  #createRun({ started, record, turn, driverName, launchPlan, promptRaw, mcpServers, externalSessionId, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS, turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS }) {
+  #createRun({
+    started,
+    record,
+    turn,
+    driverName,
+    launchPlan,
+    promptRaw,
+    mcpServers,
+    externalSessionId,
+    stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
+    turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS,
+    requestedModel = record.model ?? null,
+    requestedMode = record.mode ?? null,
+    modelSpecified = false,
+    modeSpecified = false
+  }) {
     const turnController = new TurnController();
     const signal = turnController.beginTurn();
     const run = {
@@ -3895,6 +3910,12 @@ class ConductorCoreV2 {
       promptBlocks: promptRaw,
       launchPlan,
       mcpServers,
+      requestedModel,
+      requestedMode,
+      modelSpecified,
+      modeSpecified,
+      previousModel: record.model ?? null,
+      previousMode: record.mode ?? null,
       state: record.lifecycle_state,
       cancelRequested: false,
       cancelling: false,
@@ -4436,8 +4457,9 @@ class ConductorCoreV2 {
         promptBlocks: run.promptBlocks,
         externalSessionId: run.sessionId ?? null,
         permissionMode: run.record.permission_mode ?? "workspace-write",
-        model: run.record.model ?? null,
-        mode: run.record.mode ?? null,
+        model: run.requestedModel ?? null,
+        mode: run.requestedMode ?? null,
+        agentId: run.record.agent_id ?? null,
         mcpServers: run.mcpServers,
         onProgress: (progress) => this.#onProgress(run, progress),
         onChildSpawned: (info) => this.#onDriverChildSpawned(run, info),
@@ -4794,6 +4816,32 @@ class ConductorCoreV2 {
       record.latest_turn_id = run.turnId;
       record.last_error = errorPlain ?? null;
       record.cancel_requested_at = null;
+      if (run.driverName === "acp") {
+        const acpDriverDiagnostics = isPlainObject(driverDiagnostics) ? driverDiagnostics : {};
+        if (terminalState === "completed") {
+          if (acpDriverDiagnostics.model_not_supported === true) {
+            record.model = run.previousModel ?? null;
+          } else if (typeof acpDriverDiagnostics.applied_model === "string") {
+            record.model = acpDriverDiagnostics.applied_model;
+          } else if (run.requestedModel !== null) {
+            record.model = run.requestedModel;
+          } else if (run.modelSpecified) {
+            record.model = null;
+          }
+          if (acpDriverDiagnostics.mode_not_supported === true) {
+            record.mode = run.previousMode ?? null;
+          } else if (typeof acpDriverDiagnostics.applied_mode === "string") {
+            record.mode = acpDriverDiagnostics.applied_mode;
+          } else if (run.requestedMode !== null) {
+            record.mode = run.requestedMode;
+          } else if (run.modeSpecified) {
+            record.mode = null;
+          }
+        } else {
+          record.model = run.previousModel ?? null;
+          record.mode = run.previousMode ?? null;
+        }
+      }
       this.#persist(record);
       try {
         this.#store.retainTerminalEvents(run.taskId);
@@ -5035,8 +5083,8 @@ class ConductorCoreV2 {
       driverName,
       cwd,
       permissionMode,
-      model,
-      mode,
+      model: driverName === "acp" ? null : model,
+      mode: driverName === "acp" ? null : mode,
       metadata: { bunny_item_id: bunnyItem, bunny_task_id: bunnyTask },
       resumeSessionId,
       prompt,
@@ -5056,7 +5104,11 @@ class ConductorCoreV2 {
       mcpServers: args.mcp_servers,
       externalSessionId: resumeSessionId,
       stallTimeoutMs: timeouts.stallTimeoutMs,
-      turnTimeoutMs: timeouts.turnTimeoutMs
+      turnTimeoutMs: timeouts.turnTimeoutMs,
+      requestedModel: model,
+      requestedMode: mode,
+      modelSpecified: Object.prototype.hasOwnProperty.call(args, "model"),
+      modeSpecified: Object.prototype.hasOwnProperty.call(args, "mode")
     });
     this.#startDriver(run);
     return identity;
@@ -5218,8 +5270,10 @@ class ConductorCoreV2 {
     draft.turns.push(turn);
     draft.lifecycle_state = "starting";
     draft.permission_mode = permissionMode;
-    draft.model = model;
-    draft.mode = mode;
+    if (driverName !== "acp") {
+      draft.model = model;
+      draft.mode = mode;
+    }
     draft.metadata = metadata;
     draft.forced_cancel = false;
     draft.active_turn_id = turnId;
@@ -5242,7 +5296,11 @@ class ConductorCoreV2 {
       mcpServers: args.mcp_servers,
       externalSessionId,
       stallTimeoutMs: timeouts.stallTimeoutMs,
-      turnTimeoutMs: timeouts.turnTimeoutMs
+      turnTimeoutMs: timeouts.turnTimeoutMs,
+      requestedModel: model,
+      requestedMode: mode,
+      modelSpecified: Object.prototype.hasOwnProperty.call(args, "model"),
+      modeSpecified: Object.prototype.hasOwnProperty.call(args, "mode")
     });
     this.#startDriver(run);
     return identity;
