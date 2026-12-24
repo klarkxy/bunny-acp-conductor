@@ -1,5 +1,7 @@
 # 插件包骨架、配置模型与 MCP 工具契约
 
+> **历史版本说明（v1 骨架归档）**：本文记录的是 Issue #2 阶段的包骨架与早期工具契约（Manifest 与 MCP stdio 声明布局仍沿用，工具面与数据目录已升级至 v2.1 五工具与 `<data-dir>/tasks/` 布局）。当前契约请以 [README](../README.md)、[tool-reference.md](./tool-reference.md) 与 [ADR 0003](./adr/0003-v2-1-task-ownership.md) 为准。
+
 本文记录 Issue #2 落地的插件包结构、配置模型、MCP 工具契约、数据目录与本地校验方式。工具语义与状态机以 [ADR 0001](./adr/0001-v1-architecture.md) 为准。
 
 ## 包结构

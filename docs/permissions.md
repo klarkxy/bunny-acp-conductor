@@ -1,5 +1,7 @@
 # 权限请求与未支持 Client 能力（Issue #6）
 
+> **历史版本说明（v1 实现归档）**：本文记录的是早期 v1 阶段的静态 allowlist 与 `src/store.mjs` 集成设计。当前 v2.1 以四档 `permission_mode`（`readonly` / `workspace-write` / `full-auto` / `on-request`）、`PermissionCoordinator` 挂起审批与 `acp_respond_permission` 为准，详见 [tool-reference.md](./tool-reference.md) 与 [security-and-operations.md](./security-and-operations.md)。
+
 本文记录 ACP Client 侧权限策略、取消协同、未支持方法与审计事件的实现约定。协议边界与安全模型以 [ADR 0001](./adr/0001-v1-architecture.md) 第 7.2、7.6、8、9.5 节为准；连接层见 [acp-connection.md](./acp-connection.md)。
 
 ## 模块

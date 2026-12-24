@@ -1,5 +1,7 @@
 # 创建任务与续派（会话建立、prompt turn、恢复续派）
 
+> **历史版本说明（v1 实现归档）**：本文记录的是早期 v1 阶段旧创建/续派入口与常驻连接模型的设计归档。当前 v2.1 已统一为单套 `ConductorRuntime` + `acp_dispatch`（默认逐轮独立进程，可选 `acp_idle_unload_ms` 复用）与 `TaskStore`，详见 [ADR 0002](./adr/0002-v2-thin-substrate.md)、[ADR 0003](./adr/0003-v2-1-task-ownership.md) 与 [tool-reference.md](./tool-reference.md)。
+
 本文记录 Issue #5 落地的任务创建与续派实现：`acp_create_task`、`acp_follow_up`、会话恢复、同 task 并发保护、创建/续派幂等与崩溃后不重放。语义依据见 [ADR 0001](./adr/0001-v1-architecture.md) 第 6、7、9、10 节；存储实现见 [storage.md](./storage.md)，连接层见 [acp-connection.md](./acp-connection.md)。
 
 ## 模块

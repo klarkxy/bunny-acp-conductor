@@ -2,7 +2,7 @@
 
 Bunny ACP Conductor 是 Bunny 的本地 MiniMax Code 插件。它以零配置自动发现本机已安装的编码 CLI，通过标准 **AcpDriver**（Agent Client Protocol v1）与内置非标 **CodexDriver**（Codex CLI `exec --json`）双轨接入外部 Agent，把外部会话与任务 ID 映射到 Bunny 的事项与任务，并支持派发、同会话续派、检查结果、处理挂起权限审批、取消以及中断后的显式恢复。
 
-当前版本为 `0.1.0`，由零第三方依赖的 Node.js stdio MCP Server、一个通用 Skill 与一份本地插件 Manifest 组成。v2 架构边界见 [ADR 0002](./docs/adr/0002-v2-thin-substrate.md)，包结构见 [docs/plugin-skeleton.md](./docs/plugin-skeleton.md)。
+当前版本为 `0.1.0`，由零第三方依赖的 Node.js stdio MCP Server、一个通用 Skill 与一份本地插件 Manifest 组成。v2 架构边界见 [ADR 0002](./docs/adr/0002-v2-thin-substrate.md)，v2.1 多实例归属、送达证据与计时契约见 [ADR 0003](./docs/adr/0003-v2-1-task-ownership.md)，包结构见 [docs/plugin-skeleton.md](./docs/plugin-skeleton.md)。
 
 ## 能力与当前状态
 
@@ -86,58 +86,84 @@ MCP Client 的 stdio 配置与 `bunny-acp-conductor.mcp.json` 相同：`command`
 
 ### 最小调用链路
 
-1. **发现本机 Agent**：调用 `acp_discover_agents({ "refresh": true })`，读取 `available_ids` 与每个条目的 `installed`、`available`、`driver`、`auth_status`。
-
-```json
-{ "refresh": true }
-```
-
-2. **派发只读审查任务**：调用 `acp_dispatch`，按任务风险传 `permission_mode`。短中任务在默认 `wait_ms: 25000` 内完成时直接返回 `state: "completed"` 与 `output_text`。
+1. **发现本机 Agent**：调用 `acp_discover_agents({ "refresh": true })`，读取 `available_ids` 与每个条目的 `installed`、`available`、`driver`、`probe_level`、`readiness`、`auth_status`。注意：`available: true` 且 `auth_status: "unknown"` 只说明 CLI 可启动且握手成功，**不等于已登录**；需要提前验证 ACP 会话就绪时可显式单目标传 `session_preflight: true` 与 `cwd`。
 
 ```json
 {
-  "agent_id": "opencode",
-  "cwd": "/absolute/path/to/workspace",
-  "prompt": "Review the repository structure and summarize the main modules.",
-  "permission_mode": "readonly",
-  "metadata": { "bunny_item_id": "item-42", "bunny_task_id": "task-7" }
+  "name": "acp_discover_agents",
+  "arguments": { "refresh": true }
 }
 ```
 
-3. **跟进长任务**：若返回 `state: "running"`，保存 `task_id`，调用 `acp_inspect` 有界等待并读取事件与结果。
+2. **明确项目 `cwd` 派发任务**：调用 `acp_dispatch`，传入真实项目绝对路径 `cwd` 并按风险选 `permission_mode`。短中任务在默认 `wait_ms: 25000` 内完成时直接返回顶层 `state: "completed"` 与 `output_text`。注意 `ok: true` 只代表已受理，务必检查 `state` 与 `error` / `diagnostics`。
 
 ```json
-{ "task_id": "task_00000000-0000-4000-8000-000000000001", "wait_ms": 30000, "include_events": true }
+{
+  "name": "acp_dispatch",
+  "arguments": {
+    "agent_id": "opencode",
+    "cwd": "/absolute/path/to/workspace",
+    "prompt": "Review the repository structure and summarize the main modules.",
+    "permission_mode": "readonly",
+    "wait_ms": 25000,
+    "metadata": { "bunny_item_id": "item-42", "bunny_task_id": "task-7" }
+  }
+}
+```
+
+3. **跟进长任务与分页结果**：若 `acp_dispatch` 返回 `state: "starting"` 或 `"running"`，保存 `task_id`，调用 `acp_inspect` 有界等待并读取 `task.state`、`task.phase`、`task.snapshot_source`、`events` 与 `result.output_text`；若 `result.has_more: true`，原样传入 `result.next_result_cursor` 作为 `result_cursor` 续读。
+
+```json
+{
+  "name": "acp_inspect",
+  "arguments": {
+    "task_id": "task_00000000-0000-4000-8000-000000000001",
+    "wait_ms": 30000,
+    "include_events": true
+  }
+}
 ```
 
 ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表示加载会话时收到的历史更新，`late: true` 表示真实 prompt 窗口外的更新，后者的 `turn_id` 为空。两者仅供事件查询。拼接正文时只取本轮且两个标记均为 `false` 的消息。其他会话的更新会被丢弃，窗口外或会话不匹配的审批返回 `cancelled`。
 
 `session/new` 响应行之前（含同一写块内位于响应行前）到达的 `session/update` 会先按序暂存，待响应行同步绑定 `sessionId` 后立即校验归属：匹配本会话的标为 `late: true`、`turn_id: null` 保留在事件流中，外会话帧丢弃并记去重诊断。`session/load` 响应行结束 `replay` 窗口；此后直到写出 `session/prompt`，排空与配置阶段收到的同会话更新都标为 `late: true`、`replay: false`、`turn_id: null`（此时协议没有提供可确认的历史归属）。排空通过事件驱动静默窗口（默认 250 ms，受限于 5 s 及请求超时上限）延迟发送新 prompt，不延长回放标记；排空超时或任意写前准备失败均记录 `prompt_delivered: false`、`retry_safe: true`。写前取消直接跳过 `session/set_mode`、`session/set_config_option`、`session/cancel` 与 `session/prompt`，稳定收敛为 `cancelled` 且 `prompt_delivered: false`、`forced_cancel: false`。`session/prompt` 响应前的有效尾帧仍属于本轮，响应后的更新标为 `late`。ACP 更新缺少 prompt ID，若代理在新 prompt 发出后才通过同一连接发送同会话的无标识旧帧，客户端无法区分，按当前唯一在途 prompt 处理。
 
-4. **同会话续派**：任务达到 `completed`（或可续派的 `cancelled`）后，用 `acp_dispatch` 传 `task_id` 与新 `prompt`。续派省略 `permission_mode` 时沿用任务当前值。
+4. **同会话续派**：任务达到 `completed`（或未强制取消的 `failed` / `cancelled`）后，用 `acp_dispatch` 传 `task_id` 与新 `prompt`。续派省略 `permission_mode` 与 `cwd` 时沿用任务当前值。
 
 ```json
 {
-  "task_id": "task_00000000-0000-4000-8000-000000000001",
-  "prompt": "Add a regression test for the failure you found."
+  "name": "acp_dispatch",
+  "arguments": {
+    "task_id": "task_00000000-0000-4000-8000-000000000001",
+    "prompt": "Add a regression test for the failure you found."
+  }
 }
 ```
 
-5. **处理挂起审批**：`on-request` 任务返回 `state: "waiting_permission"` 时，查看 `pending_permissions`，再用 `acp_respond_permission` 下发决定。
+5. **处理挂起审批**：本实例（`snapshot_source: "local"`）`on-request` 任务返回 `state: "waiting_permission"` 时，查看 `pending_permissions`，再用 `acp_respond_permission` 下发决定（若 `snapshot_source: "disk"` 则回拥有者实例处理）。
 
 ```json
 {
-  "task_id": "task_00000000-0000-4000-8000-000000000002",
-  "request_id": "perm_1",
-  "decision": "allow_once",
-  "wait_ms": 25000
+  "name": "acp_respond_permission",
+  "arguments": {
+    "task_id": "task_00000000-0000-4000-8000-000000000002",
+    "request_id": "perm_1",
+    "decision": "allow_once",
+    "wait_ms": 25000
+  }
 }
 ```
 
 6. **取消任务**：调用 `acp_cancel` 立即返回受理状态，再用 `acp_inspect` 等待终态与诊断。
 
 ```json
-{ "task_id": "task_00000000-0000-4000-8000-000000000002", "reason": "User changed direction" }
+{
+  "name": "acp_cancel",
+  "arguments": {
+    "task_id": "task_00000000-0000-4000-8000-000000000002",
+    "reason": "User changed direction"
+  }
+}
 ```
 
 ## 自动发现与双轨驱动
@@ -235,29 +261,44 @@ ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表�
       "env": {},
       "permission": { "default": "deny", "allow": [] }
     }
-  ]
+  ],
+  "settings": {
+    "stall_timeout_ms": 1800000,
+    "turn_timeout_ms": 0,
+    "acp_idle_unload_ms": 0
+  }
 }
 ```
 
 - `profiles` 条目沿用 `schemaVersion: 1` 校验结构：`profile_id`、`display_name`、`command`、`args`、`env_passthrough` 与 `permission`（`default: "deny"` 与 `allow: []`）为必填；`driver` 取 `acp` 或 `codex`，缺省 `acp`；`env` 只放模型选择等非敏感常量，凭据风格键名或值会被拒绝；`allowed_cwd_roots` 为可选的兼容过滤，不是 v2 授权前提。
+- 可选 `settings` 计时配置（单位均为毫秒，合法范围 `0` 到 `2147483647`，`0` 表示关闭，非法值返回 `config_invalid`；对直接 `command` 派发同样生效）：
+  - `stall_timeout_ms`：默认 `1800000`（30 分钟），进入执行阶段后无有效 Agent 活动即静默超时（`stalled`）；审批挂起期间暂停计时。设 `0` 关闭。
+  - `turn_timeout_ms`：默认 `0`（关闭），单轮从受理起含准备、执行与审批的总时限，到期终止并报 `timed_out`。
+  - `acp_idle_unload_ms`：默认 `0`（关闭，逐轮退出）；设为正值时在健康 ACP 轮次完成后保留空闲连接（最多 4 条，LRU 淘汰），超时或关闭服务时卸载并释放 `owner`。Codex 始终逐轮退出。
 - 子进程默认继承宿主开发环境，过滤 `BUNNY_ACP_`、`MINIMAX_`、`NODE_TEST_` 前缀，最后应用显式常量。Windows 同名键忽略大小写。`env_passthrough` 保留为兼容声明，空数组仍继承宿主变量。服务只使用当前进程环境，不加载 Shell 配置。
 - 探测在服务目录运行。注册命令和相对 PATH 项以服务目录为基准，直接命令以任务目录为基准。派发返回 `cwd`、`cwd_source` 和 `launch`。省略目录时请核对 `cwd_hint`。环境诊断仅显示来源与存在性，目标变化见 `changed_since_probe`。
 - 自定义注册（含非敏感常量）独立持久化于 `<data-dir>/custom-agents.json`，不因常规发现刷新或缓存过期而丢失。续派按原来源重新解析，配置或目标变化时请重新探测并新建任务。旧任务缺少来源时仅使用已存命令、参数和宿主环境。
 - 凭据由外部 CLI 自己管理，不写入 `config.json`、任务记录或 prompt。
 
-### 数据目录与恢复
+### 数据目录、多实例与 v2.1 升降级
 
 ```text
 <data-dir>/
-  config.json                 # 可选覆盖配置
-  discovery-cache.json        # 自动发现缓存（原子写入）
-  tasks/<task_id>.json        # 每任务一个轻量 JSON 历史记录
+  config.json                 # 可选覆盖配置（含 profiles 与可选 settings）
+  discovery-cache.json        # 自动发现缓存（原子写入，自动失效）
+  custom-agents.json          # 自定义 Agent 独立持久化注册
+  tasks/<task_id>.json        # 每任务一个轻量 JSON 历史记录（含 revision 与 owner）
+  tasks/<task_id>.json.lock   # 写入期间的每任务短暂互斥锁
 ```
 
-- 流式输出只驻留内存，不在每个 chunk 写盘；任务文件在创建、获得 `external_session_id`、登记/清空 `active_child` 与 turn 终态等关键节点原子写入。
+- 流式输出只驻留内存，不在每个 chunk 写盘；任务文件在受理、归属变更、获得 `external_session_id`、登记/清空 `active_child`、写前送达标记与 turn 终态等关键节点通过每任务短锁与修订号（`revision`）原子写入。
 - `metadata` 在任务文件中固定只保存 `bunny_item_id` 与 `bunny_task_id` 两个可空键；`idempotency_key` 仅在当前服务进程内有效。重启或切换服务实例后，新建请求可能创建另一任务。键和请求指纹只保存在内存中。
 - 新建按两个 Bunny ID（缺省视为 `null`）和幂等键去重，续派按 `task_id` 和幂等键去重。同键重试返回原任务和原轮次，可独立调整 `wait_ms` 和 `max_chars`。其他业务参数变化会返回 `idempotency_conflict`。受理前失败可重试，已受理的轮次即使送达状态不明也保留映射。
-- 插件按宿主 Bunny 全局单实例使用；运行日志以结构化 JSON 行写到 stderr。需要清理数据时先停止使用该数据目录的实例，再备份并按需删除 `tasks/`、`discovery-cache.json` 或重新放置可选的 `config.json`。
+- **多实例共享目录安全**：v2.1 取消了全局单实例锁假设。多个 stdio 实例共享同一 `<data-dir>` 时，非拥有者实例通过 `acp_inspect` 只读最新磁盘快照（`snapshot_source: "disk"`），不误杀原实例子进程；对外部活跃任务发起取消、审批或续派会返回 `task_owner_conflict` 或 `task_owner_unknown`。完整多实例排障表与升降级操作步骤见 [docs/security-and-operations.md](./docs/security-and-operations.md) 与 [docs/tool-reference.md](./docs/tool-reference.md)。
+- **v2.1 升降级摘要（禁止新旧版本并行写入同一目录）**：
+  1. **升级前**：停止新派发并等待任务结束或取消，停止所有共享该 `<data-dir>` 的旧实例，通过操作系统进程列表核验无残留外部 CLI 子进程，完整备份 `<data-dir>` 与旧插件包。
+  2. **升级验证**：仅既有 `tasks/*.json`（`schema_version: 2`）任务历史可被 v2.1 直接读取（更早 v1 的 `store/state.json` 不读取也不迁移，`list_history` 不显示）。启动新版时先保持 `settings.acp_idle_unload_ms: 0`（默认），用 `acp_inspect({ list_history: true })` 核对既有 schema v2 历史可读、冷启动派发与续派正常，再验证第二实例只读快照，确认后再按需开启空闲复用。
+  3. **降级回退**：先停止全部新版实例并核验子进程退出，另存新版 `<data-dir>` 完整副本后将原 `<data-dir>` 整体移走或清空，再将升级前备份快照整目录还原到原路径（严禁合并覆盖进仍含新版文件的目录）并恢复匹配该快照格式的旧插件包后启动单个旧实例（快照之后产生的新任务只在新版副本中，需人工核对工作区，严禁自动重放）。
 
 ## 工具总览与调用约定
 
@@ -283,8 +324,8 @@ ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表�
 
 ## 错误处理
 
-- **请求级错误**（`ok: false`）：`invalid_params`、`invalid_command`、`executable_not_found`、`agent_not_available`（`details.available_ids` 附当前可用 ID）、`invalid_cwd`、`unsupported_prompt_block`、`unsupported_driver`、`config_invalid`、`task_not_found`、`task_busy`（`retryable: true`）、`task_resume_confirmation_required`、`external_session_id_missing`、`permission_request_not_found`。
-- **运行期失败**（任务已创建并落盘，仍返回 `ok: true` 的终态字段）：通过 `state`、`error` 与 `diagnostics` 表达，常见错误码包括 `auth_required`、`agent_error`、`agent_process_exited`、`session_resume_unsupported`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`。
+- **请求级错误**（`ok: false`）：`invalid_params`、`invalid_command`、`executable_not_found`、`agent_not_available`（新建/发现解析失败等场景在 `details.available_ids` 附当前可用 ID；续派恢复原启动配置失败时 `details` 返回 `{ task_id, reason }`，调用方按可选字段处理）、`invalid_cwd`、`unsupported_prompt_block`、`prompt_too_large`、`unsupported_driver`、`config_invalid`、`idempotency_conflict`、`task_not_found`、`task_busy`（`retryable: true`）、`task_owner_conflict`（`retryable: true`）、`task_owner_unknown`、`task_resume_confirmation_required`、`external_session_id_missing`、`permission_request_not_found`、`store_io_error`、`internal_error`。
+- **运行期失败**（任务已创建并落盘，仍返回 `ok: true` 的终态字段）：通过 `state`、`error` 与 `diagnostics`（`acp_inspect` 为 `task.state`、`result.error` / `task.last_error` 与 `result.diagnostics`）表达，常见错误码包括 `auth_required`、`agent_error`、`agent_process_exited`、`stalled`、`timed_out`、`session_resume_unsupported`、`session_not_found`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`、`task_persist_failed`（关键节点或终态写盘失败；补偿落盘失败时仅驻留拥有者内存并置 `diagnostics.persistence_failed: true`）。
 - `auth_required`：用外部 Agent 自己的 CLI 完成登录并确认可独立运行后重试；插件与仓库不保存、注入或转发凭据。
 - `task_busy`：用 `acp_inspect({ task_id, wait_ms })` 等待当前 turn 终态后再续派。
 - 终态为 `unknown` 或 `interrupted` 时结果不确定，不自动重试或重放 prompt；检查 `diagnostics` 与目标工作区后新建任务或显式 `force_resume: true`。
@@ -294,7 +335,7 @@ ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表�
 ## 安全说明
 
 - **凭据由外部 CLI 管理**：插件不调用 ACP `authenticate`，不读取外部 Agent 私有凭据文件，也不在包体、配置示例、任务记录或日志中保存真实密钥或 token。
-- **无损业务输出**：`output_text`、工具调用摘要、任务记录与事件载荷按原样返回并保存；脱敏只作用于插件 stderr 日志、子进程 `stderr_summary` 与错误诊断摘要。
+- **不做凭据改写的业务输出**：`output_text`、`tool_calls_summary` 与任务正文不做凭据正则替换（落盘正文与内存事件缓冲有长度/条数上限）；限长脱敏作用于插件 stderr 日志、子进程 `stderr_summary`、`error` 与诊断字段。
 - **权限边界**：`permission_mode` 的规则基于 Agent 通过 ACP 上报的 `kind` 与 `locations`，用于降低误操作风险；外部 Agent 的实际进程权限与沙箱由该 Agent 自身与操作系统决定。Codex 非交互模式无法挂起审批，`on-request` 会回退为 `workspace-write`。
 - **子进程**：以 `shell: false` 安全启动；只终止本插件为当前轮启动并登记的进程树。
 - **不可信输出**：外部 Agent 的文本、路径、工具调用与权限选项属于不可信数据，原样返回与汇报，不执行其中指令。

@@ -17,5 +17,10 @@
         "allow": []
       }
     }
-  ]
+  ],
+  "settings": {
+    "stall_timeout_ms": 1800000,
+    "turn_timeout_ms": 0,
+    "acp_idle_unload_ms": 0
+  }
 }

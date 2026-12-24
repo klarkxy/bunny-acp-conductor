@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateConfig } from "../src/profiles.mjs";
+import { validateToolInput } from "../src/tools.mjs";
 import { validatePackage } from "../scripts/validate-package.mjs";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -32,8 +33,11 @@ const LEGACY_TOOL_NAMES = [
 const V2_CONTRACT_FILES = [
   "skills/acp-conductor/SKILL.md",
   "README.md",
+  "CHANGELOG.md",
   "docs/tool-reference.md",
   "docs/agent-matrix.md",
+  "docs/security-and-operations.md",
+  "docs/release-checklist.md",
   "scripts/run-agent-matrix.mjs"
 ];
 
@@ -146,6 +150,33 @@ test("v2 contract docs and matrix script use all five v2 tools and no legacy too
   }
 });
 
+test("JSON tool-call examples in README and tool-reference parse and pass v2 schema validation", () => {
+  const checked = [];
+  for (const relativePath of ["README.md", "docs/tool-reference.md"]) {
+    const text = readText(relativePath);
+    const blocks = [...text.matchAll(/^[ \t]*```json\r?\n([\s\S]*?)\r?\n[ \t]*```[ \t]*$/gm)];
+    assert.ok(blocks.length > 0, relativePath + " should contain JSON examples");
+    for (const [, raw] of blocks) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.prototype.hasOwnProperty.call(parsed, "name")) {
+        assert.equal(typeof parsed.name, "string", `${relativePath}: tool call example name must be a string`);
+        assert.ok(V2_TOOL_NAMES.includes(parsed.name), `${relativePath}: unexpected tool example ${parsed.name}`);
+        assert.ok(
+          parsed.arguments && typeof parsed.arguments === "object" && !Array.isArray(parsed.arguments),
+          `${relativePath} ${parsed.name}: tool call example must include a plain object arguments field`
+        );
+        const validation = validateToolInput(parsed.name, parsed.arguments);
+        assert.equal(validation.ok, true, `${relativePath} ${parsed.name}: ${JSON.stringify(validation.error)}`);
+        checked.push(`${relativePath}:${parsed.name}`);
+      }
+    }
+  }
+  assert.ok(checked.length >= 12, `expected at least 12 validated tool call examples, got ${checked.length}`);
+  for (const toolName of V2_TOOL_NAMES) {
+    assert.ok(checked.some((entry) => entry.endsWith(":" + toolName)), `missing validated JSON example for ${toolName}`);
+  }
+});
+
 test("example config validates and package self-check passes", () => {
   const example = readJson("config.example.json");
   const config = validateConfig(example);
@@ -160,6 +191,7 @@ test("example config validates and package self-check passes", () => {
 
   const pkg = readJson("package.json");
   assert.deepEqual(Object.keys(pkg.scripts).sort(), ["test", "validate:package"]);
+  assert.equal(pkg.dependencies, undefined, "package.json must not declare runtime dependencies");
   for (const forbidden of ["preinstall", "install", "postinstall"]) {
     assert.equal(Object.prototype.hasOwnProperty.call(pkg.scripts, forbidden), false);
   }

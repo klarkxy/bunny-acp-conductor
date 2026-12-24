@@ -1,5 +1,7 @@
 # 结果回收、诊断与 transcript
 
+> **历史版本说明（v1 实现归档）**：本文记录的是早期 v1 阶段独立结果文件与旧查询接口的设计归档。当前 v2.1 统一经 `acp_dispatch` 内联结果与 `acp_inspect` 分页读取无损业务输出与脱敏 `diagnostics`（含 `prompt_delivered` 送达证据），详见 [tool-reference.md](./tool-reference.md) 与 [ADR 0003](./adr/0003-v2-1-task-ownership.md)。
+
 本文记录 Issue #8 落地的终态结果固化、分页读取、诊断信息与 transcript 查询：`acp_get_result`、`acp_get_transcript`。语义依据见 [ADR 0001](./adr/0001-v1-architecture.md) 第 5、6、9.5、10.2、11 节；事件流与游标见 [status-events.md](./status-events.md)，存储基础见 [storage.md](./storage.md)。
 
 ## 模块

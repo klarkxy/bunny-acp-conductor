@@ -1,5 +1,7 @@
 # 取消、超时与进程收尾（Issue #9）
 
+> **历史版本说明（v1 实现归档）**：本文主体记录早期 v1 阶段（旧取消入口、`store/processes.json`）的设计归档（文末可能附有后续增量说明）。当前 v2.1 统一取消入口为 `acp_cancel`、单次收尾协调与六类计时（`stall_timeout_ms` / `turn_timeout_ms` / `acp_idle_unload_ms`），请以 [ADR 0003](./adr/0003-v2-1-task-ownership.md)、[tool-reference.md](./tool-reference.md) 与 [security-and-operations.md](./security-and-operations.md) 为准。
+
 本文记录 Issue #9 落地的异步取消、宽限期强制终止、准备/派发超时收尾、自有子进程树回收与重启清理。语义依据见 [ADR 0001](./adr/0001-v1-architecture.md) 第 6.2、8.2、9.1、9.3、10.2、11 节；存储基础见 [storage.md](./storage.md)，连接层见 [acp-connection.md](./acp-connection.md)，权限协同见 [permissions.md](./permissions.md)，状态与事件见 [status-events.md](./status-events.md)。
 
 ## 模块

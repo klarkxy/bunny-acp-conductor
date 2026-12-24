@@ -1,5 +1,7 @@
 # 任务映射与持久化存储
 
+> **历史版本说明（v1 实现归档）**：本文记录的是早期 v1 阶段（`src/store.mjs`、`store/state.json` 与单活锁）的设计归档。当前 v2.1 已统一为单一 `src/task-store.mjs`（每任务文件 `<data-dir>/tasks/<task_id>.json`、每任务短锁与多实例 `owner`/`revision` 归属），权威说明请以 [ADR 0003](./adr/0003-v2-1-task-ownership.md) 与 [security-and-operations.md](./security-and-operations.md) 为准。
+
 本文记录 Issue #4 落地的存储实现：领域模型持久化、事务接口、幂等与并发约束、单活实例锁、启动恢复、schema 迁移与保留策略。语义依据见 [ADR 0001](./adr/0001-v1-architecture.md) 第 5、6、9 节；模块入口为 `src/store.mjs`。
 
 ## 存储形态与目录
