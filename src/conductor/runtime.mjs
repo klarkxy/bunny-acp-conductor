@@ -1,5 +1,13 @@
 import { DispatchReservations, dispatchIdentity } from "./reservation.mjs";
 import { TurnController } from "./turn-controller.mjs";
+import {
+  TurnWatchdog,
+  DEFAULT_STALL_TIMEOUT_MS,
+  DEFAULT_TURN_TIMEOUT_MS,
+  MAX_TIMEOUT_MS,
+  isValidTimeoutMs,
+  normalizeClock
+} from "./turn-watchdog.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -2956,7 +2964,16 @@ function deliveryEvidence(run) {
 }
 
 function liveProgress(run) {
-  const now = performance.now();
+  if (run.watchdog) {
+    const snap = run.watchdog.getSnapshot();
+    return {
+      phase: run.waitingSince !== null ? "waiting_permission" : run.phase,
+      last_activity_at: run.lastActivity,
+      silent_for_ms: snap.silentForMs,
+      elapsed_ms: snap.elapsedMs
+    };
+  }
+  const now = run.clock ? run.clock.now() : performance.now();
   const elapsed = Math.max(0, Math.floor(now - run.started));
   return {
     phase: run.waitingSince !== null ? "waiting_permission" : run.phase,
@@ -3102,6 +3119,7 @@ function v2TaskForcedCancel(record) {
 class ConductorCoreV2 {
   #options;
   #logger;
+  #clock;
   #store = null;
   #opening = null;
   #closing = null;
@@ -3118,6 +3136,7 @@ class ConductorCoreV2 {
   constructor(options = {}) {
     this.#options = isPlainObject(options) ? options : {};
     this.#logger = this.#options.logger ?? createLogger();
+    this.#clock = normalizeClock(this.#options.clock);
   }
 
   get coordinator() {
@@ -3814,6 +3833,40 @@ class ConductorCoreV2 {
     return plan;
   }
 
+  #resolveTurnTimeouts() {
+    const loaded = loadOptionalProfilesConfig({
+      configPath: this.#configPath(),
+      env: this.#env(),
+      homedir: this.#options.homedir
+    });
+    const settings = isPlainObject(loaded?.settings) ? loaded.settings : DEFAULT_SETTINGS;
+    let stallTimeoutMs = isValidTimeoutMs(settings.stall_timeout_ms)
+      ? settings.stall_timeout_ms
+      : DEFAULT_STALL_TIMEOUT_MS;
+    let turnTimeoutMs = isValidTimeoutMs(settings.turn_timeout_ms)
+      ? settings.turn_timeout_ms
+      : DEFAULT_TURN_TIMEOUT_MS;
+    if (this.#options.stallTimeoutMs !== undefined) {
+      if (!isValidTimeoutMs(this.#options.stallTimeoutMs)) {
+        throw v2Error("config_invalid", `Invalid stallTimeoutMs: must be an integer between 0 and ${MAX_TIMEOUT_MS}.`, {
+          retryable: false,
+          details: { reason: "config_invalid", errors: [{ path: "$.settings.stall_timeout_ms", message: `must be an integer between 0 and ${MAX_TIMEOUT_MS}` }] }
+        });
+      }
+      stallTimeoutMs = this.#options.stallTimeoutMs;
+    }
+    if (this.#options.turnTimeoutMs !== undefined) {
+      if (!isValidTimeoutMs(this.#options.turnTimeoutMs)) {
+        throw v2Error("config_invalid", `Invalid turnTimeoutMs: must be an integer between 0 and ${MAX_TIMEOUT_MS}.`, {
+          retryable: false,
+          details: { reason: "config_invalid", errors: [{ path: "$.settings.turn_timeout_ms", message: `must be an integer between 0 and ${MAX_TIMEOUT_MS}` }] }
+        });
+      }
+      turnTimeoutMs = this.#options.turnTimeoutMs;
+    }
+    return { stallTimeoutMs, turnTimeoutMs };
+  }
+
   #createRun({
     started,
     record,
@@ -3823,6 +3876,8 @@ class ConductorCoreV2 {
     promptRaw,
     mcpServers,
     externalSessionId,
+    stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
+    turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS,
     requestedModel = record.model ?? null,
     requestedMode = record.mode ?? null,
     modelSpecified = false,
@@ -3832,8 +3887,13 @@ class ConductorCoreV2 {
     const signal = turnController.beginTurn();
     const run = {
       instanceId: Symbol("run"),
+      clock: this.#clock,
       turnController,
       signal,
+      watchdog: null,
+      stallTimeoutMs,
+      turnTimeoutMs,
+      timeoutReason: null,
       started,
       phase: "spawn",
       method: null,
@@ -3882,8 +3942,60 @@ class ConductorCoreV2 {
     run.settlePromise = new Promise((resolve) => {
       run.resolveSettle = resolve;
     });
+    run.watchdog = new TurnWatchdog({
+      stallTimeoutMs,
+      turnTimeoutMs,
+      clock: this.#clock,
+      startedAt: started,
+      onTimeout: (info) => this.#onTurnTimeout(run, info)
+    });
+    run.watchdog.start();
     this.#activeRuns.set(run.taskId, run);
     return run;
+  }
+
+  #onTurnTimeout(run, info) {
+    if (!run || run.finalized || run.finalizing || run.finalizePromise || run.cancelRequested || run.closing || run.timeoutReason) {
+      return;
+    }
+    if (typeof run.driver?.hasTerminalOutcome === "function" && run.driver.hasTerminalOutcome()) {
+      return;
+    }
+    run.timeoutReason = info;
+    if (typeof this.#logger?.warn === "function") {
+      this.#logger.warn("v2_turn_timeout", {
+        task_id: run.taskId,
+        turn_id: run.turnId,
+        reason: info.code,
+        silent_for_ms: info.silentForMs,
+        elapsed_ms: info.elapsedMs,
+        count: 1
+      });
+    }
+    try {
+      this.#store?.appendEvent({
+        task_id: run.taskId,
+        turn_id: run.turnId,
+        type: "turn_timeout",
+        payload: {
+          code: info.code,
+          reason: info.reason,
+          limit_ms: info.limitMs,
+          stall_timeout_ms: run.stallTimeoutMs,
+          turn_timeout_ms: run.turnTimeoutMs,
+          silent_for_ms: info.silentForMs,
+          elapsed_ms: info.elapsedMs
+        }
+      });
+    } catch {
+      // Timeout diagnostic event persistence is best effort.
+    }
+    // Shield real cancellation & cleanup from timer exit, matching Agent-Bridge registry.py:1180-1195.
+    this.#trackBackground(this.#cancelRun(run, {
+      reason: info.code,
+      graceMs: 3000,
+      persistCancelling: true
+    }));
   }
 
   #progressSnapshot(record, turn = null) {
@@ -3902,13 +4014,17 @@ class ConductorCoreV2 {
       });
     }
     if (run.finalizing || run.finalized) return;
-    const now = performance.now();
+    const now = this.#clock.now();
     if (phase) run.phase = phase;
     if (method !== undefined) run.method = method;
-    if (phase === "execute" && run.silentSince === null) run.silentSince = now;
+    if (phase === "execute") {
+      if (run.silentSince === null) run.silentSince = now;
+      run.watchdog?.enterExecution();
+    }
     if (activity) {
       run.lastActivity = this.#nowIso();
       if (run.silentSince !== null && run.waitingSince === null) run.silentSince = now;
+      run.watchdog?.recordActivity();
     }
     if (delivery === undefined || run.turn.prompt_delivered === true || delivery === run.turn.prompt_delivered) return;
     run.turn.prompt_delivered = delivery;
@@ -3946,14 +4062,16 @@ class ConductorCoreV2 {
     if (state === "cancelling" || v2TerminalPhase(state)) return;
     const pending = this.#coordinator.listPending(run.taskId);
     if (kind === "waiting_permission") {
-      run.waitingSince ??= performance.now();
+      run.waitingSince ??= this.#clock.now();
+      run.watchdog?.syncPendingApprovals(Math.max(1, pending.length));
       this.#setLiveState(run, "waiting_permission");
       return;
     }
     if (kind === "running") {
+      run.watchdog?.syncPendingApprovals(pending.length);
       if (pending.length > 0) return;
       if (state === "waiting_permission") {
-        if (run.silentSince !== null && run.waitingSince !== null) run.silentSince += performance.now() - run.waitingSince;
+        if (run.silentSince !== null && run.waitingSince !== null) run.silentSince += this.#clock.now() - run.waitingSince;
         run.waitingSince = null;
         this.#setLiveState(run, "running");
       }
@@ -4221,6 +4339,7 @@ class ConductorCoreV2 {
     if (!run || run.finalized) return run?.finalizePromise ?? Promise.resolve(null);
     if (run.finalizePromise && !run.cancelRequested) return run.finalizePromise;
     if (run.cancelPromise) return run.cancelPromise;
+    run.watchdog?.dispose();
     run.cancelRequested = true;
     run.cancelling = true;
     if (run.cancelReason === null && reason !== null) run.cancelReason = reason;
@@ -4393,6 +4512,7 @@ class ConductorCoreV2 {
     let computedTerminalState = "failed";
     run.phase = "finalize";
     try {
+      run.watchdog?.dispose();
       run.turnController?.clearActiveController();
       run.turnController?.endTurn();
       if (cancelWon && run.cancelPromise) {
@@ -4509,8 +4629,11 @@ class ConductorCoreV2 {
         driverExitStatus?.exitConfirmed === false ||
         (effectiveCancelWon && run.cancelOutcome && run.cancelOutcome.cancelled === false)
       );
+      const timedOut = run.timeoutReason !== null && !terminalBeforeCancel;
       let terminalState;
-      if (effectiveCancelWon) {
+      if (timedOut) {
+        terminalState = exitUnconfirmed ? "unknown" : "failed";
+      } else if (effectiveCancelWon) {
         if (exitUnconfirmed) {
           terminalState = "unknown";
         } else if (ok) {
@@ -4529,14 +4652,31 @@ class ConductorCoreV2 {
           terminalState = ok ? "completed" : "failed";
         }
       }
-      const forced = terminalState === "cancelled" && !exitUnconfirmed && (
+      const forced = (terminalState === "cancelled" || timedOut) && !exitUnconfirmed && (
         run.cancelOutcome?.forcedCancel === true ||
         driverExitStatus?.forced === true ||
         run.driver?.exitStatus?.forced === true ||
         (isPlainObject(driverResult?.diagnostics) && driverResult.diagnostics.forced_cancel === true)
       );
       let errorPlain = null;
-      if (!ok) {
+      if (timedOut) {
+        const timeoutInfo = run.timeoutReason;
+        const timeoutMessage = timeoutInfo.code === "stalled"
+          ? `Agent produced no valid activity for ${timeoutInfo.limitMs}ms (stall_timeout_ms).`
+          : `Turn exceeded total duration limit of ${timeoutInfo.limitMs}ms (turn_timeout_ms).`;
+        errorPlain = v2Error(timeoutInfo.code, timeoutMessage, {
+          retryable: false,
+          details: {
+            phase: businessPhase,
+            reason: timeoutInfo.code,
+            stall_timeout_ms: run.stallTimeoutMs,
+            turn_timeout_ms: run.turnTimeoutMs,
+            silent_for_ms: timeoutInfo.silentForMs,
+            elapsed_ms: timeoutInfo.elapsedMs,
+            ...(exitUnconfirmed ? { exit_unconfirmed: true } : {})
+          }
+        });
+      } else if (!ok) {
         errorPlain = redactStructuredValue(v2PlainError(outcome.error), diagSecrets);
         if (errorPlain.details.phase !== businessPhase) {
           errorPlain.details.phase = businessPhase;
@@ -4570,7 +4710,9 @@ class ConductorCoreV2 {
       const finishedAt = this.#nowIso();
       const turn = run.turn;
       let stopReason = null;
-      if (terminalState === "completed") {
+      if (timedOut) {
+        stopReason = run.timeoutReason.code;
+      } else if (terminalState === "completed") {
         stopReason = typeof driverResult?.stopReason === "string" && driverResult.stopReason.length > 0
           ? driverResult.stopReason
           : "end_turn";
@@ -4579,18 +4721,20 @@ class ConductorCoreV2 {
       }
       const promptDelivered = turn.prompt_delivered;
       let reason = null;
-      if (terminalState === "cancelled") reason = run.cancelReason ? "cancel_requested" : "cancelled";
+      if (timedOut) reason = run.timeoutReason.code;
+      else if (terminalState === "cancelled") reason = run.cancelReason ? "cancel_requested" : "cancelled";
       else if (terminalState === "unknown") reason = effectiveCancelWon ? "cancel_termination_unconfirmed" : "prompt_response_unknown";
       else if (terminalState === "failed") reason = isPlainObject(errorPlain?.details) && typeof errorPlain.details.phase === "string"
         ? errorPlain.details.phase
         : "turn_running";
+      const forcedPersist = (terminalState === "cancelled" || timedOut) && !exitUnconfirmed ? forced : false;
       const provisional = {
         ...turn,
         phase: terminalState,
         state: terminalState,
         stop_reason: stopReason,
         prompt_delivered: promptDelivered,
-        forced_cancel: terminalState === "cancelled" ? forced : false,
+        forced_cancel: forcedPersist,
         reason,
         error: errorPlain,
         finished_at: finishedAt
@@ -4635,13 +4779,20 @@ class ConductorCoreV2 {
         phase: businessPhase,
         delivery_evidence: deliveryEvidence(run),
         method: run.method ?? errorPlain?.details?.method ?? null,
-        cause: driverDiagnostics?.cause ?? errorPlain?.details?.reason ?? errorPlain?.code ?? null,
+        cause: timedOut ? run.timeoutReason.code : (driverDiagnostics?.cause ?? errorPlain?.details?.reason ?? errorPlain?.code ?? null),
         prompt_delivered: promptDelivered,
         retry_safe: promptDelivered === false
       };
+      if (timedOut) {
+        diagnostics.timeout_reason = run.timeoutReason.code;
+        diagnostics.stall_timeout_ms = run.stallTimeoutMs;
+        diagnostics.turn_timeout_ms = run.turnTimeoutMs;
+        diagnostics.silent_for_ms = run.timeoutReason.silentForMs;
+        diagnostics.elapsed_ms = run.timeoutReason.elapsedMs;
+      }
       if (run.deliveryPersistError) diagnostics.delivery_persist_error = run.deliveryPersistError;
-      if (run.cancelReason) diagnostics.cancel_reason = run.cancelReason;
-      diagnostics.forced_cancel = terminalState === "cancelled" ? forced : false;
+      if (run.cancelReason && (terminalState === "cancelled" || timedOut)) diagnostics.cancel_reason = run.cancelReason;
+      diagnostics.forced_cancel = forcedPersist;
       const usage = assembled.usage ?? (ok && isPlainObject(driverResult?.usage) ? driverResult.usage : null);
       turn.state = terminalState;
       turn.phase = terminalState;
@@ -4652,7 +4803,7 @@ class ConductorCoreV2 {
       turn.usage = usage;
       turn.error = errorPlain ?? (assembled.error ?? null);
       turn.diagnostics = diagnostics;
-      turn.forced_cancel = terminalState === "cancelled" ? forced : false;
+      turn.forced_cancel = forcedPersist;
       turn.prompt_delivered = promptDelivered;
       turn.reason = reason;
       turn.external_session_id = run.sessionId ?? run.record.external_session_id ?? null;
@@ -4660,7 +4811,7 @@ class ConductorCoreV2 {
       turn.finished_at = finishedAt;
       const record = run.record;
       record.lifecycle_state = terminalState;
-      record.forced_cancel = terminalState === "cancelled" ? forced : false;
+      record.forced_cancel = forcedPersist;
       record.active_turn_id = null;
       record.latest_turn_id = run.turnId;
       record.last_error = errorPlain ?? null;
@@ -4745,6 +4896,7 @@ class ConductorCoreV2 {
       run.finalized = true;
       this.#wakeRun(run);
     } finally {
+      run.watchdog?.dispose();
       run.finalizing = false;
       if (typeof run.resolveSettle === "function") run.resolveSettle();
     }
@@ -4915,11 +5067,12 @@ class ConductorCoreV2 {
         details: { driver: args.driver, supported: ["acp", "codex"] }
       });
     }
+    const timeouts = this.#resolveTurnTimeouts();
     const resolved = await this.#resolveNewAgent(args, cwd);
     this.#assertOpen();
     const driverName = args.driver ?? resolved.driver;
     this.#validatePromptForDriver(prompt, driverName);
-    const started = performance.now();
+    const started = this.#clock.now();
     const now = this.#nowIso();
     const taskId = v2NewId("task");
     const turnId = v2NewId("turn");
@@ -4950,6 +5103,8 @@ class ConductorCoreV2 {
       promptRaw: prompt,
       mcpServers: args.mcp_servers,
       externalSessionId: resumeSessionId,
+      stallTimeoutMs: timeouts.stallTimeoutMs,
+      turnTimeoutMs: timeouts.turnTimeoutMs,
       requestedModel: model,
       requestedMode: mode,
       modelSpecified: Object.prototype.hasOwnProperty.call(args, "model"),
@@ -5064,8 +5219,9 @@ class ConductorCoreV2 {
       });
     }
     this.#validatePromptForDriver(prompt, driverName);
+    const timeouts = this.#resolveTurnTimeouts();
     const launchPlan = this.#resolveStoredLaunch(record, record.cwd);
-    const started = performance.now();
+    const started = this.#clock.now();
     const draft = structuredClone(record);
     draft.cwd = launchPlan.cwd;
     if (!draft.launch || typeof draft.launch !== "object") {
@@ -5139,6 +5295,8 @@ class ConductorCoreV2 {
       promptRaw: prompt,
       mcpServers: args.mcp_servers,
       externalSessionId,
+      stallTimeoutMs: timeouts.stallTimeoutMs,
+      turnTimeoutMs: timeouts.turnTimeoutMs,
       requestedModel: model,
       requestedMode: mode,
       modelSpecified: Object.prototype.hasOwnProperty.call(args, "model"),

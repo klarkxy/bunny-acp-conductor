@@ -129,14 +129,20 @@
 | `waiting_permission` | `pending_permissions[]`（条目字段见下文）与 `partial_output_text`。 |
 | 终态：`completed`、`cancelled`、`failed`、`interrupted`、`unknown` | `stop_reason`、`output_text`、`truncated`、`next_result_cursor`、`tool_calls_summary`、`usage`、`diagnostics`、`error`。`output_text` 按 `max_chars` 内联；超出时 `truncated: true`，用 `next_result_cursor` 作为 `acp_inspect.result_cursor` 续读。 |
 
-运行期失败（如 `auth_required`、`agent_error`、`agent_process_exited`、`session_resume_unsupported`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`）同样以 `ok: true` 返回终态字段，错误位于 `error` 与 `diagnostics`，不使用工具失败信封。
+运行期失败（如 `auth_required`、`agent_error`、`agent_process_exited`、`stalled`、`timed_out`、`session_resume_unsupported`、`session_setup_failed`、`protocol_version_unsupported`、`request_timeout`、`spawn_failed`）同样以 `ok: true` 返回终态字段，错误位于 `error` 与 `diagnostics`，不使用工具失败信封。
+
+**超时与等待边界**
+
+- `wait_ms` 仅控制本次 MCP 工具调用的等待窗口；到期返回运行中快照并在 `acp_inspect` / `acp_respond_permission` 顶层置 `timed_out: true`，任务本身继续执行。
+- 可选 `config.json` 的 `settings.stall_timeout_ms`（整数 `0..2147483647`，默认 `1800000`，`0` 关闭）在进入执行阶段后监控当前轮有效 Agent 活动（`acp_inspect`、回放、噪声帧与 stderr 日志不刷新；挂起审批期间暂停静默计时并在最后一项结算后沿用剩余预算）；到期走统一取消回收路径，终态为 `failed`（无法确认退出时为 `unknown`），`stop_reason` 与 `error.code` 为 `stalled`。
+- 可选 `settings.turn_timeout_ms`（整数 `0..2147483647`，默认 `0` 关闭）从 turn 受理起计算整轮总时限（含准备、执行与审批）；到期结算全部挂起审批并回收进程，终态为 `failed`（无法确认退出时为 `unknown`），`stop_reason` 与 `error.code` 为 `timed_out`。直接 `command` 派发同样读取并校验上述配置；缺失 `config.json` 时按默认值运行，非法值返回 `config_invalid`。
 
 **续派规则**
 
 - 任务不存在返回 `task_not_found`。本实例活跃任务处于 `starting`、`running`、`waiting_permission` 或 `cancelling` 时返回 `task_busy`（`retryable: true`），`details` 附 `task_id`、`turn_id` 与 `pending_permissions`。
 - 由其他实例持有的活跃任务续派返回 `task_owner_conflict`（`details.reason: "foreign_owner"`，或恢复认领期间为 `"lock_busy"`）；归属或子进程退出证据不足返回 `task_owner_unknown`（`details.reason: "identity_unknown"`）。当原 owner 已确认退出时，显式传 `force_resume: true` 可按需锁内核验并清理孤儿进程后恢复续派（若原 owner 仍存活则仍拒绝并报 `foreign_owner`）。
-- 拥有非空 `external_session_id` 且状态为 `completed`、`failed` 或未强制取消的 `cancelled` 时可直接续派。
-- 状态为 `interrupted`、`unknown` 或 `cancelled` 且 `forced_cancel === true` 时，未传 `force_resume: true` 返回 `task_resume_confirmation_required`；`details` 固定包含 `task_id`、`external_session_id`、`lifecycle_state`、`forced_cancel` 与 `last_turn_summary`。传 `force_resume: true` 后复用原外部会话；需要恢复但没有 `external_session_id` 时返回 `external_session_id_missing`。
+- 拥有非空 `external_session_id` 且状态为 `completed`、未触发强制终止（`forced_cancel !== true`）的 `failed` 或 `cancelled` 时可直接续派。
+- 状态为 `interrupted`、`unknown` 或任意终态且 `forced_cancel === true`（含取消或超时强制回收进程树）时，未传 `force_resume: true` 返回 `task_resume_confirmation_required`；`details` 固定包含 `task_id`、`external_session_id`、`lifecycle_state`、`forced_cancel` 与 `last_turn_summary`。传 `force_resume: true` 后复用原外部会话；需要恢复但没有 `external_session_id` 时返回 `external_session_id_missing`。
 - 每轮 turn 重新拉起独立子进程，并以任务记录的 `external_session_id` 恢复会话：ACP 走 `session/load`，Codex 走 `resume <thread_id>`。不存在跨 turn 复用的存活子进程。
 - 同一进程内传入相同的 `metadata.idempotency_key` 再次派发时，命中内存幂等表并返回既有任务快照（新建）或既有 turn 快照（续派）。
 

@@ -62,7 +62,7 @@
 
 - `setup_timeout_ms`（profile 配置，1,000–90,000ms）：沿用 #5 的准备与派发总预算；超时按真实阶段收敛，`dispatching` 阶段超时转 `unknown` 并通过进程树终止回收自有进程（固定 5,000ms 确认预算）。
 - `cancel_grace_ms`（profile 配置，1,000–300,000ms）：已派发 turn 等待 Agent 以响应确认取消的上限；不阻塞 `acp_cancel_task` 返回。
-- 首版只保留上述准备/派发预算、取消宽限期与固定 5,000ms 进程终止确认；不启用 turn 墙钟/停滞超时自动取消，不自动重放 prompt。
+- V2 运行层（`ConductorCoreV2`）支持可选 `config.json` `settings.stall_timeout_ms`（默认 `1800000`ms，`0` 关闭；仅在执行阶段计算且挂起审批期间暂停）与 `settings.turn_timeout_ms`（默认 `0` 关闭；自受理起计含准备、执行与审批）；到期走统一取消与退出确认路径，不自动重放 prompt。v1 遗留工具不启用上述看门狗。
 
 ## 自有进程登记与回收
 
