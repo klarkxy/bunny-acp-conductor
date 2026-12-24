@@ -652,6 +652,10 @@ test("interrupted and forced-cancel tasks require force_resume and then resume t
       completed_at: "2026-12-19T00:02:05.000Z"
     }]
   });
+  const stale = { ...interruptedDoc, task_id: 'task_stale_launch',
+    last_error: { code: 'agent_error', message: 'preserve me' },
+    launch: { ...interruptedDoc.launch, source: 'direct', signature: 'changed' } };
+  writeTaskFile(dataDir, stale);
   writeTaskFile(dataDir, interruptedDoc);
   writeTaskFile(dataDir, forcedCancelDoc);
   writeTaskFile(dataDir, missingSessionDoc);
@@ -664,6 +668,11 @@ test("interrupted and forced-cancel tasks require force_resume and then resume t
     task_id: "task_interrupted_1",
     prompt: "resume after interrupt"
   });
+  const stalePath = path.join(dataDir, 'tasks', stale.task_id + '.json');
+  const before = fs.readFileSync(stalePath, 'utf8');
+  const rejected = await runtime.handlers.acp_dispatch({ task_id: stale.task_id, prompt: 'again', force_resume: true });
+  assert.equal(rejected.error.code, 'agent_not_available');
+  assert.equal(fs.readFileSync(stalePath, 'utf8'), before);
   assert.equal(confirmInterrupted.ok, false);
   assert.equal(confirmInterrupted.error.code, "task_resume_confirmation_required");
   assert.equal(confirmInterrupted.error.details.task_id, "task_interrupted_1");
@@ -714,6 +723,58 @@ test("interrupted and forced-cancel tasks require force_resume and then resume t
 
   const doc = JSON.parse(fs.readFileSync(path.join(dataDir, "tasks", "task_interrupted_1.json"), "utf8"));
   assert.equal(doc.lifecycle_state, "completed");
+
+  // Force-resume persist failure must leave disk and in-memory state intact (no cleared last_error or task_busy).
+  const persistFailDoc = {
+    ...interruptedDoc,
+    task_id: "task_persist_fail_1",
+    last_error: { code: "agent_error", message: "keep original error" }
+  };
+  writeTaskFile(dataDir, persistFailDoc);
+  const persistFailRuntime = createConductorRuntime({ dataDir, logger: silentLogger });
+  t.after(async () => {
+    await persistFailRuntime.close();
+  });
+  const persistFailPath = path.join(dataDir, "tasks", "task_persist_fail_1.json");
+  const persistFailBefore = fs.readFileSync(persistFailPath, "utf8");
+  const initialInspect = await persistFailRuntime.handlers.acp_inspect({ task_id: "task_persist_fail_1" });
+  assert.equal(initialInspect.ok, true);
+  assert.equal(initialInspect.task.state, "interrupted");
+  const originalPersist = TaskStore.prototype.persistRecord;
+  let failOnce = true;
+  TaskStore.prototype.persistRecord = function patchedPersistRecord(record) {
+    if (failOnce && record?.task_id === "task_persist_fail_1") {
+      failOnce = false;
+      throw new Error("simulated disk full");
+    }
+    return originalPersist.call(this, record);
+  };
+  let failedResume;
+  try {
+    failedResume = await persistFailRuntime.handlers.acp_dispatch({
+      task_id: "task_persist_fail_1",
+      prompt: "resume when disk fails",
+      force_resume: true,
+      wait_ms: 8000
+    });
+  } finally {
+    TaskStore.prototype.persistRecord = originalPersist;
+  }
+  assert.equal(failedResume.ok, false);
+  assert.equal(fs.readFileSync(persistFailPath, "utf8"), persistFailBefore);
+  const inspectedAfterFail = await persistFailRuntime.handlers.acp_inspect({ task_id: "task_persist_fail_1" });
+  assert.equal(inspectedAfterFail.ok, true);
+  assert.equal(inspectedAfterFail.task.state, "interrupted");
+  assert.equal(inspectedAfterFail.task.last_error.message, "keep original error");
+
+  const recoveredResume = await persistFailRuntime.handlers.acp_dispatch({
+    task_id: "task_persist_fail_1",
+    prompt: "resume after disk recovers",
+    force_resume: true,
+    wait_ms: 8000
+  });
+  assert.equal(recoveredResume.ok, true, JSON.stringify(recoveredResume));
+  assert.equal(recoveredResume.state, "completed");
   assert.equal(doc.turns.length, 2);
   assert.equal(doc.turns[1].turn_index, 2);
 });

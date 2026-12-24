@@ -26,6 +26,7 @@ export function getDataPaths(dataDir) {
   return Object.freeze({
     root,
     config: path.join(root, "config.json"),
+    customAgents: path.join(root, "custom-agents.json"),
     discoveryCache: path.join(root, "discovery-cache.json"),
     tasksDir,
     taskFile: (taskId) => path.join(tasksDir, `${assertTaskFileId(taskId)}.json`),

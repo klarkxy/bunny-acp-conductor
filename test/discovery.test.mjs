@@ -108,6 +108,14 @@ test("win32 npm .cmd shim resolves to node and completes an ACP initialize probe
   assert.equal(agent.auth_status, "unknown");
   assert.deepEqual(agent.auth_methods, ["agent-login"]);
   assert.deepEqual(agent.env, {});
+  const overridden = await discoverAgents({
+    dataDir: path.join(root, 'override'), platform: 'win32', env: { ...env, PATH: root },
+    customAgent: { id: 'override', command: 'fake-cli', args: ['acp'], env: { Path: binDir } }
+  });
+  const probe = overridden.agents.find(item => item.id === 'override');
+  assert.equal(probe.available, true);
+  assert.equal(probe.resolved_path, cmdPath);
+  assert.equal(probe.launch.environment.PATH.source, 'explicit');
   assert.ok(result.available_ids.includes("fake-cli"));
 });
 
