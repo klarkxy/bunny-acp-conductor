@@ -942,6 +942,64 @@ async function handleMessage(message) {
       sendResult(id, { stopReason });
       return;
     }
+    if (scenario === "echo-prompt") {
+      if (delayMs > 0) await delay(delayMs);
+      const promptText = Array.isArray(params?.prompt)
+        ? params.prompt.filter((block) => block && block.type === "text" && typeof block.text === "string").map((block) => block.text).join("")
+        : "";
+      const marker = argValue("--marker") ?? "";
+      notify("session/update", {
+        sessionId: params?.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: (marker ? marker + ":" : "") + promptText }
+        }
+      });
+      sendResult(id, { stopReason });
+      return;
+    }
+    if (scenario === "concurrent-permissions") {
+      const promptSessionId = params?.sessionId;
+      const buildA = sessionCwd + "/build-a";
+      const buildB = sessionCwd + "/build-b";
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: { sessionUpdate: "tool_call", toolCallId: "call-a", kind: "execute", title: "Run step A", locations: [{ path: buildA }] }
+      });
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: { sessionUpdate: "tool_call", toolCallId: "call-b", kind: "execute", title: "Run step B", locations: [{ path: buildB }] }
+      });
+      const reqA = requestClient("session/request_permission", {
+        sessionId: promptSessionId,
+        toolCall: { toolCallId: "call-a", kind: "execute", title: "Run step A", locations: [{ path: buildA }] },
+        options: [
+          { optionId: "allow-once-a", name: "Allow once A", kind: "allow_once" },
+          { optionId: "reject-once-a", name: "Reject once A", kind: "reject_once" }
+        ]
+      }, 861);
+      const reqB = requestClient("session/request_permission", {
+        sessionId: promptSessionId,
+        toolCall: { toolCallId: "call-b", kind: "execute", title: "Run step B", locations: [{ path: buildB }] },
+        options: [
+          { optionId: "allow-once-b", name: "Allow once B", kind: "allow_once" },
+          { optionId: "reject-once-b", name: "Reject once B", kind: "reject_once" }
+        ]
+      }, 862);
+      const [resA, resB] = await Promise.all([
+        awaitClientResponse(reqA, 10000),
+        awaitClientResponse(reqB, 10000)
+      ]);
+      notify("session/update", {
+        sessionId: promptSessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "concurrent-permissions:" + JSON.stringify([resA, resB]) }
+        }
+      });
+      sendResult(id, { stopReason: "end_turn" });
+      return;
+    }
     if (scenario === "unicode-output") {
       notify("session/update", {
         sessionId: params?.sessionId,
