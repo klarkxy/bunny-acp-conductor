@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ERROR_CODES, createError, isPlainObject } from "./errors.mjs";
-import { EVENT_RETENTION_LIMITS, MAX_TIMEOUT_MS } from "./limits.mjs";
+import { DEFAULT_ACP_IDLE_UNLOAD_MS, EVENT_RETENTION_LIMITS, MAX_TIMEOUT_MS } from "./limits.mjs";
 import { resolveDataDir } from "./paths.mjs";
 import { resolveCommandLaunch } from "./exec-resolve.mjs";
 
@@ -32,10 +32,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   transcript_page_max: 500,
   log_max_bytes: 5 * 1024 * 1024,
   stall_timeout_ms: 1800000,
-  turn_timeout_ms: 0
+  turn_timeout_ms: 0,
+  acp_idle_unload_ms: DEFAULT_ACP_IDLE_UNLOAD_MS
 });
 
-const TIMEOUT_SETTING_KEYS = new Set(["stall_timeout_ms", "turn_timeout_ms"]);
+const TIMEOUT_SETTING_KEYS = new Set(["stall_timeout_ms", "turn_timeout_ms", "acp_idle_unload_ms"]);
 
 export const PROFILE_DEFAULTS = Object.freeze({
   cancel_grace_ms: 10000,

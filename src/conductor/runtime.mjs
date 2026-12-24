@@ -1,3 +1,5 @@
+import { DEFAULT_ACP_IDLE_UNLOAD_MS, DEFAULT_MAX_IDLE_ACP_CONNECTIONS } from "../limits.mjs";
+import { AcpIdleSessionPool, computeMcpServersSignature } from "../acp/session-pool.mjs";
 import { DispatchReservations, dispatchIdentity } from "./reservation.mjs";
 import { TurnController } from "./turn-controller.mjs";
 import {
@@ -3131,16 +3133,51 @@ class ConductorCoreV2 {
   #uncommittedFinals = new Map();
   #reservations = new DispatchReservations();
   #coordinator = new PermissionCoordinator();
+  #idlePool;
   #resolvedDataDir = null;
 
   constructor(options = {}) {
     this.#options = isPlainObject(options) ? options : {};
     this.#logger = this.#options.logger ?? createLogger();
     this.#clock = normalizeClock(this.#options.clock);
+    const maxIdleConnections = Number.isInteger(this.#options.maxIdleAcpConnections) && this.#options.maxIdleAcpConnections >= 0
+      ? this.#options.maxIdleAcpConnections
+      : DEFAULT_MAX_IDLE_ACP_CONNECTIONS;
+    this.#idlePool = new AcpIdleSessionPool({
+      maxIdleConnections,
+      clock: this.#clock,
+      logger: this.#logger,
+      onUnload: ({ taskId, reason, exitConfirmed }) => {
+        if (this.#activeRuns.has(taskId) || this.#idlePool.has(taskId)) return;
+        if (exitConfirmed !== true) {
+          this.#logger?.warn?.("v2_idle_unload_unconfirmed", {
+            task_id: taskId,
+            reason: reason ?? null,
+            count: 1
+          });
+          return;
+        }
+        const activeStore = this.#store;
+        if (!activeStore?.isOpen) return;
+        try {
+          activeStore.releaseIdleOwner(taskId);
+        } catch (error) {
+          this.#logger?.warn?.("v2_idle_owner_release_failed", {
+            task_id: taskId,
+            error_code: v2PlainError(error).code,
+            count: 1
+          });
+        }
+      }
+    });
   }
 
   get coordinator() {
     return this.#coordinator;
+  }
+
+  get idlePool() {
+    return this.#idlePool;
   }
 
   #env() {
@@ -3303,12 +3340,15 @@ class ConductorCoreV2 {
       if (remaining > 0) {
         await raceBounded(
           Promise.allSettled([
+            this.#idlePool.closeAll({ timeoutMs: Math.max(250, remaining) }),
             ...this.#background,
             ...this.#inFlight,
             ...runs.map((run) => (run.finalized ? Promise.resolve() : run.settlePromise))
           ]),
           remaining
         );
+      } else {
+        await this.#idlePool.closeAll({ timeoutMs: 250 }).catch(() => {});
       }
       for (const run of runs) {
         this.#wakeRun(run);
@@ -3358,7 +3398,7 @@ class ConductorCoreV2 {
     return tracked;
   }
 
-  #persist(record) {
+  #persist(record, { retainOwner = false } = {}) {
     record.updated_at = this.#nowIso();
     record.status = record.lifecycle_state;
     const latest = Array.isArray(record.turns) && record.turns.length > 0 ? record.turns[record.turns.length - 1] : null;
@@ -3372,7 +3412,7 @@ class ConductorCoreV2 {
         delivery_evidence: deliveryEvidence(run)
       };
     }
-    this.#store.persistRecord(record);
+    this.#store.persistRecord(record, { retainOwner });
     this.#uncommittedFinals.delete(record.task_id);
     // Keep the mutable run separate from the last successfully committed state.
     const turns = record.turns.slice();
@@ -3846,6 +3886,9 @@ class ConductorCoreV2 {
     let turnTimeoutMs = isValidTimeoutMs(settings.turn_timeout_ms)
       ? settings.turn_timeout_ms
       : DEFAULT_TURN_TIMEOUT_MS;
+    let acpIdleUnloadMs = isValidTimeoutMs(settings.acp_idle_unload_ms)
+      ? settings.acp_idle_unload_ms
+      : DEFAULT_ACP_IDLE_UNLOAD_MS;
     if (this.#options.stallTimeoutMs !== undefined) {
       if (!isValidTimeoutMs(this.#options.stallTimeoutMs)) {
         throw v2Error("config_invalid", `Invalid stallTimeoutMs: must be an integer between 0 and ${MAX_TIMEOUT_MS}.`, {
@@ -3864,7 +3907,16 @@ class ConductorCoreV2 {
       }
       turnTimeoutMs = this.#options.turnTimeoutMs;
     }
-    return { stallTimeoutMs, turnTimeoutMs };
+    if (this.#options.acpIdleUnloadMs !== undefined) {
+      if (!isValidTimeoutMs(this.#options.acpIdleUnloadMs)) {
+        throw v2Error("config_invalid", `Invalid acpIdleUnloadMs: must be an integer between 0 and ${MAX_TIMEOUT_MS}.`, {
+          retryable: false,
+          details: { reason: "config_invalid", errors: [{ path: "$.settings.acp_idle_unload_ms", message: `must be an integer between 0 and ${MAX_TIMEOUT_MS}` }] }
+        });
+      }
+      acpIdleUnloadMs = this.#options.acpIdleUnloadMs;
+    }
+    return { stallTimeoutMs, turnTimeoutMs, acpIdleUnloadMs };
   }
 
   #createRun({
@@ -3878,6 +3930,8 @@ class ConductorCoreV2 {
     externalSessionId,
     stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS,
     turnTimeoutMs = DEFAULT_TURN_TIMEOUT_MS,
+    acpIdleUnloadMs = DEFAULT_ACP_IDLE_UNLOAD_MS,
+    reuseFallback = null,
     requestedModel = record.model ?? null,
     requestedMode = record.mode ?? null,
     modelSpecified = false,
@@ -3893,6 +3947,8 @@ class ConductorCoreV2 {
       watchdog: null,
       stallTimeoutMs,
       turnTimeoutMs,
+      acpIdleUnloadMs,
+      reuseFallback,
       timeoutReason: null,
       started,
       phase: "spawn",
@@ -4144,7 +4200,8 @@ class ConductorCoreV2 {
       ? info.startedAt
       : this.#nowIso();
     const command = typeof info.command === "string" && info.command.length > 0 ? info.command : run.driverName;
-    const child = { pid, started_at: startedAt, process_started_at: null, command };
+    const knownProcessStartedAt = isValidProcessStartTime(info.processStartedAt) ? info.processStartedAt : null;
+    const child = { pid, started_at: startedAt, process_started_at: knownProcessStartedAt, command };
     run.record.active_child = child;
     const wasStarting = run.record.lifecycle_state === "starting";
     if (wasStarting) {
@@ -4162,7 +4219,11 @@ class ConductorCoreV2 {
     }
     run.state = run.record.lifecycle_state;
     this.#wakeRun(run);
-    run.childIdentityPromise = this.#trackBackground(this.#captureChildIdentity(run, child));
+    if (knownProcessStartedAt) {
+      run.capturedChildStartTime = { pid, started_at: startedAt, process_started_at: knownProcessStartedAt };
+    } else {
+      run.childIdentityPromise = this.#trackBackground(this.#captureChildIdentity(run, child));
+    }
   }
 
   async #raceStartTime(promise, timeoutMs) {
@@ -4237,8 +4298,11 @@ class ConductorCoreV2 {
       return;
     }
     if (run.finalized && this.#store?.isOpen) {
+      // Cache OS start time on any retained idle entry for this PID.
+      this.#idlePool.updateChildProcessStartedAt(run.taskId, child.pid, startedAt);
       const latest = this.#store.getRecord(run.taskId);
-      if (latest?.active_child &&
+      if (latest?.latest_turn_id === run.turnId &&
+          latest.active_child &&
           latest.active_child.pid === child.pid &&
           latest.active_child.started_at === child.started_at &&
           !latest.active_child.process_started_at) {
@@ -4246,6 +4310,26 @@ class ConductorCoreV2 {
         draft.active_child = { ...draft.active_child, process_started_at: startedAt };
         try {
           this.#persist(draft);
+        } catch (error) {
+          this.#logger?.warn?.("v2_child_identity_failed", {
+            task_id: run.taskId,
+            error_code: v2PlainError(error).code,
+            count: 1
+          });
+        }
+      } else if (
+        latest?.latest_turn_id === run.turnId &&
+        !this.#activeRuns.has(run.taskId) &&
+        this.#idlePool.has(run.taskId) &&
+        latest.idle_child &&
+        latest.idle_child.pid === child.pid &&
+        latest.idle_child.started_at === child.started_at &&
+        !latest.idle_child.process_started_at
+      ) {
+        const draft = structuredClone(latest);
+        draft.idle_child = { ...draft.idle_child, process_started_at: startedAt };
+        try {
+          this.#persist(draft, { retainOwner: true });
         } catch (error) {
           this.#logger?.warn?.("v2_child_identity_failed", {
             task_id: run.taskId,
@@ -4385,8 +4469,11 @@ class ConductorCoreV2 {
     return run.cancelPromise;
   }
 
-  #startDriver(run) {
+  #startDriver(run, { reusedEntry = null } = {}) {
     if (run.cancelRequested || run.closing || run.signal?.aborted) {
+      if (reusedEntry?.driver) {
+        this.#trackBackground(reusedEntry.driver.close().catch(() => {}));
+      }
       this.#trackBackground(this.#finalizeRun(run, {
         ok: true,
         result: {
@@ -4399,13 +4486,16 @@ class ConductorCoreV2 {
       return;
     }
     let driver;
+    const reuseConnection = Boolean(reusedEntry?.driver);
     try {
-      driver = createAgentDriver({
-        driver: run.driverName,
-        launchPlan: run.launchPlan,
-        logger: this.#logger,
-        ...(this.#options.requestTimeoutMs !== undefined ? { requestTimeoutMs: this.#options.requestTimeoutMs } : {})
-      });
+      driver = reuseConnection
+        ? reusedEntry.driver
+        : createAgentDriver({
+            driver: run.driverName,
+            launchPlan: run.launchPlan,
+            logger: this.#logger,
+            ...(this.#options.requestTimeoutMs !== undefined ? { requestTimeoutMs: this.#options.requestTimeoutMs } : {})
+          });
     } catch (error) {
       this.#trackBackground(this.#finalizeRun(run, { ok: false, error }));
       return;
@@ -4461,6 +4551,10 @@ class ConductorCoreV2 {
         mode: run.requestedMode ?? null,
         agentId: run.record.agent_id ?? null,
         mcpServers: run.mcpServers,
+        ...(reuseConnection ? {
+          reuseConnection: true,
+          reusedChildProcessStartedAt: reusedEntry.childProcessStartedAt ?? null
+        } : {}),
         onProgress: (progress) => this.#onProgress(run, progress),
         onChildSpawned: (info) => this.#onDriverChildSpawned(run, info),
         onSessionId: (id) => this.#onDriverSessionId(run, id),
@@ -4547,45 +4641,87 @@ class ConductorCoreV2 {
       } catch {
         // Coordinator cleanup is best effort during finalization.
       }
-      let closeOutcome = null;
-      try {
-        if (run.driver) {
-          if (run.closing || this.#closeRequested) {
-            let closeTimer = null;
-            try {
-              closeOutcome = await Promise.race([
-                run.driver.close(),
-                new Promise((resolve) => {
-                  closeTimer = setTimeout(() => resolve({ exitConfirmed: false }), 500);
-                })
-              ]);
-            } finally {
-              if (closeTimer !== null) clearTimeout(closeTimer);
-            }
-          } else {
-            closeOutcome = await run.driver.close();
-          }
-        }
-      } catch {
-        closeOutcome = { exitConfirmed: false };
-      }
-      run.connectionAlive = false;
       const ok = outcome.ok === true;
       const driverResult = ok ? outcome.result : null;
       const terminalBeforeCancel = ok
         ? driverResult?.terminalBeforeCancel === true
         : outcome.error?.terminalBeforeCancel === true;
       const effectiveCancelWon = cancelWon && !terminalBeforeCancel;
+      const timedOutPreview = run.timeoutReason !== null && !terminalBeforeCancel;
+      const retainCandidate = Boolean(
+        run.driverName === "acp" &&
+        run.acpIdleUnloadMs > 0 &&
+        this.#idlePool.maxIdleConnections > 0 &&
+        !this.#closeRequested &&
+        !run.closing &&
+        ok &&
+        !effectiveCancelWon &&
+        !timedOutPreview &&
+        typeof run.sessionId === "string" &&
+        run.sessionId.length > 0 &&
+        run.driver &&
+        typeof run.driver.hasReusableSession === "function" &&
+        run.driver.hasReusableSession(run.sessionId) === true
+      );
+
+      let retainedDriver = false;
+      let closeOutcome = null;
+      if (retainCandidate) {
+        retainedDriver = true;
+      } else {
+        try {
+          if (run.driver) {
+            if (run.closing || this.#closeRequested) {
+              let closeTimer = null;
+              try {
+                closeOutcome = await Promise.race([
+                  run.driver.close(),
+                  new Promise((resolve) => {
+                    closeTimer = setTimeout(() => resolve({ exitConfirmed: false }), 500);
+                  })
+                ]);
+              } finally {
+                if (closeTimer !== null) clearTimeout(closeTimer);
+              }
+            } else {
+              closeOutcome = await run.driver.close();
+            }
+          }
+        } catch {
+          closeOutcome = { exitConfirmed: false };
+        }
+      }
+      run.connectionAlive = false;
       const driverExitStatus = closeOutcome ?? run.driver?.exitStatus ?? null;
       const probe = this.#options.processProbe ?? createDefaultProcessProbe();
       let child = run.record.active_child;
       const hadSpawnedChild = child !== null;
+      const retainedChildStartTime = retainedDriver
+        ? (run.capturedChildStartTime?.pid === child?.pid ? run.capturedChildStartTime.process_started_at : child?.process_started_at ?? null)
+        : null;
+      const retainedChildInfo = retainedDriver && child
+        ? {
+            pid: child.pid,
+            started_at: child.started_at,
+            process_started_at: retainedChildStartTime ?? child.process_started_at ?? null,
+            command: child.command
+          }
+        : null;
       const driverConfirmedExit = driverExitStatus?.exitConfirmed === true &&
         !(effectiveCancelWon && run.cancelOutcome && run.cancelOutcome.cancelled === false);
-      if (child && (childExited(probe, child.pid) || (!this.#options.processProbe && driverConfirmedExit))) {
+      if (retainedDriver) {
+        // ADR 0003 §4: idle connections are tracked separately from active_child so
+        // terminal tasks are never mistaken for in-progress runs, while idle_child
+        // preserves PID/start-time identity on disk for SIGKILL crash recovery.
         run.record.active_child = null;
+        run.record.idle_child = retainedChildInfo;
         child = null;
-      } else if (child && !child.process_started_at) {
+      } else {
+        run.record.idle_child = null;
+        if (child && (childExited(probe, child.pid) || (!this.#options.processProbe && driverConfirmedExit))) {
+          run.record.active_child = null;
+          child = null;
+        } else if (child && !child.process_started_at) {
         let captured = run.capturedChildStartTime?.pid === child.pid &&
           run.capturedChildStartTime?.started_at === child.started_at
           ? run.capturedChildStartTime.process_started_at
@@ -4624,6 +4760,7 @@ class ConductorCoreV2 {
           run.record.active_child = { ...child, process_started_at: captured };
           child = run.record.active_child;
         }
+      }
       }
       const exitUnconfirmed = hadSpawnedChild && child !== null && (
         driverExitStatus?.exitConfirmed === false ||
@@ -4792,6 +4929,14 @@ class ConductorCoreV2 {
       }
       if (run.deliveryPersistError) diagnostics.delivery_persist_error = run.deliveryPersistError;
       if (run.cancelReason && (terminalState === "cancelled" || timedOut)) diagnostics.cancel_reason = run.cancelReason;
+      if (run.reuseFallback && diagnostics.connection_reused === undefined) {
+        diagnostics.connection_reused = false;
+        diagnostics.reuse_fallback = run.reuseFallback;
+      }
+      if (retainedDriver) {
+        diagnostics.connection_retained = true;
+        diagnostics.acp_idle_unload_ms = run.acpIdleUnloadMs;
+      }
       diagnostics.forced_cancel = forcedPersist;
       const usage = assembled.usage ?? (ok && isPlainObject(driverResult?.usage) ? driverResult.usage : null);
       turn.state = terminalState;
@@ -4842,13 +4987,63 @@ class ConductorCoreV2 {
           record.mode = run.previousMode ?? null;
         }
       }
-      this.#persist(record);
+      const shouldRetainAfterPersist = retainedDriver &&
+        !this.#closeRequested &&
+        !run.closing &&
+        terminalState === "completed" &&
+        run.driver?.hasReusableSession?.(run.sessionId) === true;
+      if (retainedDriver && !shouldRetainAfterPersist) {
+        run.record.idle_child = null;
+        delete diagnostics.connection_retained;
+        delete diagnostics.acp_idle_unload_ms;
+        try {
+          await run.driver?.close();
+        } catch {
+          // Best effort cleanup if driver became unhealthy before persist.
+        }
+      }
+      try {
+        this.#persist(record, { retainOwner: shouldRetainAfterPersist });
+      } catch (persistError) {
+        if (shouldRetainAfterPersist && run.driver) {
+          try {
+            await run.driver.close();
+          } catch {
+            // Avoid leaking an idle child process when final persistence fails.
+          }
+        }
+        throw persistError;
+      }
+      if (this.#activeRuns.get(run.taskId) === run) this.#activeRuns.delete(run.taskId);
+      if (shouldRetainAfterPersist) {
+        const retainedEntry = this.#idlePool.retain({
+          taskId: run.taskId,
+          driver: run.driver,
+          ownerInstanceId: this.#store.ownerInstanceId,
+          externalSessionId: run.sessionId,
+          cwd: run.record.cwd,
+          launchSignature: run.launchPlan?.signature ?? "",
+          permissionMode: run.record.permission_mode ?? "workspace-write",
+          mcpServersSignature: computeMcpServersSignature(run.mcpServers),
+          idleUnloadMs: run.acpIdleUnloadMs,
+          childInfo: {
+            ...(run.driver.childInfo ?? {}),
+            ...(retainedChildStartTime ? { processStartedAt: retainedChildStartTime } : {})
+          }
+        });
+        if (!retainedEntry) {
+          try {
+            this.#store.releaseIdleOwner(run.taskId);
+          } catch {
+            // Best effort release if pool closed concurrently.
+          }
+        }
+      }
       try {
         this.#store.retainTerminalEvents(run.taskId);
       } catch {
         // Terminal event retention is best effort.
       }
-      if (this.#activeRuns.get(run.taskId) === run) this.#activeRuns.delete(run.taskId);
       run.finalized = true;
       this.#wakeRun(run);
     } catch (error) {
@@ -5105,6 +5300,7 @@ class ConductorCoreV2 {
       externalSessionId: resumeSessionId,
       stallTimeoutMs: timeouts.stallTimeoutMs,
       turnTimeoutMs: timeouts.turnTimeoutMs,
+      acpIdleUnloadMs: timeouts.acpIdleUnloadMs,
       requestedModel: model,
       requestedMode: mode,
       modelSpecified: Object.prototype.hasOwnProperty.call(args, "model"),
@@ -5123,7 +5319,10 @@ class ConductorCoreV2 {
         details: { task_id: taskId }
       });
     }
-    if (args.force_resume === true && stored.owner && !store.isOwnedBySelf(stored)) {
+    if (stored.owner && !store.isOwnedBySelf(stored) && (
+      args.force_resume === true ||
+      (TERMINAL_LIFECYCLE_STATES.has(stored.lifecycle_state) && !stored.active_child)
+    )) {
       await store.recoverTask(taskId);
       this.#assertOpen();
       stored = store.getRecord(taskId, { refresh: true }) ?? stored;
@@ -5221,89 +5420,138 @@ class ConductorCoreV2 {
     this.#validatePromptForDriver(prompt, driverName);
     const timeouts = this.#resolveTurnTimeouts();
     const launchPlan = this.#resolveStoredLaunch(record, record.cwd);
-    const started = this.#clock.now();
-    const draft = structuredClone(record);
-    draft.cwd = launchPlan.cwd;
-    if (!draft.launch || typeof draft.launch !== "object") {
-      draft.launch = { command: "", args: [] };
-    }
-    draft.launch.summary = launchPlan.summary;
-    const now = this.#nowIso();
-    let turnIndex = 1;
-    for (const existingTurn of Array.isArray(draft.turns) ? draft.turns : []) {
-      if (Number.isInteger(existingTurn?.turn_index) && existingTurn.turn_index >= turnIndex) {
-        turnIndex = existingTurn.turn_index + 1;
-      }
-    }
-    const turnId = v2NewId("turn");
-    const turn = {
-      turn_id: turnId,
-      task_id: taskId,
-      turn_index: turnIndex,
-      seq: turnIndex,
-      prompt,
-      state: "starting",
-      phase: "prepared",
-      outcome: "starting",
-      stop_reason: null,
-      prompt_delivered: false,
-      error: null,
-      completed_at: null,
-      finished_at: null,
-      forced_cancel: false,
-      reason: null,
-      external_session_id: externalSessionId,
-      idempotency_key: null,
-      jsonrpc_request_id: null,
-      prompt_sha256: null,
-      prompt_bytes: null,
-      prompt_summary: null,
-      started_at: now,
-      dispatching_at: null,
-      dispatched_at: null,
-      output_text: "",
-      tool_calls_summary: [],
-      usage: null,
-      diagnostics: { phase: "spawn", prompt_delivered: false, elapsed_ms: 0, silent_for_ms: null, last_activity_at: null }
-    };
-    if (!Array.isArray(draft.turns)) draft.turns = [];
-    draft.turns.push(turn);
-    draft.lifecycle_state = "starting";
-    draft.permission_mode = permissionMode;
-    if (driverName !== "acp") {
-      draft.model = model;
-      draft.mode = mode;
-    }
-    draft.metadata = metadata;
-    draft.forced_cancel = false;
-    draft.active_turn_id = turnId;
-    draft.latest_turn_id = turnId;
-    draft.last_error = null;
-    draft.status = "starting";
-    draft.current_turn_id = turnId;
-    draft.reopened_for_force_resume = false;
-    this.#persist(draft);
-    record = draft;
-    const identity = { taskId, turnId };
-    accept?.(identity);
-    const run = this.#createRun({
-      started,
-      record,
-      turn,
+    const acquired = await this.#idlePool.acquireForDispatch(taskId, {
+      idleUnloadMs: timeouts.acpIdleUnloadMs,
       driverName,
-      launchPlan,
-      promptRaw: prompt,
-      mcpServers: args.mcp_servers,
+      ownerInstanceId: store.ownerInstanceId,
+      taskId,
       externalSessionId,
-      stallTimeoutMs: timeouts.stallTimeoutMs,
-      turnTimeoutMs: timeouts.turnTimeoutMs,
-      requestedModel: model,
-      requestedMode: mode,
-      modelSpecified: Object.prototype.hasOwnProperty.call(args, "model"),
-      modeSpecified: Object.prototype.hasOwnProperty.call(args, "mode")
+      cwd: launchPlan.cwd,
+      platform: this.#platform(),
+      launchSignature: launchPlan.signature,
+      permissionMode,
+      mcpServersSignature: computeMcpServersSignature(args.mcp_servers)
     });
-    this.#startDriver(run);
-    return identity;
+    try {
+      this.#assertOpen();
+      const refreshedStored = store.getRecord(taskId, { refresh: true });
+      if (refreshedStored) {
+        store.assertOwnership(refreshedStored);
+        record = this.#readOutcome(refreshedStored);
+        if (ACTIVE_LIFECYCLE_STATES.has(record.lifecycle_state)) {
+          throw v2Error("task_busy", "Task " + taskId + " already has an active turn.", {
+            retryable: true,
+            details: {
+              task_id: taskId,
+              turn_id: record.active_turn_id ?? this.#latestTurn(record)?.turn_id ?? null,
+              pending_permissions: this.#coordinator.listPending(taskId)
+            }
+          });
+        }
+      }
+      const started = this.#clock.now();
+      const draft = structuredClone(record);
+      draft.cwd = launchPlan.cwd;
+      if (!draft.launch || typeof draft.launch !== "object") {
+        draft.launch = { command: "", args: [] };
+      }
+      draft.launch.summary = launchPlan.summary;
+      const now = this.#nowIso();
+      let turnIndex = 1;
+      for (const existingTurn of Array.isArray(draft.turns) ? draft.turns : []) {
+        if (Number.isInteger(existingTurn?.turn_index) && existingTurn.turn_index >= turnIndex) {
+          turnIndex = existingTurn.turn_index + 1;
+        }
+      }
+      const turnId = v2NewId("turn");
+      const turn = {
+        turn_id: turnId,
+        task_id: taskId,
+        turn_index: turnIndex,
+        seq: turnIndex,
+        prompt,
+        state: "starting",
+        phase: "prepared",
+        outcome: "starting",
+        stop_reason: null,
+        prompt_delivered: false,
+        error: null,
+        completed_at: null,
+        finished_at: null,
+        forced_cancel: false,
+        reason: null,
+        external_session_id: externalSessionId,
+        idempotency_key: null,
+        jsonrpc_request_id: null,
+        prompt_sha256: null,
+        prompt_bytes: null,
+        prompt_summary: null,
+        started_at: now,
+        dispatching_at: null,
+        dispatched_at: null,
+        output_text: "",
+        tool_calls_summary: [],
+        usage: null,
+        diagnostics: { phase: "spawn", prompt_delivered: false, elapsed_ms: 0, silent_for_ms: null, last_activity_at: null }
+      };
+      if (!Array.isArray(draft.turns)) draft.turns = [];
+      draft.turns.push(turn);
+      draft.lifecycle_state = "starting";
+      draft.permission_mode = permissionMode;
+      if (driverName !== "acp") {
+        draft.model = model;
+        draft.mode = mode;
+      }
+      draft.metadata = metadata;
+      draft.forced_cancel = false;
+      draft.active_turn_id = turnId;
+      draft.latest_turn_id = turnId;
+      draft.idle_child = null;
+      draft.last_error = null;
+      draft.status = "starting";
+      draft.current_turn_id = turnId;
+      draft.reopened_for_force_resume = false;
+      this.#persist(draft);
+      record = draft;
+      const identity = { taskId, turnId };
+      accept?.(identity);
+      const run = this.#createRun({
+        started,
+        record,
+        turn,
+        driverName,
+        launchPlan,
+        promptRaw: prompt,
+        mcpServers: args.mcp_servers,
+        externalSessionId,
+        stallTimeoutMs: timeouts.stallTimeoutMs,
+        turnTimeoutMs: timeouts.turnTimeoutMs,
+        acpIdleUnloadMs: timeouts.acpIdleUnloadMs,
+        reuseFallback: acquired.status === "rebuilt" ? acquired.reason : null,
+        requestedModel: model,
+        requestedMode: mode,
+        modelSpecified: Object.prototype.hasOwnProperty.call(args, "model"),
+        modeSpecified: Object.prototype.hasOwnProperty.call(args, "mode")
+      });
+      this.#startDriver(run, { reusedEntry: acquired.status === "reused" ? acquired.entry : null });
+      return identity;
+    } catch (error) {
+      if (acquired.status === "reused" && acquired.entry?.driver) {
+        try {
+          await acquired.entry.driver.close();
+        } catch {
+          // Best effort cleanup if follow-up failed before starting the turn.
+        }
+      }
+      if (acquired.status === "reused" || acquired.status === "rebuilt") {
+        try {
+          this.#store?.releaseIdleOwner(taskId);
+        } catch {
+          // Best effort release if follow-up failed before persisting the new turn.
+        }
+      }
+      throw error;
+    }
   }
 
   #parseInspectResultCursor(record, rawCursor) {
