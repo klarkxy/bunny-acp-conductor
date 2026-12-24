@@ -55,7 +55,7 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 
 黑盒测试通过 stdio 启动 `server.mjs`，完成 MCP 握手后派发本地模拟 Agent。每例独占临时任务库，同一用例中的两个服务共享该库。无需登录或模型账号。
 
-首轮与 #50 回放回归已进入默认套件。其余六项用 `npm run test:regressions` 执行，表中保留它们在 `f2a55f3` 上的 Windows Node 26.10.0 基线。修复对应问题时，将该用例移入默认套件并更新下表。
+首轮、#45 幂等与 #50 回放回归已进入默认套件。其余五项用 `npm run test:regressions` 执行，表中保留它们在 `f2a55f3` 上的 Windows Node 26.10.0 基线。修复对应问题时，将该用例移入默认套件并更新下表。
 
 | 用例 | 单独运行 | 实测 |
 | --- | --- | --- |
@@ -65,7 +65,7 @@ Node.js 20+ 可直接运行 `npm run validate:package` 和 `npm test`。后者�
 | 旧快照 #44 | `node --test --test-name-pattern=snapshot test/dispatch.regression.mjs` | 失败，拥有者已完成，读者仍返回 running |
 | 鉴权 #46 | `node --test --test-name-pattern=auth test/dispatch.regression.mjs` | 失败，建会话失败后 prompt_delivered 为 true |
 | 回放 #50 | `node --test --test-name-pattern=history test/dispatch.test.mjs` | 通过，续派回答只含本轮正文 |
-| 幂等 #45 | `node --test --test-name-pattern=idempotency test/dispatch.regression.mjs` | 失败，同键并发返回两个任务 ID |
+| 幂等 #45 | `node --test --test-name-pattern=idempotency test/dispatch.test.mjs` | 通过，同键并发仅创建一个任务 |
 | Codex 重试 #49 | `node --test --test-name-pattern=retry test/dispatch.regression.mjs` | 失败，成功事件后仍返回 failed 和 agent_error |
 
 ### 直接运行 MCP Server
@@ -249,7 +249,8 @@ ACP 每轮使用独立连接。`acp_inspect` 的事件中，`replay: true` 表�
 ```
 
 - 流式输出只驻留内存，不在每个 chunk 写盘；任务文件在创建、获得 `external_session_id`、登记/清空 `active_child` 与 turn 终态等关键节点原子写入。
-- `metadata` 在任务文件中固定只保存 `bunny_item_id` 与 `bunny_task_id` 两个可空键；`idempotency_key` 仅用于插件进程生命周期内的内存幂等命中，不落盘。
+- `metadata` 在任务文件中固定只保存 `bunny_item_id` 与 `bunny_task_id` 两个可空键；`idempotency_key` 仅在当前服务进程内有效。重启或切换服务实例后，新建请求可能创建另一任务。键和请求指纹只保存在内存中。
+- 新建按两个 Bunny ID（缺省视为 `null`）和幂等键去重，续派按 `task_id` 和幂等键去重。同键重试返回原任务和原轮次，可独立调整 `wait_ms` 和 `max_chars`。其他业务参数变化会返回 `idempotency_conflict`。受理前失败可重试，已受理的轮次即使送达状态不明也保留映射。
 - 插件按宿主 Bunny 全局单实例使用；运行日志以结构化 JSON 行写到 stderr。需要清理数据时先停止使用该数据目录的实例，再备份并按需删除 `tasks/`、`discovery-cache.json` 或重新放置可选的 `config.json`。
 
 ## 工具总览与调用约定

@@ -2,7 +2,7 @@ export const PROMPT_MAX_BYTES = 256 * 1024;
 
 const nonEmptyStringPattern = "^[^\\u0000-\\u001f\\u007f]+$";
 const profileIdPattern = "^[a-z][a-z0-9._-]{0,63}$";
-const digitsPattern = "^[0-9]+$";
+const resultCursorPattern = "^(?:turn_[0-9a-f-]{36}:)?[0-9]+$";
 const permissionModeSchema = {
   type: "string",
   enum: ["readonly", "workspace-write", "full-auto", "on-request"],
@@ -174,7 +174,7 @@ const TOOL_LIST = [
         include_events: { type: "boolean", default: false, description: "Include in-memory events after after_cursor." },
         after_cursor: { type: "integer", minimum: 0, default: 0, description: "Return events with cursor greater than this value." },
         include_result: { type: "boolean", default: true, description: "Include the latest result or partial output." },
-        result_cursor: { type: "string", pattern: digitsPattern, default: "0", description: "Character offset from a previous next_result_cursor." },
+        result_cursor: { type: "string", pattern: resultCursorPattern, default: "0", description: "Pass next_result_cursor unchanged, including any turn prefix." },
         max_chars: { ...maxCharsSchema, default: 32000 }
       },
       additionalProperties: false

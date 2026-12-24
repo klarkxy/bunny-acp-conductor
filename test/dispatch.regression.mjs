@@ -49,14 +49,6 @@ caseTest("auth: session/new fails before prompt delivery", async ({ start, acp }
   assert.equal(result.diagnostics.prompt_delivered, false);
 });
 
-caseTest("idempotency: same key in one stdio write creates one task", async ({ start, acp }) => {
-  const server = await start();
-  const [first, second] = await server.duplicate({ ...acp("e2e-multi-turn"), metadata: { idempotency_key: "same" } });
-  assert.ok(first.task_id && second.task_id);
-  assert.equal(first.task_id, second.task_id);
-  assert.equal((await server.send("inspect", { list_history: true })).tasks.length, 1);
-});
-
 caseTest("retry: Codex error followed by turn.completed preserves success", async ({ start, codex }) => {
   const server = await start();
   const result = await server.dispatch(codex("retry"));
