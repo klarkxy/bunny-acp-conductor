@@ -1,3 +1,4 @@
+import { DispatchReservations, dispatchIdentity } from "./reservation.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -3056,6 +3057,7 @@ class ConductorCoreV2 {
   #closeRequested = false;
   #background = new Set();
   #activeRuns = new Map();
+  #reservations = new DispatchReservations();
   #coordinator = new PermissionCoordinator();
   #resolvedDataDir = null;
 
@@ -3171,6 +3173,9 @@ class ConductorCoreV2 {
   async close() {
     if (this.#closing) return this.#closing;
     this.#closeRequested = true;
+    this.#reservations.clear(v2Error(ERROR_CODES.INTERNAL_ERROR, "Conductor runtime is closing.", {
+      details: { reason: "runtime_closing" }
+    }));
     for (const run of this.#activeRuns.values()) {
       run.closing = true;
       try {
@@ -3356,21 +3361,23 @@ class ConductorCoreV2 {
     };
   }
 
-  #buildDispatchSnapshot(record, { maxChars = 32000 } = {}) {
-    const state = record.lifecycle_state;
-    const turn = this.#latestTurn(record);
-    const pending = this.#coordinator.listPending(record.task_id);
+  #buildDispatchSnapshot(record, turn, maxChars, keyed) {
+    const current = turn.turn_id === record.latest_turn_id;
+    const state = current ? record.lifecycle_state : turn.state;
+    const pending = current ? this.#coordinator.listPending(record.task_id) : [];
     const base = {
       ok: true,
       task_id: record.task_id,
-      turn_id: turn?.turn_id ?? record.active_turn_id ?? record.latest_turn_id ?? null,
-      external_session_id: record.external_session_id ?? null,
+      turn_id: turn.turn_id,
+      external_session_id: turn.external_session_id ?? (current ? record.external_session_id : null),
       state,
       pending_permissions: pending,
       next_cursor: record.last_event_seq ?? 0
     };
     if (v2TerminalPhase(state)) {
-      return { ...base, ...this.#terminalInline(record, turn, maxChars) };
+      const result = this.#terminalInline(record, turn, maxChars);
+      if (keyed && result.truncated) result.next_result_cursor = turn.turn_id + ":" + result.next_result_cursor;
+      return { ...base, ...result };
     }
     const run = this.#activeRuns.get(record.task_id);
     return {
@@ -4157,26 +4164,33 @@ class ConductorCoreV2 {
 
   async #dispatch(args) {
     this.#assertOpen();
-    const store = await this.#ensureStore();
+    const start = async accept => {
+      const store = await this.#ensureStore();
+      this.#assertOpen();
+      return args.task_id === undefined
+        ? this.#newDispatch(args, accept)
+        : this.#followUpDispatch(args, store, accept);
+    };
+    const identity = args.metadata?.idempotency_key
+      ? await this.#reservations.reserve(dispatchIdentity(args), start, () =>
+          v2Error("idempotency_conflict", "This key is bound to a different dispatch request."))
+      : await start();
+    const { taskId, turnId } = identity;
+    const store = this.#store;
+    if (!store) this.#assertOpen();
+    const run = this.#activeRuns.get(taskId);
     const waitMs = args.wait_ms ?? 25000;
-    const maxChars = args.max_chars ?? 32000;
-    if (args.task_id !== undefined) {
-      return this.#followUpDispatch(args, { store, waitMs, maxChars });
-    }
+    if (run?.turnId === turnId && waitMs > 0) await this.#waitForDispatchProgress(run, waitMs);
+    const record = store.requireRecord(taskId);
+    const turn = record.turns.find(item => item.turn_id === turnId);
+    return this.#buildDispatchSnapshot(record, turn, args.max_chars ?? 32000, args.metadata?.idempotency_key);
+  }
+
+  async #newDispatch(args, accept) {
     const prompt = args.prompt;
     const metadata = isPlainObject(args.metadata) ? args.metadata : {};
     const bunnyItem = metadata.bunny_item_id ?? null;
     const bunnyTask = metadata.bunny_task_id ?? null;
-    const idempotencyKey = typeof metadata.idempotency_key === "string" && metadata.idempotency_key.length > 0
-      ? metadata.idempotency_key
-      : null;
-    if (idempotencyKey !== null) {
-      const hit = store.lookupCreateIdempotency({ bunny_item_id: bunnyItem, bunny_task_id: bunnyTask, idempotency_key: idempotencyKey });
-      if (hit && typeof hit.task_id === "string") {
-        const existing = store.getRecord(hit.task_id);
-        if (existing) return this.#buildDispatchSnapshot(existing, { maxChars });
-      }
-    }
     const permissionMode = v2ValidatePermissionMode(args.permission_mode);
     const cwd = v2ValidateCwd(args.cwd);
     const model = v2NormalizeOptional(args.model);
@@ -4191,6 +4205,7 @@ class ConductorCoreV2 {
       });
     }
     const resolved = await this.#resolveNewAgent(args, cwd);
+    this.#assertOpen();
     const driverName = args.driver ?? resolved.driver;
     this.#validatePromptForDriver(prompt, driverName);
     const now = this.#nowIso();
@@ -4211,17 +4226,9 @@ class ConductorCoreV2 {
       now
     });
     const turn = record.turns[0];
-    store.putRecord(record);
     this.#persist(record);
-    if (idempotencyKey !== null) {
-      store.rememberCreateIdempotency({
-        task_id: taskId,
-        turn_id: turnId,
-        bunny_item_id: bunnyItem,
-        bunny_task_id: bunnyTask,
-        idempotency_key: idempotencyKey
-      });
-    }
+    const identity = { taskId, turnId };
+    accept?.(identity);
     const run = this.#createRun({
       record,
       turn,
@@ -4232,12 +4239,10 @@ class ConductorCoreV2 {
       externalSessionId: resumeSessionId
     });
     this.#startDriver(run);
-    if (waitMs > 0) await this.#waitForDispatchProgress(run, waitMs);
-    const fresh = store.getRecord(taskId) ?? record;
-    return this.#buildDispatchSnapshot(fresh, { maxChars });
+    return identity;
   }
 
-  async #followUpDispatch(args, { store, waitMs, maxChars }) {
+  #followUpDispatch(args, store, accept) {
     const taskId = args.task_id;
     let record = store.getRecord(taskId);
     if (!record) {
@@ -4315,13 +4320,6 @@ class ConductorCoreV2 {
         metadata.bunny_task_id = metadataInput.bunny_task_id ?? null;
       }
     }
-    const idempotencyKey = metadataInput && typeof metadataInput.idempotency_key === "string" && metadataInput.idempotency_key.length > 0
-      ? metadataInput.idempotency_key
-      : null;
-    if (idempotencyKey !== null) {
-      const existingTurnId = store.lookupTurnIdempotency(taskId, idempotencyKey);
-      if (existingTurnId) return this.#buildDispatchSnapshot(record, { maxChars });
-    }
     const permissionMode = args.permission_mode !== undefined
       ? v2ValidatePermissionMode(args.permission_mode)
       : (typeof record.permission_mode === "string" ? record.permission_mode : "workspace-write");
@@ -4379,8 +4377,7 @@ class ConductorCoreV2 {
       usage: null,
       diagnostics: null
     };
-    if (!Array.isArray(record.turns)) record.turns = [];
-    record.turns.push(turn);
+    record = { ...record, turns: [...(record.turns ?? []), turn] };
     record.lifecycle_state = "starting";
     record.permission_mode = permissionMode;
     record.model = model;
@@ -4395,7 +4392,8 @@ class ConductorCoreV2 {
     record.current_turn_id = turnId;
     record.reopened_for_force_resume = false;
     this.#persist(record);
-    if (idempotencyKey !== null) store.rememberTurnIdempotency(taskId, idempotencyKey, turnId);
+    const identity = { taskId, turnId };
+    accept?.(identity);
     const run = this.#createRun({
       record,
       turn,
@@ -4406,16 +4404,37 @@ class ConductorCoreV2 {
       externalSessionId
     });
     this.#startDriver(run);
-    if (waitMs > 0) await this.#waitForDispatchProgress(run, waitMs);
-    const fresh = store.getRecord(taskId) ?? record;
-    return this.#buildDispatchSnapshot(fresh, { maxChars });
+    return identity;
   }
 
-  #buildInspectResult(record, args) {
-    const cursor = this.#parseResultCursor(args.result_cursor);
+  #parseInspectResultCursor(record, rawCursor) {
+    const raw = rawCursor ?? "0";
+    const separator = raw.indexOf(":");
+    const prefix = raw.slice(0, separator + 1);
+    const cursor = this.#parseResultCursor(raw.slice(separator + 1));
+    const turnId = prefix ? raw.slice(0, separator) : null;
+    if (turnId !== null && !(Array.isArray(record.turns) && record.turns.some((item) => item.turn_id === turnId))) {
+      throw v2Error(ERROR_CODES.INVALID_PARAMS, "Result cursor does not belong to this task.", {
+        retryable: false,
+        details: { reason: "invalid_cursor" }
+      });
+    }
+    return { prefix, cursor, turnId };
+  }
+
+  #buildInspectResult(record, args, parsed = this.#parseInspectResultCursor(record, args.result_cursor)) {
+    const { prefix, cursor, turnId } = parsed;
     const maxChars = args.max_chars ?? 32000;
-    const state = record.lifecycle_state;
-    const turn = this.#latestTurn(record);
+    const turn = turnId
+      ? record.turns.find((item) => item.turn_id === turnId)
+      : this.#latestTurn(record);
+    if (turnId !== null && !turn) {
+      throw v2Error(ERROR_CODES.INVALID_PARAMS, "Result cursor does not belong to this task.", {
+        retryable: false,
+        details: { reason: "invalid_cursor" }
+      });
+    }
+    const state = turnId !== null && turn.turn_id !== record.latest_turn_id ? turn.state : record.lifecycle_state;
     const terminal = v2TerminalPhase(state);
     let text = "";
     let toolCallsSummary = [];
@@ -4446,8 +4465,8 @@ class ConductorCoreV2 {
       state,
       stop_reason: stopReason,
       output_text: chars.slice(start, end).join(""),
-      result_cursor: String(cursor),
-      next_result_cursor: String(end),
+      result_cursor: prefix + cursor,
+      next_result_cursor: prefix + end,
       has_more: end < chars.length,
       truncated: end < chars.length,
       tool_calls_summary: toolCallsSummary,
@@ -4457,7 +4476,7 @@ class ConductorCoreV2 {
     };
   }
 
-  #buildInspectDetail(record, args, timedOut) {
+  #buildInspectDetail(record, args, timedOut, parsedResultCursor) {
     const pending = this.#coordinator.listPending(record.task_id);
     const response = {
       ok: true,
@@ -4484,7 +4503,7 @@ class ConductorCoreV2 {
       };
     }
     if (args.include_result !== false) {
-      response.result = this.#buildInspectResult(record, args);
+      response.result = this.#buildInspectResult(record, args, parsedResultCursor);
     }
     return response;
   }
@@ -4504,9 +4523,12 @@ class ConductorCoreV2 {
         details: { task_id: taskId }
       });
     }
+    const parsedResultCursor = args.include_result !== false || args.result_cursor !== undefined
+      ? this.#parseInspectResultCursor(record, args.result_cursor)
+      : undefined;
     const waitMs = args.wait_ms ?? 0;
     if (waitMs <= 0 || v2TerminalPhase(record.lifecycle_state) || record.lifecycle_state === "waiting_permission") {
-      return this.#buildInspectDetail(record, args, false);
+      return this.#buildInspectDetail(record, args, false, parsedResultCursor);
     }
     const baseline = {
       state: record.lifecycle_state,
@@ -4541,7 +4563,7 @@ class ConductorCoreV2 {
       }
     }
     record = store.getRecord(taskId) ?? record;
-    return this.#buildInspectDetail(record, args, timedOut);
+    return this.#buildInspectDetail(record, args, timedOut, parsedResultCursor);
   }
 
   async #respondPermission(args) {
