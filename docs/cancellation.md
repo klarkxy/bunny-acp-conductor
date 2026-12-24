@@ -62,7 +62,7 @@
 
 - `setup_timeout_ms`（profile 配置，1,000–90,000ms）：沿用 #5 的准备与派发总预算；超时按真实阶段收敛，`dispatching` 阶段超时转 `unknown` 并通过进程树终止回收自有进程（固定 5,000ms 确认预算）。
 - `cancel_grace_ms`（profile 配置，1,000–300,000ms）：已派发 turn 等待 Agent 以响应确认取消的上限；不阻塞 `acp_cancel_task` 返回。
-- V2 运行层（`ConductorCoreV2`）支持可选 `config.json` `settings.stall_timeout_ms`（默认 `1800000`ms，`0` 关闭；仅在执行阶段计算且挂起审批期间暂停）、`settings.turn_timeout_ms`（默认 `0` 关闭；自受理起计含准备、执行与审批）与 `settings.acp_idle_unload_ms`（默认 `0` 逐轮关闭；正值对健康 ACP 连接启用空闲复用并在超时、容量淘汰、取消/异常或宿主关闭/EOF 时有界回收进程树与释放 `owner`，Codex 始终逐轮退出）；到期走统一取消与退出确认路径，不自动重放 prompt。v1 遗留工具不启用上述看门狗与空闲池。
+- V2 运行层（`ConductorCoreV2`）支持可选 `config.json` `settings.stall_timeout_ms`（默认 `1800000`ms，`0` 关闭；仅在执行阶段计算且挂起审批期间暂停）、`settings.turn_timeout_ms`（默认 `0` 关闭；自受理起计含准备、执行与审批）与 `settings.acp_idle_unload_ms`（默认 `0` 逐轮关闭；正值对健康 ACP 连接启用空闲复用，活动轮次被取消/失败/超时后不会回池，空闲连接在超时、容量淘汰或宿主关闭/EOF 时有界回收进程树并释放 `owner`；对已终态任务调用 `acp_cancel` 保持无副作用返回 `already_terminal: true`；Codex 始终逐轮退出）；到期走统一取消与退出确认路径，不自动重放 prompt。v1 遗留工具不启用上述看门狗与空闲池。
 
 ## 自有进程登记与回收
 

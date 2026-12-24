@@ -279,6 +279,14 @@ export function toTaskDocument(record) {
       process_started_at: record.active_child.process_started_at ?? null,
       command: record.active_child.command
     } : null,
+    ...(record.idle_child ? {
+      idle_child: {
+        pid: record.idle_child.pid,
+        started_at: record.idle_child.started_at,
+        process_started_at: record.idle_child.process_started_at ?? null,
+        command: record.idle_child.command
+      }
+    } : {}),
     active_turn_id: activeTurnIdForRecord(record),
     latest_turn_id: latest?.turn_id ?? null,
     last_error: record.last_error ? clone(record.last_error) : null,
@@ -818,6 +826,7 @@ export class TaskStore {
       bunny_task_id: raw.metadata?.bunny_task_id ?? null
     };
     const activeChild = normalizeActiveChild(raw.active_child);
+    const idleChild = normalizeActiveChild(raw.idle_child);
     const record = {
       schema_version: TASK_SCHEMA_VERSION,
       task_id: raw.task_id,
@@ -835,6 +844,7 @@ export class TaskStore {
       forced_cancel: raw.forced_cancel === true,
       metadata,
       active_child: activeChild,
+      idle_child: idleChild,
       active_turn_id: raw.active_turn_id ?? null,
       latest_turn_id: raw.latest_turn_id ?? latest?.turn_id ?? null,
       last_error: isPlainObject(raw.last_error) ? clone(raw.last_error) : null,
@@ -978,6 +988,7 @@ export class TaskStore {
         return false;
       }
       current.owner = null;
+      delete current.idle_child;
       delete current.recovery_owner;
       current.revision ??= 0;
       if (!Number.isSafeInteger(current.revision) || current.revision < 0 || current.revision === Number.MAX_SAFE_INTEGER) {
@@ -1487,8 +1498,8 @@ export class TaskStore {
     }
   }
 
-  async #recoverChild(record) {
-    const child = record.active_child;
+  async #recoverChild(record, targetChild = record.active_child) {
+    const child = targetChild;
     if (!child) return record.committed.child ? false : null;
     const { pid } = child;
     const missingChildStart = child.process_started_at === null || child.process_started_at === undefined;
@@ -1512,7 +1523,7 @@ export class TaskStore {
     }
     let confirmed = false;
     try {
-      const result = await this.#terminateClaimedChild(record);
+      const result = await this.#terminateClaimedChild(record, child);
       confirmed = result !== false;
       return result;
     } finally {
@@ -1522,8 +1533,7 @@ export class TaskStore {
     }
   }
 
-  async #terminateClaimedChild(record) {
-    const child = record.active_child;
+  async #terminateClaimedChild(record, child = record.active_child) {
     const pid = child.pid;
     const checked = await observeProcessIncarnation(child, this.#probe);
     this.#locked(record, () => {});
@@ -1594,7 +1604,14 @@ export class TaskStore {
         this.#unknown.delete(taskId);
         return null;
       }
-      const orphanProcess = state === "gone" ? await this.#recoverChild(record) : false;
+      if (!taskInProgress && !latestInProgress && !hasActiveChild && state !== "gone") {
+        // For terminal idle-retained records, an indeterminate owner probe should NOT
+        // poison #unknown with a non-retryable error; leave owner intact so callers
+        // observe retryable task_owner_conflict (foreign_owner) until owner exits.
+        return null;
+      }
+      const targetChild = hasActiveChild ? record.active_child : (record.idle_child ?? null);
+      const orphanProcess = state === "gone" ? await this.#recoverChild(record, targetChild) : false;
       if (orphanProcess === false) {
         this.#unknown.set(taskId, {
           revision: record.revision,
@@ -1607,10 +1624,11 @@ export class TaskStore {
       }
       if (!taskInProgress && !latestInProgress) {
         // A terminal task can still carry active_child when forced termination was unconfirmed,
-        // or carry a dead owner after an idle-retained ACP host crashed.
+        // or carry a dead owner (and optional idle_child) after an idle-retained ACP host crashed.
         // Clean the orphan/owner without rewriting the finalized task state.
         const draft = structuredClone(record);
         draft.active_child = null;
+        draft.idle_child = null;
         draft.updated_at = timestamp;
         this.#finishRecovery(draft);
         recoveryFinished = true;

@@ -3147,11 +3147,20 @@ class ConductorCoreV2 {
       maxIdleConnections,
       clock: this.#clock,
       logger: this.#logger,
-      onUnload: ({ taskId }) => {
+      onUnload: ({ taskId, reason, exitConfirmed }) => {
         if (this.#activeRuns.has(taskId) || this.#idlePool.has(taskId)) return;
-        if (!this.#store?.isOpen) return;
+        if (exitConfirmed !== true) {
+          this.#logger?.warn?.("v2_idle_unload_unconfirmed", {
+            task_id: taskId,
+            reason: reason ?? null,
+            count: 1
+          });
+          return;
+        }
+        const activeStore = this.#store;
+        if (!activeStore?.isOpen) return;
         try {
-          this.#store.releaseIdleOwner(taskId);
+          activeStore.releaseIdleOwner(taskId);
         } catch (error) {
           this.#logger?.warn?.("v2_idle_owner_release_failed", {
             task_id: taskId,
@@ -3331,7 +3340,7 @@ class ConductorCoreV2 {
       if (remaining > 0) {
         await raceBounded(
           Promise.allSettled([
-            this.#idlePool.closeAll({ timeoutMs: Math.max(150, Math.min(800, remaining)) }),
+            this.#idlePool.closeAll({ timeoutMs: Math.max(250, remaining) }),
             ...this.#background,
             ...this.#inFlight,
             ...runs.map((run) => (run.finalized ? Promise.resolve() : run.settlePromise))
@@ -3339,7 +3348,7 @@ class ConductorCoreV2 {
           remaining
         );
       } else {
-        await this.#idlePool.closeAll({ timeoutMs: 200 }).catch(() => {});
+        await this.#idlePool.closeAll({ timeoutMs: 250 }).catch(() => {});
       }
       for (const run of runs) {
         this.#wakeRun(run);
@@ -4289,7 +4298,7 @@ class ConductorCoreV2 {
       return;
     }
     if (run.finalized && this.#store?.isOpen) {
-      // Cache OS start time on any retained idle entry for this PID without touching disk.
+      // Cache OS start time on any retained idle entry for this PID.
       this.#idlePool.updateChildProcessStartedAt(run.taskId, child.pid, startedAt);
       const latest = this.#store.getRecord(run.taskId);
       if (latest?.latest_turn_id === run.turnId &&
@@ -4301,6 +4310,26 @@ class ConductorCoreV2 {
         draft.active_child = { ...draft.active_child, process_started_at: startedAt };
         try {
           this.#persist(draft);
+        } catch (error) {
+          this.#logger?.warn?.("v2_child_identity_failed", {
+            task_id: run.taskId,
+            error_code: v2PlainError(error).code,
+            count: 1
+          });
+        }
+      } else if (
+        latest?.latest_turn_id === run.turnId &&
+        !this.#activeRuns.has(run.taskId) &&
+        this.#idlePool.has(run.taskId) &&
+        latest.idle_child &&
+        latest.idle_child.pid === child.pid &&
+        latest.idle_child.started_at === child.started_at &&
+        !latest.idle_child.process_started_at
+      ) {
+        const draft = structuredClone(latest);
+        draft.idle_child = { ...draft.idle_child, process_started_at: startedAt };
+        try {
+          this.#persist(draft, { retainOwner: true });
         } catch (error) {
           this.#logger?.warn?.("v2_child_identity_failed", {
             task_id: run.taskId,
@@ -4670,17 +4699,29 @@ class ConductorCoreV2 {
       const retainedChildStartTime = retainedDriver
         ? (run.capturedChildStartTime?.pid === child?.pid ? run.capturedChildStartTime.process_started_at : child?.process_started_at ?? null)
         : null;
+      const retainedChildInfo = retainedDriver && child
+        ? {
+            pid: child.pid,
+            started_at: child.started_at,
+            process_started_at: retainedChildStartTime ?? child.process_started_at ?? null,
+            command: child.command
+          }
+        : null;
       const driverConfirmedExit = driverExitStatus?.exitConfirmed === true &&
         !(effectiveCancelWon && run.cancelOutcome && run.cancelOutcome.cancelled === false);
       if (retainedDriver) {
         // ADR 0003 §4: idle connections are tracked separately from active_child so
-        // terminal tasks are never mistaken for in-progress runs.
+        // terminal tasks are never mistaken for in-progress runs, while idle_child
+        // preserves PID/start-time identity on disk for SIGKILL crash recovery.
         run.record.active_child = null;
+        run.record.idle_child = retainedChildInfo;
         child = null;
-      } else if (child && (childExited(probe, child.pid) || (!this.#options.processProbe && driverConfirmedExit))) {
-        run.record.active_child = null;
-        child = null;
-      } else if (child && !child.process_started_at) {
+      } else {
+        run.record.idle_child = null;
+        if (child && (childExited(probe, child.pid) || (!this.#options.processProbe && driverConfirmedExit))) {
+          run.record.active_child = null;
+          child = null;
+        } else if (child && !child.process_started_at) {
         let captured = run.capturedChildStartTime?.pid === child.pid &&
           run.capturedChildStartTime?.started_at === child.started_at
           ? run.capturedChildStartTime.process_started_at
@@ -4719,6 +4760,7 @@ class ConductorCoreV2 {
           run.record.active_child = { ...child, process_started_at: captured };
           child = run.record.active_child;
         }
+      }
       }
       const exitUnconfirmed = hadSpawnedChild && child !== null && (
         driverExitStatus?.exitConfirmed === false ||
@@ -4951,6 +4993,7 @@ class ConductorCoreV2 {
         terminalState === "completed" &&
         run.driver?.hasReusableSession?.(run.sessionId) === true;
       if (retainedDriver && !shouldRetainAfterPersist) {
+        run.record.idle_child = null;
         delete diagnostics.connection_retained;
         delete diagnostics.acp_idle_unload_ms;
         try {
@@ -5463,6 +5506,7 @@ class ConductorCoreV2 {
       draft.forced_cancel = false;
       draft.active_turn_id = turnId;
       draft.latest_turn_id = turnId;
+      draft.idle_child = null;
       draft.last_error = null;
       draft.status = "starting";
       draft.current_turn_id = turnId;

@@ -155,8 +155,16 @@ export class AcpDriver {
     if (!this._connection || this._closed) return;
     this._onIdleDisconnect = typeof onDisconnect === "function" ? onDisconnect : null;
     // Detach per-turn handlers while parked idle so unsolicited updates or permission
-    // requests can never leak into a completed or subsequent turn.
-    this._connection.setNotificationHandler(() => {});
+    // requests can never leak into a completed or subsequent turn, while still keeping
+    // _sessionConfig synchronized on config_option_update / current_mode_update.
+    this._connection.setNotificationHandler((notifyMethod, params) => {
+      if (notifyMethod !== "session/update") return;
+      if (!this._sessionId || params?.sessionId !== this._sessionId || !this._sessionConfig) return;
+      const normalized = normalizeSessionUpdate(params.update);
+      if (normalized.type === "config_option_update" || normalized.type === "current_mode_update") {
+        applySessionConfigUpdate(this._sessionConfig, normalized);
+      }
+    });
     this._connection.setRequestHandler(async (method, _params, context) => {
       if (method === "session/request_permission") {
         context.respondResult({ outcome: { outcome: "cancelled" } });
@@ -1343,7 +1351,14 @@ export class AcpDriver {
         } catch {
           // The primary failure is reported to the caller.
         }
-        if (this._connection === connection) this._connection = null;
+        const confirmed = !connection.processAlive && connection.exitInfo?.kind !== "forced_close";
+        this._lastExitConfirmation = {
+          exitConfirmed: confirmed,
+          exitCode: connection.exitInfo?.code ?? null,
+          signal: connection.exitInfo?.signal ?? null,
+          forced: Boolean(run.forcedCancel || this._lastExitConfirmation?.forced),
+          method: confirmed ? (connection.exitInfo?.kind ?? "exit") : "unconfirmed"
+        };
       }
       const finalError = !run.promptDispatched
         ? new AcpError(createError(failure.code, failure.message, {

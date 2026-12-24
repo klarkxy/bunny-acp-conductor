@@ -570,6 +570,16 @@ test("parallel tasks stay isolated with bounded idle pool capacity, and multi-in
   assert.equal(contendedByB.error.details.reason, "foreign_owner");
   assert.equal(isProcessAlive(pid2), true, "rejected takeover must leave A's idle connection intact");
 
+  // 2b. Warm-reuse task2 so task2 is strictly newer than task1 in LRU order regardless of Promise.all finish timing.
+  const task2Warm = await runtimeA.handlers.acp_dispatch({
+    task_id: task2.task_id,
+    prompt: "refresh-task-2-lru",
+    wait_ms: 8000
+  });
+  assert.equal(task2Warm.state, "completed", JSON.stringify(task2Warm));
+  assert.equal(task2Warm.diagnostics.connection_reused, true);
+  assert.equal(JSON.parse(task2Warm.output_text).pid, pid2);
+
   // 3. Retaining a 3rd task on runtimeA (cap=2) evicts oldest idle task1 cleanly and releases task1's owner.
   const task3 = await runtimeA.handlers.acp_dispatch({
     command: process.execPath,
@@ -822,4 +832,112 @@ caseTest("cancel on a reused ACP connection tears down child and never returns i
   await waitFor(() => !isProcessAlive(pid1), 4000, 25);
   assert.equal(isProcessAlive(pid1), false, "cancelled reused connection must be terminated, not retained");
   assert.equal(readTaskFile(dataDir, t1.task_id).owner, null);
+});
+
+test("Margo P2 regressions: unconfirmed idle close keeps owner, indeterminate idle owner probe stays foreign_owner, and dead host idle_child is recovered", async (t) => {
+  // 1. Unconfirmed driver close passes exitConfirmed: false to onUnload.
+  const unloadEvents = [];
+  const pool = new AcpIdleSessionPool({
+    maxIdleConnections: 2,
+    onUnload: (info) => unloadEvents.push(info)
+  });
+  const stubbornDriver = makeFakePoolDriver({ pid: 7777, sessionId: "sess-stubborn" });
+  stubbornDriver.close = async () => ({ exitConfirmed: false });
+  pool.retain({
+    taskId: "task-stubborn",
+    driver: stubbornDriver,
+    ownerInstanceId: "inst-1",
+    externalSessionId: "sess-stubborn",
+    cwd: path.resolve("/repo"),
+    launchSignature: "sig",
+    permissionMode: "workspace-write",
+    idleUnloadMs: 60000
+  });
+  const unloadedOk = await pool.unload("task-stubborn", { reason: "idle_timeout" });
+  assert.equal(unloadedOk, false);
+  assert.equal(unloadEvents.length, 1);
+  assert.equal(unloadEvents[0].exitConfirmed, false);
+  await pool.closeAll({ timeoutMs: 200 });
+
+  // 2. Indeterminate owner probe on a terminal idle record must NOT poison #unknown (stays retryable foreign_owner).
+  const dir = createTempDir("bac-reuse-p2-reg-");
+  t.after(() => removeTempDir(dir));
+  const dataDir = path.join(dir, "data");
+  const tasksDir = path.join(dataDir, "tasks");
+  fs.mkdirSync(tasksDir, { recursive: true });
+  const taskId = "task_indeterminate_idle";
+  fs.writeFileSync(path.join(tasksDir, `${taskId}.json`), JSON.stringify({
+    schema_version: 2,
+    task_id: taskId,
+    revision: 2,
+    owner: { instance_id: "other-live-host", pid: 44444, process_started_at: "2026-01-01T00:00:00.000Z" },
+    agent_id: "fake-reuse",
+    profile_id: "fake-reuse",
+    driver: "acp",
+    launch: { command: process.execPath, args: [reuseAgentPath], source: "direct", driver: "acp" },
+    cwd: dir,
+    external_session_id: "sess-indet-1",
+    lifecycle_state: "completed",
+    permission_mode: "workspace-write",
+    model: null,
+    mode: null,
+    forced_cancel: false,
+    metadata: { bunny_item_id: null, bunny_task_id: null },
+    active_child: null,
+    idle_child: { pid: 55555, started_at: "2026-01-01T00:00:00.500Z", process_started_at: "2026-01-01T00:00:00.400Z", command: "node" },
+    active_turn_id: null,
+    latest_turn_id: "turn_1",
+    last_error: null,
+    created_at: "2026-01-01T00:00:00.000Z",
+    updated_at: "2026-01-01T00:00:01.000Z",
+    turns: [{
+      turn_id: "turn_1",
+      turn_index: 1,
+      prompt: "hi",
+      state: "completed",
+      stop_reason: "end_turn",
+      output_text: "ok",
+      tool_calls_summary: [],
+      usage: null,
+      error: null,
+      diagnostics: { prompt_delivered: true },
+      forced_cancel: false,
+      started_at: "2026-01-01T00:00:00.000Z",
+      completed_at: "2026-01-01T00:00:01.000Z"
+    }]
+  }, null, 2), "utf8");
+
+  const indeterminateStore = new TaskStore({
+    dataDir,
+    logger: silentLogger,
+    processProbe: {
+      isAlive: () => true,
+      getStartTime: () => null
+    }
+  });
+  await indeterminateStore.open();
+  t.after(() => indeterminateStore.close());
+  const rec = indeterminateStore.getRecord(taskId);
+  assert.throws(
+    () => indeterminateStore.assertOwnership(rec),
+    (error) => error.code === "task_owner_conflict" && error.details.reason === "foreign_owner"
+  );
+
+  // 3. Dead host with a stale idle_child whose process already exited clears both owner and idle_child.
+  const deadStore = new TaskStore({
+    dataDir,
+    logger: silentLogger,
+    processProbe: {
+      isAlive: () => false,
+      getStartTime: () => null
+    }
+  });
+  const recovered = await deadStore.open();
+  t.after(() => deadStore.close());
+  assert.equal(recovered.recovered.length, 1);
+  assert.equal(recovered.recovered[0].action, "released_dead_owner");
+  const cleaned = readTaskFile(dataDir, taskId);
+  assert.equal(cleaned.owner, null);
+  assert.equal(cleaned.idle_child, undefined);
+  assert.equal(cleaned.lifecycle_state, "completed");
 });

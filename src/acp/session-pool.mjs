@@ -223,11 +223,13 @@ export class AcpIdleSessionPool {
   }
 
   async #closeDriverQuietly(driver, timeoutMs = 1500) {
-    if (!driver || typeof driver.close !== "function") return;
+    if (!driver || typeof driver.close !== "function") return { exitConfirmed: true };
     try {
-      await raceCloseBounded(driver.close(), timeoutMs);
+      const outcome = await raceCloseBounded(driver.close(), timeoutMs);
+      return { exitConfirmed: outcome?.exitConfirmed === true };
     } catch {
-      // Idle driver close is best effort.
+      // Idle driver close is best effort; treat thrown close as unconfirmed.
+      return { exitConfirmed: false };
     }
   }
 
@@ -311,14 +313,15 @@ export class AcpIdleSessionPool {
 
   async #unloadDetachedEntry(entry, { reason, closeTimeoutMs = 1500 } = {}) {
     return this.#withTaskOp(entry.taskId, async () => {
-      await this.#closeDriverQuietly(entry.driver, closeTimeoutMs);
+      const closeRes = await this.#closeDriverQuietly(entry.driver, closeTimeoutMs);
       if (this.#onUnload) {
         try {
           await this.#onUnload({
             taskId: entry.taskId,
             generation: entry.generation,
             reason,
-            childPid: entry.childPid
+            childPid: entry.childPid,
+            exitConfirmed: closeRes.exitConfirmed === true
           });
         } catch (error) {
           this.#logger?.warn?.("acp_idle_unload_hook_failed", {
@@ -329,7 +332,7 @@ export class AcpIdleSessionPool {
           });
         }
       }
-      return true;
+      return closeRes.exitConfirmed === true;
     });
   }
 
@@ -341,14 +344,15 @@ export class AcpIdleSessionPool {
       this.#cancelIdleTimer(entry);
       entry.unloading = true;
       this.#entries.delete(taskId);
-      await this.#closeDriverQuietly(entry.driver, closeTimeoutMs);
+      const closeRes = await this.#closeDriverQuietly(entry.driver, closeTimeoutMs);
       if (this.#onUnload) {
         try {
           await this.#onUnload({
             taskId,
             generation: entry.generation,
             reason,
-            childPid: entry.childPid
+            childPid: entry.childPid,
+            exitConfirmed: closeRes.exitConfirmed === true
           });
         } catch (error) {
           this.#logger?.warn?.("acp_idle_unload_hook_failed", {
@@ -359,7 +363,7 @@ export class AcpIdleSessionPool {
           });
         }
       }
-      return true;
+      return closeRes.exitConfirmed === true;
     });
   }
 
@@ -399,17 +403,19 @@ export class AcpIdleSessionPool {
       this.#cancelIdleTimer(entry);
       entry.unloading = true;
     }
-    const perDriverTimeout = Math.max(100, Math.min(800, timeoutMs));
-    await Promise.allSettled(
-      detached.map((entry) => this.#unloadDetachedEntry(entry, {
+    const perDriverTimeout = Math.max(150, timeoutMs);
+    await Promise.allSettled([
+      ...detached.map((entry) => this.#unloadDetachedEntry(entry, {
         reason: "runtime_closed",
         closeTimeoutMs: perDriverTimeout
-      }))
-    );
+      })),
+      ...this.#pendingBackground,
+      ...this.#taskOps.values()
+    ]);
     const remaining = Math.max(0, deadline - Date.now());
-    const pending = [...this.#pendingBackground, ...this.#taskOps.values()];
-    if (pending.length > 0 && remaining > 0) {
-      await raceCloseBounded(Promise.allSettled(pending), remaining);
+    const trailing = [...this.#pendingBackground, ...this.#taskOps.values()];
+    if (trailing.length > 0 && remaining > 0) {
+      await raceCloseBounded(Promise.allSettled(trailing), remaining);
     }
   }
 }
