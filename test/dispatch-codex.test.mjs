@@ -1,8 +1,12 @@
 // Adapted from Fei-Craft/Agent-Bridge@50f154f21fb7df37aaf65dfa0883a8b771e91911
 // tests/test_codex_exec.py:150-233. MIT, Copyright (c) 2026 Fei2411, see third-party/agent-bridge/LICENSE.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createConductorRuntime } from "../src/conductor/runtime.mjs";
 import { caseTest } from "./fixtures/stdio.mjs";
 
 for (const mode of ["batch", "split", "delayed", "completed-alive"]) {
@@ -117,3 +121,58 @@ for (const cancel of [false, true]) {
     assert.equal(result.output_text, cancel ? "" : "recovered");
   });
 }
+
+test("Codex acp_get_result and startup backfill preserve the selected final answer and diagnostics", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bunny-codex-result-"));
+  const dataDir = join(dir, "data");
+  const cli = fileURLToPath(new URL("./fixtures/stdio-codex.mjs", import.meta.url));
+  const runtime = createConductorRuntime({ dataDir });
+  let reopened = null;
+  t.after(async () => {
+    await runtime.close().catch(() => {});
+    if (reopened) await reopened.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+
+  const cases = [
+    { mode: "double", status: "completed", output: "two", warnings: [] },
+    { mode: "explicit", status: "completed", output: "first draft", warnings: [] },
+    { mode: "incomplete", status: "failed", output: "", warnings: null },
+    { mode: "batch", status: "completed", output: "recovered", warnings: ["retryable"] }
+  ];
+  const taskIds = [];
+  for (const item of cases) {
+    const dispatched = await runtime.handlers.acp_dispatch({
+      driver: "codex",
+      command: process.execPath,
+      args: [cli, item.mode, dir],
+      cwd: dir,
+      prompt: "hello",
+      wait_ms: 8000
+    });
+    assert.equal(dispatched.state, item.status, item.mode);
+    assert.equal(dispatched.output_text, item.output, item.mode);
+    const inspected = await runtime.handlers.acp_inspect({ task_id: dispatched.task_id });
+    const res = await runtime.handlers.acp_get_result({ task_id: dispatched.task_id });
+    assert.equal(res.final, true, item.mode);
+    assert.equal(res.status, item.status, item.mode);
+    assert.equal(res.output_text, item.output, item.mode);
+    assert.equal(res.output_text, inspected.result.output_text, item.mode);
+    if (item.warnings !== null) {
+      assert.deepEqual(res.diagnostics.warnings, item.warnings, item.mode);
+    }
+    taskIds.push({ ...item, task_id: dispatched.task_id });
+  }
+
+  await runtime.close();
+  reopened = createConductorRuntime({ dataDir });
+  for (const item of taskIds) {
+    const res = await reopened.handlers.acp_get_result({ task_id: item.task_id });
+    assert.equal(res.final, true, "reopened " + item.mode);
+    assert.equal(res.status, item.status, "reopened " + item.mode);
+    assert.equal(res.output_text, item.output, "reopened " + item.mode);
+    if (item.warnings !== null) {
+      assert.deepEqual(res.diagnostics.warnings, item.warnings, "reopened " + item.mode);
+    }
+  }
+});

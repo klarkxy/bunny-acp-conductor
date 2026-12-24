@@ -102,10 +102,14 @@ test("redactText covers JSON quoted keys, URL userinfo and logger event names wi
     '{"token":"[REDACTED]","api_key":"[REDACTED]","task_id":"task-1","message":"Invalid arguments."}'
   );
 
-  const escapedJson = JSON.stringify('{"token":"escaped-token-secret","passwd":"escaped-passwd-secret"}').slice(1, -1);
+  const escapedJson = JSON.stringify(
+    '{"token":"escaped-token-secret","passwd":"escaped-passwd-secret","access_token":"DEMO_ACCESS","refresh_token":"DEMO_REFRESH","id_token":"DEMO_ID","keep":"visible"}'
+  ).slice(1, -1);
   const escapedOut = redactText(escapedJson);
-  assert.equal(escapedOut.includes("escaped-token-secret"), false);
-  assert.equal(escapedOut.includes("escaped-passwd-secret"), false);
+  for (const secret of ["escaped-token-secret", "escaped-passwd-secret", "DEMO_ACCESS", "DEMO_REFRESH", "DEMO_ID"]) {
+    assert.equal(escapedOut.includes(secret), false, "leaked " + secret);
+  }
+  assert.ok(escapedOut.includes('\\"keep\\":\\"visible\\"'));
 
   const urlInput = "https://" + "user:" + "url-userinfo-secret" + "@example.com/path?token=" + "query-secret";
   const urlOut = redactText(urlInput);

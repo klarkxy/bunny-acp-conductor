@@ -390,7 +390,7 @@ export class CodexDriver {
     const failStream = (reason, error) => {
       if (error?.name === "MessageTooLargeError") reason = "message_too_large";
       if (run.settled || run.cancelRequested) return;
-      if (run.turn.failure) {
+      if (run.turn.failure || run.turn.completed) {
         diagnostics.stream_error ??= reason;
         return;
       }
@@ -441,6 +441,9 @@ export class CodexDriver {
       drainTimer = setTimeout(() => {
         const { code = null, signal = null } = run.exitInfo ?? {};
         if (run.settled || run.cancelRequested) return;
+        run.stderrBuffer += stderrDecoder.end();
+        flushStdout();
+        if (run.settled || run.cancelRequested) return;
         if (run.turn.failure || run.turn.completed) {
           if (run.exitInfo) diagnostics.drain_timeout = true;
           else diagnostics.exit_timeout = true;
@@ -450,8 +453,9 @@ export class CodexDriver {
         }
         run.settled = true;
         run.rejectResult(driverError(ERROR_CODES.REQUEST_TIMEOUT, "Timed out draining Codex output after exit.", {
-          phase: "stdio_drain",
+          phase: "turn_running",
           reason: "drain_timeout",
+          drain_timeout: true,
           timeout_ms: this._drainTimeoutMs,
           exit_code: code,
           signal,

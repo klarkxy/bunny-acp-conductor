@@ -389,7 +389,7 @@ export function assembleTurnResult({
     outcome: status,
     stop_reason: turn.stop_reason ?? null,
     prompt_delivered: turn.prompt_delivered,
-    forced_cancel: turn.forced_cancel ?? null,
+    forced_cancel: status === "cancelled" ? (turn.forced_cancel ?? null) : null,
     reason: turn.reason ?? null,
     output_text: outputText,
     output_chars: charsOf(outputText).length,

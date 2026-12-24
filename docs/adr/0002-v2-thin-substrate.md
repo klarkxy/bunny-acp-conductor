@@ -288,7 +288,7 @@ CodexDriver 适配 Codex CLI 非交互 `codex exec --json` 的 JSONL 事件流�
 
 - 派发受理后最多阻塞 `wait_ms`。等待以下任一条件最先发生即刻返回（不空等满 `wait_ms`）：a）当前 turn 进入终态（`completed`、`failed`、`cancelled` 或 `interrupted`/`unknown`）；b）当前 turn 进入 `waiting_permission`；c）达到 `wait_ms` 超时；超时后任务仍在后台继续运行。
 - 返回 `ok: true`，公共字段固定为：`task_id`、`turn_id`、`external_session_id`（string 或 null，新会话尚未建立时为 null）、`state`、`pending_permissions`（数组，无挂起时为 `[]`）、`next_cursor`（当前内存事件游标整数，初始为 `0`）。
-- 当 `state` 为 `running`/`starting`/`cancelling`（含 `wait_ms` 超时）：额外返回 `partial_output_text`（当前内存已拼接文本；未产生输出时为 `""`），不视为错误。
+- 当 `state` 为 `running`/`starting`/`cancelling`（含 `wait_ms` 超时）：额外返回 `partial_output_text`（当前内存已拼接文本；未产生输出时为 `""`；Codex 驱动将过程/草稿消息保留在事件流中，运行期 `partial_output_text` 与非终态结果游标保持为空/`"0"`，以免草稿长度遮蔽或跳过较短的最终答复），不视为错误。
 - 当 `state` 为 `waiting_permission`：额外返回 `pending_permissions` 条目（见 4.5 节）与 `partial_output_text`。
 - 当 `state` 为终态：额外内联完整结果字段 `stop_reason`、`output_text`、`truncated`、`next_result_cursor`、`tool_calls_summary`、`usage`、`diagnostics`、`error`；`output_text` 按本次 `max_chars`（默认 `32000`）内联，超出时 `truncated: true` 并通过 `next_result_cursor` 供 `acp_inspect` 续读。
 - 运行期失败（如 `auth_required`、`session_resume_unsupported`、`agent_process_exited`、`agent_error`）同样以 `ok: true` 返回终态字段，`error` 携带 `{ code, message, retryable, details }`，`diagnostics` 含 `error_class`、`stderr_summary`、`phase` 等。
