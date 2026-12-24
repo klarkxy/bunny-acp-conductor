@@ -589,6 +589,10 @@ export class TaskStore {
         prompt_bytes: turn.prompt_bytes ?? existingTurn?.prompt_bytes ?? null,
         prompt_summary: turn.prompt_summary ?? existingTurn?.prompt_summary ?? null,
         idempotency_key: turn.idempotency_key ?? existingTurn?.idempotency_key ?? null,
+        jsonrpc_request_id: turn.jsonrpc_request_id ?? existingTurn?.jsonrpc_request_id ?? null,
+        dispatching_at: turn.dispatching_at ?? existingTurn?.dispatching_at ?? null,
+        dispatched_at: turn.dispatched_at ?? existingTurn?.dispatched_at ?? null,
+        result: turn.result ? clone(turn.result) : (existingTurn?.result ?? null),
         prompt_delivered: turn.prompt_delivered !== undefined ? turn.prompt_delivered : existingTurn?.prompt_delivered,
         outcome: turn.outcome ?? existingTurn?.outcome ?? null,
         reason: turn.reason ?? existingTurn?.reason ?? null
@@ -645,6 +649,10 @@ export class TaskStore {
       if (turn.prompt_bytes === null && turnMeta.prompt_bytes !== null) turn.prompt_bytes = turnMeta.prompt_bytes;
       if (turn.prompt_summary === null && turnMeta.prompt_summary !== null) turn.prompt_summary = turnMeta.prompt_summary;
       if (turn.idempotency_key === null && turnMeta.idempotency_key !== null) turn.idempotency_key = turnMeta.idempotency_key;
+      if (turn.jsonrpc_request_id === null && turnMeta.jsonrpc_request_id !== null) turn.jsonrpc_request_id = turnMeta.jsonrpc_request_id;
+      if (turn.dispatching_at === null && turnMeta.dispatching_at !== null) turn.dispatching_at = turnMeta.dispatching_at;
+      if (turn.dispatched_at === null && turnMeta.dispatched_at !== null) turn.dispatched_at = turnMeta.dispatched_at;
+      if (!turn.result && turnMeta.result) turn.result = clone(turnMeta.result);
       if (!this.#requireDeliveryEvidence && turnMeta.prompt_delivered !== undefined &&
           !(isPlainObject(turn.diagnostics) && Object.prototype.hasOwnProperty.call(turn.diagnostics, "prompt_delivered"))) {
         turn.prompt_delivered = turnMeta.prompt_delivered;
